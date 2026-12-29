@@ -1,43 +1,54 @@
 # GlideNFS architecture
 
-## One process per export
+## One process
 
-The binary is a supervisor. It checks the whole command line (grammar,
-grants, tenant addresses, roots that do not nest), binds every listener, and
-starts the same binary once per export. A group that does not check out, or a
-listener without a grant, starts nothing. Each process serves one export
-exactly as the sections below describe. It names itself `glidenfs`, which its
-connection readers keep and its `nfs-worker` threads replace. It gets its listener over stdin
-(`SCM_RIGHTS`), and reports
-`READY` and a heartbeat on stdout. The supervisor keeps
-its own copy of the listener, so a connection made while no process runs waits
-in the backlog instead of being refused.
+One server process serves every volume. It listens on a Unix control socket
+that only root can connect to, and volumes are added and stopped over it while
+it runs. The volumes share the process's threads (one event loop and its
+workers), its buffer and permit pools and its descriptor limit. Each has its
+own listener, its own `Export` (handles, clients, opens, locks, records) and
+its own panic fence.
 
-One tenant's panic, deadlock, memory exhaustion or spin is its own process's:
-nothing in memory is shared between exports. What is still shared is the host:
-the kernel, the disk and filesystem under the roots (a `syncfs` stalls every
-export on that filesystem), the page cache outside the limits, and the one
-user every process runs as.
+What the volumes share can also fail for all of them: a crash of the process,
+an abort, memory exhaustion, a deadlock of a shared lock, or code taken over
+by a hostile client. A panic is not one of these
+([it ends one volume](#a-panic-ends-one-volume)). After a crash the launcher
+starts the server again and adds each volume, and clients reclaim as after any
+restart.
 
 ### Starting it
 
-Root runs `glidenfs-prepare` ([crates/prepare](crates/prepare/src/main.rs))
-once. It checks each volume root, hands over each export's user namespace and
-two mounts, and becomes the server as an ordinary user. A release build serves
-nothing else: an `ADDRESS PORT ROOT GRANT` of its own command line, an `ADD`
-without its four descriptors and an export process started by hand are all
-refused ([`release.sh`](verify/owners/release.sh)).
-
 ```text
-glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] --cgroup DIR \
-    --export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
-        [--identity UID:GID[:GID,...]]... \
-    -- /PATH/glidenfs --cgroup DIR MEMORY_BYTES THREADS [--recovery] --attested
+glidenfs --control SOCKET --ids BASE[:COUNT] [--recovery] --attested [--owners]
 ```
 
-A fixture build (never released) also opens a `ROOT` named on its command line
-itself, unconfined, and acts as its own user for every caller: the tests use
-it without root.
+The server starts as root and, before anyone can connect, gives up all it does
+not need ([what hostile code in the server can do](#what-hostile-code-in-the-server-can-do)).
+`--ids` is the window of host ids that volume ids are shifted into, one window
+for the whole process (default count 2^20). It prints `READY`, then serves what
+it is asked on `SOCKET`. Diagnostics go to stderr, each prefixed
+`export PORT:`. Use `--recovery`: without it a reopened volume is a new server
+and its clients' handles go stale.
+
+A volume is added by a command that ends:
+
+```text
+glidenfs add --control SOCKET --ids BASE[:COUNT] ADDRESS PORT ROOT GRANT \
+    [restored] [resume=TOKEN] [squash] [any-port] [identity=UID:GID[:GID,...]]...
+```
+
+It runs as root, checks the window holds no host user or group, checks the
+volume root and that its file system keeps what it acknowledges, sets the
+reserve, makes two idmapped mounts (`v000` and `private`, util-linux 2.39 or
+later), and sends them to the server with the `ADD` line, as descriptors. It
+prints the server's answer and exits, 0 only for `READY`. The server checks the
+descriptors itself and refuses (`invalid`) a mount that is not the root of a
+detached `nodev,nosuid` mount, is not owned inside the window, is on another
+file system than its pair, or is already served.
+
+A fixture build (never released) runs without `--ids`, unconfined, and also
+takes `ADD ... direct` and `ADDRESS PORT ROOT GRANT` groups on its command line:
+the tests use it without root.
 
 ### A volume
 
@@ -67,8 +78,8 @@ starting holds a copy of each descriptor until it execs and would keep the lock.
 A server that restarts has records to write, so clients must not be able to
 take everything. Both parts are kept from them:
 
-- **Blocks.** ext4 keeps some blocks back (`mkfs.ext4`: 5 %). `glidenfs-prepare`
-  gives them to the export's private id (`resuid`, with `resgid` 0), by a
+- **Blocks.** ext4 keeps some blocks back (`mkfs.ext4`: 5 %). `glidenfs add`
+  gives them to the volume's private id (`resuid`, with `resgid` 0), by a
   remount it repeats every time. No id a client can act as may use them. A
   volume that keeps back less than 512 KiB is refused, so do not make one with
   `-m 0`. The records a restart and a new client need take under 192 KiB; a
@@ -81,47 +92,25 @@ take everything. Both parts are kept from them:
   volume that had no free inode before those files were made does not start,
   and the error names the file.
 
-`DIR` is a cgroup v2 directory the launcher delegated to the server's user
-(systemd: `Delegate=yes`), with the `cpu`, `io`, `memory` and `pids` controllers.
-The server must be inside it, as the launcher's cgroup of it or a descendant.
-`glidenfs-prepare`
-names the same `DIR` (with `--add` too): it records `DIR/export-BASE` in the
-claim on the export's host ids, and a server given another `DIR` does not start
-that export. The server creates `DIR/export-BASE` with `memory.max = MEMORY_BYTES`, `memory.oom.group = 1`,
-no swap and `pids.max = THREADS`, and equal CPU weight. A release build does
-not start without `--cgroup`. If it starts in `DIR` itself it moves to
-`DIR/supervisor`. A launcher that starts a server again on the same `DIR`
-starts it in `DIR/supervisor`: `DIR` now passes its controllers on, so no
-process can join it. A process joins its cgroup before it is given its listener,
-so it never serves without its limits. Use `--recovery`: without it a
-restarted export is a new server and its clients' handles go stale.
-
-stdout carries `READY` once every export serves or has been given up,
-`DOWN PORT` for one given up. stderr carries
-every process's diagnostics, each prefixed `export PORT:`.
-
 ### What happens when something fails
 
-[`supervise`](crates/kernels/src/supervise.rs) (Verus, no bound) decides every
-start, restart, kill and give-up; a
-[Stateright model](crates/kernels/tests/supervise_model.rs) drives it, and
-[tests over the real binary](crates/glidenfs/tests/supervisor.rs) cover each row.
+[`tenancy`](crates/kernels/src/tenancy.rs) (Verus, no bound on the history)
+decides what becomes of each volume: opened, served, closed, opened again after
+a panic, or given up. A [model](crates/kernels/tests/tenancy_model.rs) drives
+it, and [tests over the real binary](crates/glidenfs/tests/wirefx/launcher.rs)
+cover the rows.
 
 | Failure | What happens |
 | --- | --- |
-| Supervisor dies | The kernel kills its processes (`PR_SET_PDEATHSIG`). The launcher starts a new one, which waits up to 5 s for the addresses. |
-| Process exits, panics or is killed | Reported; restarted with recovery, at once if it had been ready for 30 s, else after 0.1 s doubling to 30 s. |
-| Process hangs | No heartbeat for 30 s: killed, then as above. The heartbeat comes from the accept loop after it has taken the lease sweep's locks. That loop waits for no owner's log: its sweep of kept files leaves a busy owner for the next second. A deadlock that leaves that loop running is not detected. |
-| Process exceeds its memory | The cgroup kills it; the report says `killed for memory`; then as above. |
-| An export's process cannot be watched (its pipe, its status) or its cgroup is gone | Reported under its port and counted as that export's exit, so it is restarted and then given up. Only the launcher's pipe and `poll` end the whole server. |
-| Crash loop | Given up after 10 restarts in a row (5 if it never was ready): the listener closes and `DOWN PORT` is printed. Only a new supervisor starts it again. |
-| Partial start | The other exports serve; `READY` follows when each is serving or given up. If none serves, the server exits with an error. |
-| Shutdown during a restart | The pending restart is dropped; running processes drain. |
+| A request of a volume panics | That volume closes and opens again from disk; clients reclaim in a grace period. The others are untouched. |
+| It keeps panicking | Given up after 5 reopenings in a row (an instance that served 30 s starts a new count): the listener closes and `DOWN A P` is said. `STOP`, then `ADD`, starts it again. |
+| A volume cannot be opened at `ADD` | `REFUSED ADD A P invalid` (stderr says why); nothing is held. |
+| A volume's file system hangs | Its requests and its stop wait for it. The control socket and the other volumes keep serving. There is no timeout that kills: `STOPPED` is not said until the close finishes. |
+| The server dies | Every volume stops at once. The launcher starts a new server and adds each volume again; clients reclaim. |
+| SIGTERM or SIGINT | Every volume stops, side by side; each says its `STOPPED` line, then the process exits, with an error if any was not clean. |
 
-A process that has not become ready is never killed for being slow (the
-startup scan grows with the volume); it is reported every 30 s. A restart is a
-server restart to that export's clients: they reclaim in the grace period, and
-a request that ran but lost its reply can run again (see
+A reopening is a server restart to that volume's clients: they reclaim in the
+grace period, and a request that ran but lost its reply can run again (see
 [restart](#restart-on-ext4)).
 
 **Programs can see that.** A REMOVE or RENAME that ran, lost its reply to the
@@ -131,75 +120,65 @@ happened. RFC 8881 allows this for a server that does not persist its reply
 cache, which this one says it does not (CREATE_SESSION clears
 `CREATE_SESSION4_FLAG_PERSIST`): "true and complete EOS is not possible unless
 the server persists the reply cache" (§2.10.6.1.3, §2.10.6.5). Under a
-create, rename, unlink load on Linux 6.12 clients, 8 exports:
+create, rename, unlink load on Linux 6.12 clients, 8 volumes (measured when
+each volume had its own process):
 
 | Restart | Calls that failed |
 | --- | --- |
 | Planned (SIGTERM, drain), 30 whole-server restarts | none |
 | Linux nfsd, 30 planned restarts | none |
-| One export's process killed, 100 kills | 20 `unlink`, 14 `rename` |
+| One volume's server killed, 100 kills | 20 `unlink`, 14 `rename` |
 | Linux nfsd server crashed and rebooted, 8 times | 3 `unlink` |
 
 Ending this needs a persistent reply cache: each non-idempotent reply made
 durable atomically with its change, at the price of a journal write per such
 request.
 
-### A launcher: one export at a time
+### The control socket
 
-`--launcher SLOTS`, before the server's flags, hands stdin to the launcher
-and serves at most `SLOTS` exports, each process sized as one of `SLOTS`.
-Without it nothing below is read or written. An export is named
-`ADDRESS PORT`, as two may share a port.
+One command a line; every client is told every line. A client that stops
+reading is dropped, so a launcher reads as lines come. A volume is named
+`ADDRESS PORT`, as two may share a port. A new client is first told the state
+of every volume.
 
 | Line | Meaning |
 | --- | --- |
-| `ADD A P ROOT GRANT [restored] [resume=TOKEN] [squash] [any-port] [identity=..]` (in) | Start one more export, sent in one message with its four descriptors on a Unix socket (`glidenfs-prepare --add` writes it). `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
-| `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full`, `invalid` (stderr says why), `listen` (the address is taken). |
+| `ADD A P ROOT GRANT [restored] [resume=TOKEN] [squash] [any-port] [identity=..]` (in) | Start one more volume, sent in one message with its two descriptors (`glidenfs add` writes it). `GRANT` is the whole peer list: what is said at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
+| `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full` (no descriptors left), `invalid` (stderr says why), `listen` (the address is taken). |
 | `LISTEN A P` (in) | Optional: the launcher's own listening socket for the next `ADD` of `A P`, one descriptor sent with the line. See [a restart nobody waits for](#a-restart-nobody-waits-for). |
-| `REFUSED LISTEN A P` (out) | The descriptor is not a socket listening on exactly `A P`, or more wait than `SLOTS`; stderr says which. |
-| `STOP A P` (in) | End this export alone. |
-| `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make an export busy. |
-| `READY A P` (out) | It has served; once, not per restart. The plain `READY` follows when every command-line export is ready or down. |
-| `STOPPED A P clean [TOKEN]` (out) | `TOKEN`: the process also saved its clients, opens and locks ([below](#a-restart-nobody-waits-for)). No process and no connection is left, the server holds no descriptor of the folder (it may be unmounted), and the last process synced the filesystem after its last request. |
-| `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `killed` (did not drain in 30 s, or had stopped beating), `failed` (its drain ended in an error), `crashed` (a process that served died and none drained since), `down` (given up), `unknown` (not served here). |
+| `REFUSED LISTEN A P` (out) | The descriptor is not a socket listening on exactly `A P`, or too many wait; stderr says which. |
+| `STOP A P` (in) | End this volume alone. |
+| `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make a volume busy. |
+| `READY A P` (out) | It serves; once, not per reopening. |
+| `DOWN A P` (out) | Given up. |
+| `STOPPED A P clean [TOKEN]` (out) | `TOKEN`: the clients, opens and locks were saved too ([below](#a-restart-nobody-waits-for)). No connection is left, the server holds no descriptor of the folder (it may be unmounted), and the filesystem was synced after the last request. |
+| `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `failed` (its drain ended in an error), `crashed` (it was being reopened and none drained since), `down` (given up), `unknown` (not served here). |
 
-A repeated `ADD` with the same words repeats `READY`, and `DOWN A P` for an export that was given up. A running server binds
-an added address at once or refuses; it never waits on it. The command line may
-name no export at all.
+A repeated `ADD` with the same words repeats `READY`, and `DOWN` for a volume
+that was given up. A repeated `STOP` is ignored while the volume drains and
+answered again afterwards. A server binds an added address at once or refuses;
+it never waits on it.
 
-`restored` says the folder is an older copy. Its process removes the client
-records under the export lock, durably, and says so before it serves, so nobody
-reclaims what the copy says they held. A process started again after that keeps
-the records this instance's clients wrote. If the server dies, the launcher
-says `restored` again until it has seen `READY`.
-
-`glidenfs-prepare --add`, with the launcher's end of the socket as its stdin,
-prepares a volume as at start and sends that `ADD`.
+`restored` says the folder is an older copy. The server removes the client
+records, durably, before it serves, so nobody reclaims what the copy says they
+held. A reopening after that keeps the records this instance's clients wrote.
+If the server dies, the launcher says `restored` again until it has seen
+`READY`.
 
 | Killed | Left behind | The launcher |
 | --- | --- | --- |
-| Supervisor | Its processes die with it; client records stay on disk; no `STOPPED` is said | starts one again and repeats `ADD`; its `STOP` answers `unknown` |
-| A process, starting or serving | It is restarted as ever | does nothing |
-| A process, draining | `STOPPED A P unclean failed` | unmounts; does not treat the folder as clean |
-| `prepare --add`, before it sends | Nothing: the namespace and mounts die with it | runs it again |
+| The server | Client records stay on disk; no `STOPPED` is said | starts one again and adds every volume; `STOP` of one not added answers `unknown` |
+| `glidenfs add`, before it sends | Nothing: its mounts die with it | runs it again |
 
-A stop closes the server's copy of the listener, lets running requests finish or fail, syncs what
-writeback still owes and then the filesystem (`syncfs`), and only then lets go.
-A repeated `STOP` is ignored while the export drains and answered again
-afterwards. A process in uninterruptible IO is not reaped by its kill, and no
-`STOPPED` is said until it is. A clean stop is decided by
-[`supervise`](crates/kernels/src/supervise.rs): only a drain that succeeded
-restores it after a process has served. To a client a stop is a server
-restart. The end of stdin, or a line that is no
-command, drains every export and ends the server. Once the server is stopping
-it reads no more lines. [The tests](crates/glidenfs/tests/wirefx/launcher.rs)
-drive the binary.
+A stop closes the listener the server holds, lets running requests finish or
+fail, syncs what writeback still owes and then the filesystem (`syncfs`), and
+only then lets go. To a client a stop is a server restart.
 
 #### A restart nobody waits for
 
 A Linux client whose connect is refused waits 3 s before the next try. A
 socket that stays listening refuses nobody: connections made while no server
-accepts wait in its backlog. The supervisor is what an update replaces, so the
+accepts wait in its backlog. The server is what an update replaces, so the
 socket has to be the launcher's, as with systemd socket activation.
 
 **What a launcher must do** (optional; without `LISTEN` the server binds and
@@ -207,7 +186,7 @@ closes its own, as described above). For each export create a TCP socket bound
 to `A P`, `listen` on it, and keep it for as long as the export is meant to
 exist, across servers. Before every `ADD` of it, send `LISTEN A P` with that
 descriptor. To move to a new server: `STOP` each export, end the old server,
-start the new one with no export on its command line, then `LISTEN` and `ADD`
+start the new one, then `LISTEN` and `ADD`
 each. Close the socket only when the export is removed for good, or after
 `DOWN`: until then clients wait on it instead of being refused. Give it a
 backlog of at least every connection that may come back at once (clients x
@@ -216,12 +195,12 @@ which covers 1,024 clients of up to 4 connections each. A backlog too small
 refuses nobody either, but drops the SYN, and TCP sends it again only 1 s
 later. Measured with 40 busy connections: a backlog of 1 cost 1.1 to 2.0 s a
 restart (611 SYNs dropped), a backlog of 4,096 cost 0.22 to 0.30 s (none). One
-export admits 256 connections (`admission::PER_EXPORT`), whatever the backlog.
+volume admits 1,088 connections (`admission::PER_EXPORT`), whatever the backlog.
 
-**What is kept.** A process that drains cleanly writes
-`private/.glidenfs-state`, says its hash to the supervisor (`SAVED`), and
-`STOPPED A P clean` carries it as `TOKEN`. `ADD ... resume=TOKEN`
-(`glidenfs-prepare --add ... --resume TOKEN`) takes it up. The launcher holds
+**What is kept.** A volume that drains cleanly writes
+`private/.glidenfs-state`, and
+`STOPPED A P clean` carries its hash as `TOKEN`. `ADD ... resume=TOKEN`
+takes it up. The launcher holds
 the token outside the volume, in memory or wherever it keeps the export's
 settings; without one the restart is the ordinary one below, and costs what it
 did before. Every start reads the file once and empties it before it serves. It
@@ -341,9 +320,8 @@ answers a clean one with a start.
 disks with real Linux clients in paused guests (`verify/sleep/remote.sh`, on a
 throwaway machine; needs the GlideFS binary and a Firecracker kit beside it);
 `verify/sleep/faults/` are the launcher's planted bugs. What it measured of a storm: 256 volumes woken at once
-take 20 s (one by one 104 s), with `glidenfs-prepare` then holding the claims directory's lock until it ended, so prepares
-ran one at a time; their disks were all mounted 3.6 s in. Prepares now run side by side (256 at once: 18.0 s before,
-1.6 s after); the storm has not been timed since.
+take 20 s (one by one 104 s), measured with a preparation program that no longer exists; their disks were all mounted
+3.6 s in. The storm has not been timed since.
 
 Verus proves the core's eight rules with no bound, and that with a caller
 waiting and steps that succeed at last the volume is served. A
@@ -361,43 +339,49 @@ its own user namespace and two mounts.
 
 | Program | Runs as | Does |
 |---|---|---|
-| `glidenfs-prepare` | root, once, then becomes the supervisor | checks the volume root and the host id range, makes the user namespace and two idmapped mounts, hands them over on stdin |
-| Supervisor | one ordinary user | as above; it never opens a volume root |
-| Export process | the range's first host id | [confines itself](crates/glidenfs/src/server/confine.rs), then serves from the two mounts |
+| `glidenfs add` | root, once a volume, then exits | [checks](crates/glidenfs/src/add/checks.rs) the volume root and the id window, makes two [idmapped mounts](crates/glidenfs/src/add/mounts.rs), hands them over |
+| Server | root with six capabilities and one permitted only | [confines itself](crates/glidenfs/src/server/confine.rs), then serves from the mounts |
 
-- **Host ids.** An export takes `BASE ..= BASE + IDS` (default 2^20). The range
-  must hold no user or group of the host (the supervisor's own included) and no
-  subordinate id, and overlap no claim still held. A claim
-  (`/var/lib/glidenfs/ranges/BASE`: length, cgroup, ROOT) is held while either:
-  its file is locked, by the preparation that made it or the supervisor that
-  was handed the descriptor, which no export process ever gets; or its cgroup
-  holds a process (`cgroup.events`), which covers whatever an export left
-  running, since a confined process cannot leave it. Each export process
-  checks that it is in that cgroup before it takes the ids.
-  Otherwise the claim is free and the next preparation removes it: a reboot, or
-  the last process gone, needs no cleaner.
-  [`range_claim`](crates/kernels/src/claim.rs) decides. The claims directory
-  is locked only from reading the claims until the new one's file is locked,
-  so preparations of different exports work side by side. The same ROOT, BASE,
-  IDS and cgroup share a claim, so a restart never waits for what is left of
-  the last one; with another `--cgroup` it waits until that is gone. Every
-  preparation that shares a claims directory must see one `/sys/fs/cgroup`.
-  Not reclaimed with a range: files in `/tmp` or `/dev/shm` and System V IPC
-  objects that a compromised export made stay owned by its host ids and pass to
-  the range's next holder (accepted: the export shares both with the host).
+- **Host ids.** Volume ids `0 .. COUNT` are host ids `BASE .. BASE + COUNT` in
+  every volume's mounts, and the private id is the one after them. The server
+  asks the kernel for host ids, so the kernel's permission checks are done on
+  them; [`Window`](crates/kernels/src/identity.rs) (Verus) translates and fails
+  closed on any id outside. The window must hold no user or group of the host
+  and no subordinate id. All volumes of a server share it: what keeps one
+  volume's ids from another's files is that each is its own file system,
+  reached only through that volume's mounts.
 - **Mounts.** util-linux 2.39 or later sets the id maps inside a mount
   namespace of a helper process, so nothing reaches the host's mount table. An
   object the host moves out of such a mount reads back as `/`: a wire handle to
   it is `STALE`.
-- **Confinement**, while the process has one thread: enter the namespace; limit
-  it to no further namespaces; keep six capabilities effective and `CAP_FSETID` permitted only; `no_new_privs`; seccomp
-  (the table in `confine.rs`); then the parent-death signal.
-- **Failure.** An export that fails preparation is not started and the reason is
-  printed; the others are.
-- **Restart.** The descriptors live in the supervisor: it restarts export
-  processes alone, and a restart of the supervisor runs preparation again.
 - **Launchers** may `chown` a new
   volume's `v000` (it is `root:root 0755` otherwise).
+
+### What hostile code in the server can do
+
+The server drops, before the control socket accepts anyone:
+
+- **The host's files.** A mount namespace of its own whose root is an empty
+  read-only `tmpfs`, holding `/proc` of processes alone (`subset=pid`) and,
+  read-only, `/sys/dev/block` and `/proc/fs/ext4` under `/host`. Volumes arrive
+  as detached mounts.
+- **Capabilities.** `SETUID`, `SETGID`, `CHOWN`, `FOWNER`, `DAC_OVERRIDE` and
+  `DAC_READ_SEARCH` stay, `FSETID` permitted only; everything else is gone from
+  every set and the bounding set. No `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`,
+  `NET_ADMIN`, `SYS_RAWIO`, `SYS_CHROOT` or `MKNOD`. `no_new_privs`.
+- **Calls.** A seccomp filter refuses mounts, namespaces, exec, ptrace and
+  other processes' memory, modules, bpf, perf, userfaultfd, io_uring and
+  keyrings (the table in `confine.rs`).
+
+A [test](crates/glidenfs/src/server/confine/tests.rs) (run as root) makes each
+attack from a confined thread and requires each refused: mount, unmount,
+setns, exec, ptrace, host paths, a block device made or found in a volume, and
+adding an address to the host's network.
+
+What is left: code running inside the server could reach every volume open in
+that process, their files and keys, and nothing else of the host. One
+process per volume would not have left that. It is the price of volumes that
+cost kilobytes rather than megabytes, and the code is Rust with no `unsafe`.
 
 ### Who a request is
 
@@ -505,12 +489,9 @@ the `fixture` cargo feature. A release build has neither: it refuses a
 listener without a grant and refuses storage without recovery mode. Tests, the
 verify scripts and the fixture launchers build with `--features fixture`.
 
-The server accepts `[--cgroup DIR MEMORY_BYTES THREADS] [--recovery]
---attested` and repeated groups of
-`ADDRESS PORT ROOT GRANT`, and runs each export in a
-[process of its own](#one-process-per-export). Each listener has exactly one
-grant, and only [`admission`](crates/kernels/src/admission.rs) (Verus, no
-bound) turns evidence into a principal. Default deny.
+Each volume's `ADD` carries one grant, and only
+[`admission`](crates/kernels/src/admission.rs) (Verus, no bound) turns evidence
+into a principal. Default deny. The server is started `--attested`.
 
 * `--attested` (sandbox guests): GRANT is 1
   to 64 comma-separated peer IPv4 addresses. The server receives the address
@@ -566,12 +547,12 @@ admitted at accept and take no pre-authentication slot, but a grant names up
 to 1,024 of them, one for each client an export records, so each is held to
 the per-address cap.
 Process-wide pools share one rule, `glidenfs_kernels::budget` (Verus), applied
-by `pool::Pool` and nothing else: each export has a floor no neighbour can take
-(`total / exports`, at most the ceiling), never exceeds its ceiling, and is
-refused, never queued, beyond either. Connections (1,088, floor at
-least 2) and writeback witness permits (1024, ceiling 128) use it. A server
-whose floors do not fit a pool refuses to start. Lock ranges are bounded per export
-only. The pool's bookkeeping is the kernel's too
+by `pool::Pool` and nothing else: no volume has a share of its own, each has a
+ceiling, the last units of a pool (its reserve) go only to a volume that holds
+nothing, and a request beyond either is refused, never queued. Connections
+(1,088 a volume) and writeback witness permits (128 a volume) use it, so a
+volume can be refused more while others hold the pool, but not its first. Lock
+ranges are bounded per volume only. The pool's bookkeeping is the kernel's too
 (`budget::shared_after_acquire` and `shared_after_release`, Verus).
 Each listener owns a single export rooted at `ROOT/v000`. Use a fresh,
 exclusive directory per export. The launcher rejects overlapping canonical
@@ -706,38 +687,30 @@ the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
 [`crates/wire`](crates/wire/src/lib.rs) holds what both ends put on the wire: the XDR
 codec, the status codes with their errnos, and the messages of the
 [ownership program](crates/wire/src/owner.rs), which the server serves with `--owners`.
-Each server invocation accepts at most 256 exports. Each is a process of its
-own and takes the whole budget of one: 1,088 connections (one for each of the
-1,024 clients it records for a restart, and 64), 1,024 writeback witnesses
-(128 at most), 64 workers, 16 helper lanes, 64 MiB of sessions and its own
-descriptor table. The `--launcher` slot count limits how many exports run at
-once and divides nothing. A small [descriptor limit](#descriptors) lowers the
-connections. New connections over the cap close without an RPC reply, so a
-mount that meets it waits; it is counted as `connections_refused`. Transient
-OS resource failures during poll, accept or
-connection thread spawn pause that listener for 100 ms. Fatal listener failures
-and worker panics stop that export's process, and the supervisor replaces it. A
-slot reserves neither a descriptor nor OS memory. The supervisor holds two
-descriptors per export and two pipes per running process.
+Every volume of the server takes its own budget: 1,088 connections (one for
+each of the 1,024 clients it records for a restart, and 64), 128 writeback
+witnesses and 64 MiB of sessions; connections, witnesses and
+[descriptors](#descriptors) come from pools all volumes share
+([below](#who-can-access-a-volume)). New connections over a cap close without
+an RPC reply, so a mount that meets it waits; it is counted as
+`connections_refused`. Accept errors pause that listener for 100 ms.
 
-**What the launcher must give.** `pids.max` (`THREADS`) of at least 1,280, or
-the server does not start: each connection has a reader thread. `memory.max`
-(`MEMORY_BYTES`) of at least 1 GiB. Measured with one export: 400 KiB idle (and
-some 220 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
-lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. The ids
-owners' logs keep for what they made add at most 96 MiB (see *The server's side
-of giving back*), and a restart holds nothing more. Writes
-fill the rest with cached pages, up to the limit. The host's
-worst case is `MEMORY_BYTES` times the exports.
+**Memory has no limit of its own.** The server makes no cgroup: whatever cgroup
+the launcher starts it in bounds all volumes together, and running out kills
+all of them. Measured for one volume: 360 MiB with 20,000 lock owners and
+130,939 opens, 430 MiB with 1,087 connections as well. Nothing bounds the sum
+over volumes: sessions are capped a volume, not a process. The ids owners'
+logs keep for what they made add at most 96 MiB (see *The server's side of
+giving back*).
 
 A write that is not synced starts its 8 MiB window's writeback once it reaches
-the window's end. Without that a fast writer fills its export's memory with dirty
+the window's end. Without that a fast writer fills the server's memory with dirty
 pages, and Linux 6.12's multi-generational LRU kills it at `memory.max` without
 writing them out, as it does a plain `dd` in a cgroup of the same size. Writes
 that stay inside a window start nothing: a client that writes small pieces all
 over a large file, faster than the kernel's periodic writeback and without a
-COMMIT, can still get its export killed there. The export restarts and the client
-sends those writes again.
+COMMIT, can still get the server killed there, with every volume. It restarts
+and the clients send those writes again.
 
 ### Who reads a connection
 
@@ -886,14 +859,10 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   controller message, not a signal.
 * **Threads** are the loop's: one that waits, one for each request that is running,
   and one timer, none for a connection or an idle volume.
-* **Memory** of the whole export process, page cache included, is capped by
-  `memory.max` of its cgroup: each export is its own process, so one export's
-  64 MiB of buffers is not another's problem. Without a cgroup limit the worst
-  case across exports is exports x 64 MiB (16 GiB at 256 exports).
-* **Descriptors.** See [Descriptors](#descriptors). Each export's process has a
-  limit of its own and divides all of it.
-  A connection holds its socket and nothing else; the loop holds one `epoll`
-  descriptor and two eventfds.
+* **Memory.** Each volume lends at most 64 MiB of request buffers. See above for
+  what bounds the sum.
+* **Descriptors.** See [Descriptors](#descriptors).
+  A connection holds its socket and nothing else.
 
 Not covered: kernel socket buffers, thread stacks and filesystem state.
 
@@ -916,7 +885,7 @@ CREATE_SESSION charges each granted slot a fixed
 `SLOT_BYTES` (3,680: the cached reply of at most 2,128 bytes, the first 1,024
 bytes of the request, a 128-bit digest of the rest and the slot's record). It
 does not grow with `ca_maxrequestsize`, and the request is not copied whole. A
-server has 512 MiB for this; each export gets an equal share, at most 64 MiB,
+volume has at most 64 MiB for this,
 and a principal at most half the export's 1,024 sessions. A session is granted
 what it asks up to 64 slots (`SLOTS`) while every other client the export
 records could still be given 16, and 16 otherwise
@@ -1149,10 +1118,10 @@ fairness guarantee.
 
 ### Shutdown
 
-The supervisor and each export's process register SIGTERM and SIGINT with
-signal-hook. The supervisor closes its listeners, sends SIGTERM to every
-process, waits for them to drain and kills one that has not after 30 seconds. It exits with an error if
-any did not drain cleanly or any export was given up. In a process, failure to
+The server registers SIGTERM and SIGINT with signal-hook. On either it stops
+every volume side by side and exits once all have closed, with an error if any
+did not drain cleanly. Nothing is killed: a volume whose file system hangs
+keeps the process, so the unit that runs it sets `TimeoutStopSec`. Failure to
 write or flush READY stops startup and requests listener shutdown. Diagnostics
 are best effort. A stderr write error must not unwind a worker holding a
 filesystem lock. A blocked output stream can still delay progress.
@@ -1176,78 +1145,14 @@ during service or shutdown makes the exit unsuccessful. This flushes files
 to the mounted filesystem. Draining GlideFS to object storage remains the
 storage owner's responsibility.
 
-## The open helper
-
-Each volume has one helper (`glidenfs-prepare --open`) that opens an object by
-its ext4 handle, inode and generation. The export's process cannot: the call
-needs `CAP_DAC_READ_SEARCH` in the host's user namespace. The preparation
-program starts it on the export's idmapped `v000` mount, in the cgroup
-`export-BASE.open`, and hands the supervisor its control socket. The supervisor
-gives it one socket pair a lane, `min(16, workers)` of them, and hands every
-process of the export the other ends. A lane is answered one request at a time,
-with a descriptor that only names the object (`O_PATH`). The helper ends when
-the last copy of any lane closes, never serving with fewer. An export does not
-say `READY` unless the helper opens its `v000`. The lanes are all made before the
-helper confines itself, and stay: making one later would take new permissions in
-its seccomp filter (`recvmsg` or `socketpair`, and `EPOLL_CTL_ADD`), too much to
-give a process holding that capability for the 65 KiB a volume the idle ones cost.
-
-An idle helper has one thread. Every lane is in one epoll set, armed for one
-event, so one thread takes a request and no other is at that lane until it
-gives it back. It stays at the lane for a tick after each reply (a request that
-follows wakes it alone; through the shared wait, 16 opens at once had up to
-twice the p95), and the export asks on the first free lane, so the threads
-follow how many requests overlap. A thread that takes a request while none waits makes another first
-(`glidenfs_kernels::handle::Crew`, Verus), so a slow or stuck open delays no
-other lane, and there are never more threads than lanes. A made thread ends
-after 1 s without a request if another still waits; the first request after that
-pays for making one. A thread that cannot be made is counted on the
-supervisor's stderr, and requests on other lanes then wait for one that is
-running. Its cgroup's `pids.max` is two threads a lane, so that threads still
-ending do not refuse new ones.
-
-The helper runs as the supervisor's user with that one capability, an empty
-bounding set, not dumpable and under a seccomp allowlist. The allowlist lets it
-make threads and no process: `clone` must carry `CLONE_THREAD`, and `clone3`,
-whose flags a filter cannot read, is answered `ENOSYS` so that libc uses
-`clone`. It refuses inodes
-below 11: 2 is the volume root, whose mode a holder could widen, and the rest
-are the file system's own. A compromised export can name anything on its own
-file system from inode 11 up, `private/` and `lost+found` included. That gives
-it nothing new: it holds the `v000` and `private` mounts already, `lost+found`
-holds only that volume's orphans, and `..` leads out of neither mount. It can
-reach no other file system.
-
-A request that needs an object State does not hold waits up to 5 seconds for
-the reply; after that it is answered DELAY and counted as `open_helper_slow`.
-A helper that is gone cannot be replaced by the export: its process ends with
-status 3, the supervisor's report says the open helper is gone, restarts fail
-the check at start, and the export goes down until a launcher adds it again.
-
 ## What an idle volume costs
 
-887 KiB of the server's cgroup, at 96 idle volumes on 16 CPUs (the ext4 mount,
-its loop device and the storage under it are not in it). Largest first:
-
-| Owner | KiB | Why it stays |
-|---|---|---|
-| Export process, its own pages | 264 | Two threads' stacks, allocator, relocated data. Goes only if an idle volume has no process. |
-| Two cgroups (export, helper): per-CPU memory and objects | about 130 | One out-of-memory kill takes one of the two, and a helper cannot be replaced. The `cpu` controller shares CPU between volumes. Grows with the CPU count. |
-| Open helper, its own pages | 154 | One process per volume holds the capability, for that volume alone. |
-| Page tables | 114 | Two processes. |
-| Unix sockets | about 90 | 16 lanes are 65 of it ([the open helper](#the-open-helper)); the rest control the two processes. |
-| Tasks: kernel stacks, task structures, file tables | about 85 | Three threads. |
-| Inodes, dentries, open files | about 30 | Mostly reclaimable. |
-| Two seccomp filters, the user namespace, mappings, epoll, mounts | the rest | Confinement. |
-
-The totals are from the cgroup's `memory.stat`; the split of kernel objects is
-from tracing allocations, which sees more than the cgroup is charged, so read
-those rows as a ranking.
-
-A static-pie build was measured and not taken: it saved 117 KiB a volume, but
-Linux places a static-pie image of 2 MiB or more on a 2 MiB boundary, leaving
-`glidenfs` (over 3 MiB of code) 19 bits of load address instead of 28, with libc
-at the same base, in the process that reads tenants' bytes.
+A volume is 11 descriptors and its `Export`; it has no thread and no process of
+its own. 1,000 volumes added to one server: 4 threads, 19.6 MiB resident
+(about 18 KiB a volume, start included), 11,015 descriptors, added one by one
+in 25 s including a `glidenfs add` each, and stopped by SIGTERM in 1.2 s, all
+clean ([`proof.py`](verify/one/proof.py), 2 CPUs). The ext4 mount, its loop
+device, the kernel's objects and the storage under it are not in the figure.
 
 ## Filehandles
 
@@ -1258,10 +1163,11 @@ restart change none of it, so there is nothing to record and no limit on the
 number of files. The pseudo-root's handle is that of inode 0.
 
 PUTFH of a handle State holds reads no disk. Otherwise the export checks the
-MAC (STALE), notes State's stamp, asks the helper, and computes the handle
+MAC (STALE), notes State's stamp, opens the object by its ext4 handle
+(`open_by_handle_at`, which `DAC_READ_SEARCH` allows), and computes the handle
 again from the descriptor it got: a mismatch, or an object with no name left,
-is STALE. That covers ext4's generation 0, which means any generation, a late
-reply and a wrong helper. State admits the object only if no name went away
+is STALE. That covers ext4's generation 0, which means any generation. State
+admits the object only if no name went away
 from its hash bucket since the stamp; otherwise the open is made again.
 
 An object is refused with ACCESS, and counted as `object_outside_ids`, when its
@@ -1284,14 +1190,15 @@ for this, and no list of handles given out is kept.
 Such a handle has no check, so anyone who can reach the export can make one.
 What it may open is judged by what it names:
 
-- **Another volume or export:** a volume is a file system of its own with its
-  own helper and process. An inode number names nothing outside it.
+- **Another volume or export:** a volume is a file system of its own, and the
+  object is opened on this volume's mount. An inode number names nothing
+  outside it.
 - **The server's own files** (`private`: the key, the records) are
   on the same file system, owned by the private id, outside every export's
   ids: refused as any object outside them is. `lost+found` holds only the
   volume's own orphans.
 - **The volume root and ext4's own inodes** (below 11), and **generation 0**,
-  which ext4 takes as any generation, are never asked of the helper
+  which ext4 takes as any generation, are never opened
   ([`bare_openable`](crates/kernels/src/handle.rs), Verus).
 - **A removed file whose number was reused** has another generation, and one
   with no name left is refused.
@@ -1313,15 +1220,14 @@ client that is root on AUTH_SYS could claim any user anyway
 
 At start the server raises its soft `RLIMIT_NOFILE` to the hard limit and
 divides it (`glidenfs_kernels::descriptors`, Verus). It refuses to start below
-112, what one export needs, and names the number. The plan proves that
+306 and names the number. The plan proves that
 everything below, held at once, fits the limit.
 
 | Consumer | Descriptors | At most |
 | --- | --- | --- |
-| Standard streams, control pipe, startup files | 8 | 8 |
-| Listener, export root, revocation marker directory | 3 | 3 |
-| Lanes to the volume's open helper | 16 | 16 |
-| Connections: socket, reader's eventfd, callback eventfd | 3 each | 1,088 connections |
+| Standard streams, the control socket and its clients, wake pipes, the event loop, files held briefly | 80 | 80 |
+| Each volume: listener and the loop's copy, the two mounts, tree, private and record directories | 11 | 11 a volume |
+| Connections: the socket | 1 each | 16,384 |
 | Writeback witnesses | 1 each | 1,024, 128 at once |
 | Running requests (lookups, reopens, directory handles, staged files) | set aside | 12,672: six for each of 1,088 readers and 1,024 workers |
 | Resident objects, one pinned descriptor each | | 131,073 |
@@ -1333,12 +1239,10 @@ an owner with a grant holds such files, one client has at most 64 grants and so
 owners with one, and an export 1,024. A limit that does not have them on top of
 the rest can run out: the change that opens the file is then not run.
 
-Each export's process has the limit to itself. Above the minimum, connections,
-writeback and running requests grow with it until they reach their maximum;
-the rest is split equally between the two tables. An export holds as many OPEN
-records as its table, less its writeback ceiling and four objects that one
-request holds: 130,941 open files under systemd's default hard limit of
-524,288, however many exports the server has.
+The limit is the process's, so all volumes share it. A volume that does not
+fit is refused at `ADD` (`full`). Above the minimum, connections,
+writeback and running requests grow with the limit until they reach their
+maximum, and the rest is for volumes and their objects and open files.
 
 A limit below about 150,000 sets aside less than every request could need at
 once. A request that then finds no descriptor is answered DELAY, and another
@@ -1427,7 +1331,7 @@ and unwind. A new lock is added here and to `Rank`.
 | `Routes` | `Backchannel::routes`, one per session | never over a call into `Core` |
 | `Outbox` | a connection's outbox ([`stream.rs`](crates/glidenfs/src/rpc/stream.rs)) | dropping queued replies, which returns their buffers |
 | `Leaf` | a volume's recovery records (held over their fsync), the mail of parked requests, the shared data descriptors, a descriptor's I/O approvals, the staging slots, a connection's place in the loop (`rpc/conn.rs`), a volume's gate and caps (`rpc/served.rs`) | nothing is locked under it |
-| `Shared` | the buffer pool, the pools' and admission counts, a lane to the open helper, the loop's queue, timers and tables (`rpc/event.rs`) | nothing is locked under it, and it belongs to no volume |
+| `Shared` | the buffer pool, the pools' and admission counts, the loop's queue, timers and tables (`rpc/event.rs`) | nothing is locked under it, and it belongs to no volume |
 
 A poisoned lock is reported and fails the request.
 
