@@ -105,9 +105,10 @@ cover the rows.
 | A request of a volume panics | That volume closes and opens again from disk; clients reclaim in a grace period. The others are untouched. |
 | It keeps panicking | Given up after 5 reopenings in a row (an instance that served 30 s starts a new count): the listener closes and `DOWN A P` is said. `STOP`, then `ADD`, starts it again. |
 | A volume cannot be opened at `ADD` | `REFUSED ADD A P invalid` (stderr says why); nothing is held. |
-| A volume's file system hangs | Its requests and its stop wait for it. The control socket and the other volumes keep serving. There is no timeout that kills: `STOPPED` is not said until the close finishes. |
+| A volume's file system hangs | Its requests wait for it. The control socket and the other volumes keep serving. A stop waits 60 s for the drain and the save, then answers `STOPPED A P unclean failed`, never `clean`. The thread stuck on the disk keeps the volume's locks and what it holds of the machine until the disk answers or the process ends, so that folder is not served twice. |
 | The server dies | Every volume stops at once. The launcher starts a new server and adds each volume again; clients reclaim. |
-| SIGTERM or SIGINT | Every volume stops, side by side; each says its `STOPPED` line, then the process exits, with an error if any was not clean. |
+| SIGTERM or SIGINT | Every volume stops, side by side; each says its `STOPPED` line within the same 60 s, then the process exits, with an error if any was not clean. It waits at most another 60 s for the event loop's threads. |
+| The launcher goes away | Nothing stops. The next to connect is told what is served (`SERVING`, then `IDLE` or `BUSY`) and what was given up (`DOWN`); a repeated `ADD` answers `READY` and serves nothing twice. |
 
 A reopening is a server restart to that volume's clients: they reclaim in the
 grace period, and a request that ran but lost its reply can run again (see
@@ -139,7 +140,8 @@ request.
 One command a line; every client is told every line. A client that stops
 reading is dropped, so a launcher reads as lines come. A volume is named
 `ADDRESS PORT`, as two may share a port. A new client is first told the state
-of every volume.
+of every volume: `SERVING A P` and its `IDLE` or `BUSY`, or `DOWN A P`. A volume
+still opening or stopping is told when it gets there.
 
 | Line | Meaning |
 | --- | --- |
@@ -150,9 +152,10 @@ of every volume.
 | `STOP A P` (in) | End this volume alone. |
 | `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make a volume busy. |
 | `READY A P` (out) | It serves; once, not per reopening. |
+| `SERVING A P` (out) | To a client that connects: the volume serves. Not `READY`, which answers the `ADD` that client may be about to send. |
 | `DOWN A P` (out) | Given up. |
 | `STOPPED A P clean [TOKEN]` (out) | `TOKEN`: the clients, opens and locks were saved too ([below](#a-restart-nobody-waits-for)). No connection is left, the server holds no descriptor of the folder (it may be unmounted), and the filesystem was synced after the last request. |
-| `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `failed` (its drain ended in an error), `crashed` (it was being reopened and none drained since), `down` (given up), `unknown` (not served here). |
+| `STOPPED A P unclean REASON` (out) | No data is promised, and after an overdue stop the folder may still be held: `failed` (its drain ended in an error or did not end in time), `crashed` (it was being reopened and none drained since), `down` (given up), `unknown` (not served here). |
 
 A repeated `ADD` with the same words repeats `READY`, and `DOWN` for a volume
 that was given up. A repeated `STOP` is ignored while the volume drains and
@@ -1120,8 +1123,9 @@ fairness guarantee.
 
 The server registers SIGTERM and SIGINT with signal-hook. On either it stops
 every volume side by side and exits once all have closed, with an error if any
-did not drain cleanly. Nothing is killed: a volume whose file system hangs
-keeps the process, so the unit that runs it sets `TimeoutStopSec`. Failure to
+did not drain cleanly. A volume whose disk does not answer is given up after
+60 s, but a thread the kernel holds in uninterruptible sleep keeps the process,
+so the unit that runs it still sets `TimeoutStopSec`. Failure to
 write or flush READY stops startup and requests listener shutdown. Diagnostics
 are best effort. A stderr write error must not unwind a worker holding a
 filesystem lock. A blocked output stream can still delay progress.
