@@ -488,7 +488,7 @@ fn tick(export: &Export) {
 }
 
 /// A listener on the loop. Dropping it closes the listener, after a call of
-/// its `accept` that is running returns.
+/// its `accept` that is running returns: the port is free when the drop is.
 pub(crate) struct Listening {
     event_loop: Arc<Loop>,
     token: u64,
@@ -501,6 +501,10 @@ impl Drop for Listening {
         self.event_loop.forget(listener, self.token);
         if let Ok(mut accept) = lock_io(&self.acceptor.accept) {
             accept.take();
+        }
+        // A thread that had taken the entry holds the socket a moment longer.
+        while Arc::strong_count(&self.acceptor) > 1 {
+            std::thread::yield_now();
         }
     }
 }

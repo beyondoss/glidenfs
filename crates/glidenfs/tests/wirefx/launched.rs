@@ -278,6 +278,25 @@ impl Launched {
         self.expect(&format!("READY {LO} {}", folder.port))
     }
 
+    /// `serve` on a port this process has just closed. A process another test
+    /// is spawning holds a copy of the closed socket until it execs, so the
+    /// bind can be refused for that long (port.rs).
+    pub(crate) fn serve_freed(&mut self, folder: &Folder) -> Res<()> {
+        let end = Instant::now() + WAIT;
+        let refused = format!("REFUSED ADD {LO} {} listen", folder.port);
+        loop {
+            self.add(folder, "")?;
+            let line = self.line()?;
+            if line == format!("READY {LO} {}", folder.port) {
+                return Ok(());
+            }
+            if line != refused || Instant::now() >= end {
+                return fail(format!("expected READY, got {line:?}; {}", self.stderr()));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub(crate) fn stop(&mut self, folder: &Folder) -> Res<String> {
         self.tell(&format!("STOP {LO} {}", folder.port))?;
         let line = self.line()?;
@@ -312,7 +331,11 @@ impl Launched {
         use rustix::fs::{FlockOperation, flock};
         let tree = std::fs::File::open(root.join("v000")).map_err(|e| e.to_string())?;
         match flock(&tree, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(false),
+            // Not by closing: a process another test is spawning holds a copy
+            // of the descriptor until it execs, and the lock with it.
+            Ok(()) => flock(&tree, FlockOperation::Unlock)
+                .map(|()| false)
+                .map_err(|e| e.to_string()),
             Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
             Err(e) => Err(e.to_string()),
         }

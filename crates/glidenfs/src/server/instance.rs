@@ -165,11 +165,23 @@ pub(super) fn close(serving: Serving, port: u16) -> Closed {
     Closed { drained, saved }
 }
 
-/// Drop `export` and wait for whoever else holds it.
+/// Wait for whoever else holds `export`, then drop it and its volume here, so
+/// that the lock on the tree is free when this returns. A count that reads
+/// zero is not enough: the last holder may still be inside the drop.
 pub(super) fn release(export: Arc<Export>) {
-    let held = Arc::downgrade(&export);
+    let export = sole(export);
+    let volume = Arc::clone(&export.volume);
     drop(export);
-    while held.strong_count() > 0 {
+    drop(sole(volume));
+}
+
+/// `held`, once nothing else holds it.
+fn sole<T>(mut held: Arc<T>) -> T {
+    loop {
+        match Arc::try_unwrap(held) {
+            Ok(value) => return value,
+            Err(shared) => held = shared,
+        }
         thread::sleep(WAIT);
     }
 }

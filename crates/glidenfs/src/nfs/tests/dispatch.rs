@@ -1687,7 +1687,13 @@ fn a_listener_on_the_loop_accepts_until_dropped() -> Result<()> {
             assert_eq!(read_reply(&mut client)?.0, serial);
         }
         drop(listening);
-        assert!(TcpStream::connect(address).is_err(), "still listening");
+        // A process another test is spawning holds a copy of the socket until
+        // it execs, so it can listen a moment longer.
+        let end = Instant::now() + WAIT;
+        while TcpStream::connect(address).is_ok() {
+            assert!(Instant::now() < end, "still listening");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         Ok(())
     })
 }

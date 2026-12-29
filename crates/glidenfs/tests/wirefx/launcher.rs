@@ -435,7 +435,7 @@ fn an_add_serves_one_more_export_or_says_why_not() -> Res<()> {
     server.add(b, "")?;
     refused(&mut server, b, "listen")?;
     drop(taken);
-    server.serve(b, "")?;
+    server.serve_freed(b)?;
     server.serve(c, "")?;
     assert_eq!(server.stop(c)?, "clean");
     // Nothing is left of the server when its last export goes: it waits.
