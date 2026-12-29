@@ -26,6 +26,8 @@ pub(super) enum Source {
     Mounts {
         tree: OwnedFd,
         private: OwnedFd,
+        /// The file system both are on: this volume's alone.
+        dev: u64,
         /// The identity settings, as words of the `ADD` line.
         settings: String,
         window: Window,
@@ -36,10 +38,10 @@ pub(super) enum Source {
 }
 
 impl Source {
-    /// The tree's mount, when the volume came as descriptors.
-    pub(super) fn tree(&self) -> Option<&OwnedFd> {
+    /// The device of the volume's file system, when it came as descriptors.
+    pub(super) fn dev(&self) -> Option<u64> {
         match self {
-            Self::Mounts { tree, .. } => Some(tree),
+            Self::Mounts { dev, .. } => Some(*dev),
             #[cfg(any(test, feature = "fixture"))]
             Self::Path => None,
         }
@@ -52,6 +54,7 @@ impl Source {
                 private,
                 settings,
                 window,
+                ..
             } => {
                 let mut root = VolumeRoot::within(tree, private)?;
                 let owned: Owned =
@@ -148,6 +151,9 @@ pub(super) fn close(serving: Serving, port: u16) -> Closed {
     } = serving;
     drop(listening);
     served.close();
+    // A disk that does not answer holds this thread, asleep, and the volume's
+    // tree lock: its stop is given up elsewhere (`volumes`), which keeps the
+    // folder refused until this returns.
     while !served.closed_within(CLOSING) {}
     drop(served);
     let drained = export.drain();
@@ -175,13 +181,16 @@ pub(super) fn release(export: Arc<Export>) {
     drop(sole(volume));
 }
 
-/// `held`, once nothing else holds it.
+/// `held`, once nothing else holds it. A holder that stays is looked for less
+/// and less often.
 fn sole<T>(mut held: Arc<T>) -> T {
+    let mut wait = WAIT;
     loop {
         match Arc::try_unwrap(held) {
             Ok(value) => return value,
             Err(shared) => held = shared,
         }
-        thread::sleep(WAIT);
+        thread::sleep(wait);
+        wait = wait.saturating_mul(2).min(CLOSING);
     }
 }

@@ -6,7 +6,7 @@
 //! blocks come from ext4's reserve, which the preparation program gives to
 //! the private id.
 use super::AsPrivate;
-use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
+use super::checked::{self as fs, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
 use std::{
     fs::File,
     io::{self, Write},
@@ -202,7 +202,7 @@ impl Directory {
     pub(crate) fn names(&self) -> io::Result<Vec<String>> {
         self.on.run(|| {
             let mut names = Vec::new();
-            for entry in fs::Dir::read_from(&self.file)? {
+            for entry in fs::entries(&self.file)? {
                 if let Ok(name) = entry?.file_name().to_str() {
                     names.push(name.to_owned());
                 }

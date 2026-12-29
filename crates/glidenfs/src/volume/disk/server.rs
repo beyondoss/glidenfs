@@ -1,8 +1,8 @@
 //! What the server opens and does for itself. No request's user is asked.
 use super::*;
 use crate::status::ACCESS;
+use fs::RenameFlags;
 use name_to_handle_at::{FileHandle, open_by_handle_at};
-use rustix::fs::RenameFlags;
 use std::cell::Cell;
 
 /// The pin of what `name` shows in `dir`.
@@ -91,7 +91,7 @@ pub(in crate::volume) fn remove_private(
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let here = fs::openat2(dir, name, flags, Mode::empty(), RESOLVE)?;
         let mut left = Vec::new();
-        for entry in fs::Dir::read_from(&here)? {
+        for entry in fs::entries(&here)? {
             let entry = entry?;
             let name = entry.file_name().to_bytes();
             if private(name) {

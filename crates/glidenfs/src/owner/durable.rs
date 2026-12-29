@@ -158,7 +158,14 @@ impl Ownership {
     /// write out what it wrote, then move its mark. A file is forgotten only
     /// once the mark that covers it is on disk.
     fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
-        touched::write_out(&self.touched_by(owner)?)?;
+        let files = self.touched_by(owner)?;
+        if let Err(e) = touched::write_out(&files) {
+            // This sync fails for it; the next is asked afresh.
+            files.iter().for_each(|file| file.told());
+            return Err(e);
+        }
+        // The charges of what is closed below come back here.
+        drop(files);
         {
             let store =
                 lock(&self.store).map_err(|_status| io::Error::other("ownership store lock"))?;
@@ -196,7 +203,7 @@ impl Ownership {
         ))
     }
 
-    fn touched_by(&self, owner: OwnerId) -> io::Result<Vec<Arc<File>>> {
+    fn touched_by(&self, owner: OwnerId) -> io::Result<Vec<Arc<Written>>> {
         let table =
             lock(&self.table).map_err(|_status| io::Error::other("ownership table lock"))?;
         Ok(table
@@ -207,47 +214,71 @@ impl Ownership {
     }
 
     /// Change `at` of `owner` is about to write to `id`: hold the file for the
-    /// next sync, opened by `open` before the write. With [`touched::HELD`]
-    /// held, those are written out first; the next mark covers them.
+    /// next sync, opened by `open` before the write. Without a descriptor for
+    /// it, DELAY before anything is opened: the change is sent again.
     pub(super) fn touching(
         &self,
         owner: OwnerId,
         id: ObjectId,
         at: u64,
         open: impl FnOnce() -> Result<File>,
-    ) -> Result<Arc<File>> {
-        let (full, holds) = {
+    ) -> Result<Arc<Written>> {
+        let full = {
             let mut table = lock(&self.table)?;
             let touched = table.touched.entry(owner).or_default();
             if let Some(file) = touched.again(id, at) {
                 return Ok(file);
             }
-            (touched.full(), touched.any())
+            touched.full()
         };
-        let mut charge = self.charge();
-        if full || (charge.is_none() && holds) {
-            // This owner's changes run one at a time: none of these is being
-            // written.
-            let written = self
-                .touched_by(owner)
-                .and_then(|files| touched::write_out(&files));
-            if let Err(e) = written {
-                report(format_args!("an owner's writes not written out: {e}"));
-                return Err(IO);
+        let charge = match self.account.owners_data() {
+            Some(charge) if !full => charge,
+            spare => {
+                drop(spare);
+                self.close_idle(owner, full)?;
+                self.account.owners_data().ok_or(DELAY)?
             }
-            if let Some(touched) = lock(&self.table)?.touched.get_mut(&owner) {
-                touched.written(at.saturating_sub(1));
-            }
-            charge = charge.or_else(|| self.charge());
-        }
-        let file = Arc::new(open()?);
-        lock(&self.table)?.touched.entry(owner).or_default().hold(
-            id,
-            Arc::clone(&file),
-            at,
-            charge.flatten(),
-        );
+        };
+        let file = Written::new(open()?, charge);
+        lock(&self.table)?
+            .touched
+            .entry(owner)
+            .or_default()
+            .hold(id, Arc::clone(&file), at);
         Ok(file)
+    }
+
+    /// Write out and close the files nothing is using: `owner`'s when it holds
+    /// its most, every owner's when the volume has no descriptor. A file that
+    /// cannot be written out stays, for its owner's sync to fail on.
+    fn close_idle(&self, owner: OwnerId, full: bool) -> Result<()> {
+        let idle: Vec<(OwnerId, Idle)> = lock(&self.table)?
+            .touched
+            .iter()
+            .filter(|(of, _)| !full || **of == owner)
+            .flat_map(|(of, touched)| touched.idle().map(|idle| (*of, idle)))
+            .collect();
+        idle.iter().for_each(|(_, idle)| idle.file.start());
+        let written: Vec<_> = idle
+            .into_iter()
+            .filter(|(_, idle)| match idle.file.wait() {
+                Ok(()) => true,
+                Err(e) => {
+                    report(format_args!("an owner's writes not written out: {e}"));
+                    false
+                }
+            })
+            .collect();
+        let mut table = lock(&self.table)?;
+        for (of, idle) in written {
+            if let Some(touched) = table.touched.get_mut(&of) {
+                touched.close(idle);
+            }
+        }
+        if full && table.touched.get(&owner).is_some_and(Touched::full) {
+            return Err(DELAY);
+        }
+        Ok(())
     }
 
     pub(super) fn persist(&self, generation: u64) -> Result<()> {
@@ -266,3 +297,6 @@ impl Ownership {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

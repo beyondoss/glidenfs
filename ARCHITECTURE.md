@@ -44,7 +44,11 @@ later), and sends them to the server with the `ADD` line, as descriptors. It
 prints the server's answer and exits, 0 only for `READY`. The server checks the
 descriptors itself and refuses (`invalid`) a mount that is not the root of a
 detached `nodev,nosuid` mount, is not owned inside the window, is on another
-file system than its pair, or is already served.
+file system than its pair. A volume is a file system of its own: an `ADD` of
+one that another volume is served from, is opening from or is still stopping on
+is refused (`exists`, or `stopping` once its stop was given up on). Whether a
+mount is idmapped cannot be asked of a detached one, which is in no mount
+table: the server sees only that its root's owner is inside the window.
 
 A fixture build (never released) runs without `--ids`, unconfined, and also
 takes `ADD ... direct` and `ADDRESS PORT ROOT GRANT` groups on its command line:
@@ -105,7 +109,7 @@ cover the rows.
 | A request of a volume panics | That volume closes and opens again from disk; clients reclaim in a grace period. The others are untouched. |
 | It keeps panicking | Given up after 5 reopenings in a row (an instance that served 30 s starts a new count): the listener closes and `DOWN A P` is said. `STOP`, then `ADD`, starts it again. |
 | A volume cannot be opened at `ADD` | `REFUSED ADD A P invalid` (stderr says why); nothing is held. |
-| A volume's file system hangs | Its requests wait for it. The control socket and the other volumes keep serving. A stop waits 60 s for the drain and the save, then answers `STOPPED A P unclean failed`, never `clean`. The thread stuck on the disk keeps the volume's locks and what it holds of the machine until the disk answers or the process ends, so that folder is not served twice. |
+| A volume's file system hangs | Its requests wait for it. The control socket and the other volumes keep serving. A stop waits 60 s for the drain and the save, then answers `STOPPED A P unclean failed`, never `clean`. The thread stuck on the disk keeps the volume's locks and what it holds of the machine until the disk answers or the process ends, so that folder is not served twice: an `ADD` of it answers `stopping`. |
 | The server dies | Every volume stops at once. The launcher starts a new server and adds each volume again; clients reclaim. |
 | SIGTERM or SIGINT | Every volume stops, side by side; each says its `STOPPED` line within the same 60 s, then the process exits, with an error if any was not clean. It waits at most another 60 s for the event loop's threads. |
 | The launcher goes away | Nothing stops. The next to connect is told what is served (`SERVING`, then `IDLE` or `BUSY`) and what was given up (`DOWN`); a repeated `ADD` answers `READY` and serves nothing twice. |
@@ -362,7 +366,8 @@ its own user namespace and two mounts.
 
 ### What hostile code in the server can do
 
-The server drops, before the control socket accepts anyone:
+The server binds the control socket first, while its path on the host can
+still be reached, then drops all of this and only then listens:
 
 - **The host's files.** A mount namespace of its own whose root is an empty
   read-only `tmpfs`, holding `/proc` of processes alone (`subset=pid`) and,
@@ -707,7 +712,7 @@ another needs (`glidenfs/src/account.rs`; the decision is
 | Pool | Size | A volume's floor | What draws on it |
 | --- | --- | --- | --- |
 | State memory | `--memory MIB`, else a quarter of the machine's | 512 KiB, and 1 MiB for its record of removed names | clients, sessions and their replay bytes, stateids, ranges, handles |
-| Descriptors | what the descriptor plan leaves for objects | 11 for itself, 16 handles and 8 more, 4 data | pins, opens' data descriptors, owners' files |
+| Descriptors | what the descriptor plan leaves for objects | 11 for itself and 1 for an owner's write, 16 handles and 8 more, 4 data | pins, opens' data descriptors, owners' files |
 | Buffers | half of `--memory` | 2 MiB | request and reply buffers |
 
 A volume takes its floors at `ADD`, or is refused (`REFUSED ADD A P full`).
@@ -751,8 +756,8 @@ threads that wait on that set, and one timer thread.
   `MAX_THREADS` = 4,096, of which requests may hold all but `RESERVED_THREADS` = 64.
 * A request that may block is run after the reading side is given back and the socket
   armed, so the next record is another thread's.
-* A panic in a request fences its volume: its connections close and the other volumes
-  go on.
+* A panic in a request, or anywhere in a connection's turn or in accepting
+  one, fences its volume: its connections close and the other volumes go on.
 
 ### Which thread runs a request
 
@@ -1252,7 +1257,7 @@ everything below, held at once, fits the limit.
 | Consumer | Descriptors | At most |
 | --- | --- | --- |
 | Standard streams, the control socket and its clients, wake pipes, the event loop, files held briefly | 80 | 80 |
-| Each volume: listener and the loop's copy, the two mounts, tree, private and record directories | 11 | 11 a volume |
+| Each volume: listener and the loop's copy, the two mounts, tree, private and record directories, and one kept for an owner's write | 12 | 12 a volume |
 | Connections: the socket | 1 each | 16,384 |
 | Writeback witnesses | 1 each | 1,024, 128 at once |
 | Running requests (lookups, reopens, directory handles, staged files) | set aside | 12,672: six for each of 1,088 readers and 1,024 workers |
@@ -1260,11 +1265,16 @@ everything below, held at once, fits the limit.
 | OPEN data descriptors (the data slots) | as many as resident objects | 131,073 |
 | Owners' files, with `--owners` | from the volume's data descriptors: 64 an owner written and not yet synced (`touched::HELD`), 64 kept (`KEPT`) | 8,192 one client, 131,072 an export |
 
-The last row draws on the data descriptors. Without one, a file found for an
-owner is not kept, and an owner's written files are written out first, so that
-it holds one, which nothing is charged for. Only an owner with a grant holds
-such files, one client has at most 64 grants and so owners with one, and an
-export 1,024.
+The last row draws on the data descriptors, and no descriptor is held that was
+not charged for. Without one, a file found for an owner is not kept, and an
+owner's write first writes out and closes the written files that nothing is
+using, any owner's of the same volume. If that frees none, the change is
+answered DELAY before anything is opened and is sent again. Opens cannot take
+the one descriptor a volume keeps for this, so a retry gets through once the
+write using it is done. A write-out that fails there stays with its file until
+its owner's next sync has failed for it. Only an owner with a grant holds such
+files, one client has at most 64 grants and so owners with one, and an export
+1,024.
 
 The limit is the process's, so all volumes share it. A volume that does not
 fit is refused at `ADD` (`full`). Above the minimum, connections,
@@ -1357,7 +1367,7 @@ and unwind. A new lock is added here and to `Rank`.
 | `Backchannels` | `Backchannels::table` ([`table.rs`](crates/glidenfs/src/session/callback/table.rs)) | opening or closing a session's channel, under State's |
 | `Routes` | `Backchannel::routes`, one per session | never over a call into `Core` |
 | `Outbox` | a connection's outbox ([`stream.rs`](crates/glidenfs/src/rpc/stream.rs)) | dropping queued replies, which returns their buffers |
-| `Leaf` | a volume's recovery records (held over their fsync), the mail of parked requests, the shared data descriptors, a descriptor's I/O approvals, the staging slots, a connection's place in the loop (`rpc/conn.rs`), a volume's gate and caps (`rpc/served.rs`) | nothing is locked under it |
+| `Leaf` | a volume's recovery records (held over their fsync), the mail of parked requests, the shared data descriptors, a descriptor's I/O approvals, the staging slots, a connection's place in the loop (`rpc/conn.rs`), a volume's gate and caps (`rpc/served.rs`), an owner's written file (held over its write-out, `owner/touched.rs`) | nothing of a volume is locked under it, at most a `Shared` one |
 | `Shared` | the buffer pool, the pools' and admission counts, the loop's queue, timers and tables (`rpc/event.rs`) | nothing is locked under it, and it belongs to no volume |
 
 A poisoned lock is reported and fails the request.
@@ -1374,6 +1384,22 @@ after a kill, so its clients reclaim in a grace period. It is reported each time
 and counted (`volumes_fenced_by_panic`). State half changed by a panic is never
 read again: its lock is poisoned, and `Core` refuses whatever is asked of it.
 The other volumes are untouched.
+
+### What ends the whole process
+
+Each of these ends every volume at once; the launcher restarts the server and
+clients reclaim. None is something a client or a launcher can send.
+
+| Cause | Why it cannot go on |
+| --- | --- |
+| A thread cannot switch, check or restore its identity (`identity.rs`) | it would act as the wrong id |
+| A panic in the beat, timer or a worker thread outside a request (`report::vital`) | every volume waits for that thread |
+| A lock every volume needs was held through a panic (`Ranked::vital`) | the queue, timers or watched list behind it is half changed |
+| A panic of the control (main) thread, or a panic while unwinding, a stack overflow, a failed allocation | the process's own behaviour |
+
+A thread that opens or closes one volume catches its own panic and reports that
+volume as failed to open, or closed uncleanly. A close whose thread cannot be
+started waits and is tried again.
 
 ## Files and locks
 

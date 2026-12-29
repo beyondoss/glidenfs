@@ -165,7 +165,8 @@ impl Files<'_> {
             return Ok((first, seed));
         }
         let path = Path::new(std::ffi::OsStr::from_bytes(name));
-        let id = object::of_name(&self.volume.identity_key, dir.pin, path, 0)?;
+        let key = &self.volume.identity_key;
+        let id = who.run(|| object::of_name(key, dir.pin, path, 0))?;
         let mut first = Some(first);
         let (value, stat) = self.core.settled_from(id, seed, || match first.take() {
             Some(stat) => Ok(stat),

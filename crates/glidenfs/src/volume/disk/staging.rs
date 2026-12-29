@@ -180,7 +180,7 @@ impl Staging {
         let folder = self.folder()?;
         let numbers: Vec<usize> = AsPrivate::private().run(|| -> io::Result<_> {
             let mut numbers = Vec::new();
-            for entry in fs::Dir::read_from(folder)? {
+            for entry in fs::entries(folder)? {
                 let entry = entry?;
                 let name = entry.file_name().to_str().ok();
                 numbers.extend(name.and_then(|name| name.parse::<usize>().ok()));

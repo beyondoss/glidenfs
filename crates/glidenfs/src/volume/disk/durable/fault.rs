@@ -107,6 +107,10 @@ mod armed {
                     Ok(())
                 }
                 Action::Stall(path) => {
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "a test's marker, outside every export"
+                    )]
                     std::fs::write(path, b"")?;
                     loop {
                         std::thread::park();

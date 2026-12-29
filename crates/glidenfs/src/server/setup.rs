@@ -21,6 +21,10 @@ pub(super) struct Group<'a> {
 /// The groups of a fixture's command line: each with a grant, a tenant
 /// address and a root that neither nests with nor equals another's.
 #[cfg(any(test, feature = "fixture"))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a fixture's command line, read before any identity is switched"
+)]
 pub(super) fn groups<'a>(flags: &Flags, args: &'a [OsString]) -> io::Result<Vec<&'a [OsString]>> {
     if args.is_empty() || !args.len().is_multiple_of(4) {
         return Err(usage());
@@ -73,6 +77,10 @@ fn access(flags: &Flags, address: &str, grant: &str) -> io::Result<(Ipv4Addr, Ac
         #[cfg(feature = "fixture")]
         false => {
             // Only the disposable, restricted QEMU fixture binds the guest interface.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "the fixture's own marker, no tenant's path"
+            )]
             let guest = Path::new("/run/glidenfs-fixture").is_file();
             let local = if guest {
                 Ipv4Addr::new(10, 0, 2, 15)

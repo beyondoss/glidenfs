@@ -25,7 +25,7 @@ use rustix::{
 };
 use std::{
     collections::HashMap,
-    fs::{File, Metadata, OpenOptions},
+    fs::{File, Metadata},
     io,
     os::{
         fd::AsRawFd,
