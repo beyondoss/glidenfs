@@ -33,13 +33,16 @@ use crate::{
     xdr::Output,
 };
 pub(crate) use conn::configure;
-pub(crate) use event::{Accept, Listening, Loop, Served, WORKER_NAME};
+// The single process accepts through `Loop::listen`.
+#[allow(unused_imports)]
+pub(crate) use event::{Accept, Listening, WORKER_NAME};
+pub(crate) use event::{Loop, Served};
 pub(crate) use frame::ReplyFrame;
 use glidenfs_kernels::admission::Principal;
 #[cfg(test)]
 pub(crate) use lend::owner_results;
 use record::LAST;
-pub(crate) use served::{Parked, park};
+pub(crate) use served::park;
 use served::{Kind, Ticket, Verdict, Volume};
 use std::{
     io::{self, Write},

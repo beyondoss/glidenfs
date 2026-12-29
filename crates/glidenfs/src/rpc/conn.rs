@@ -112,7 +112,7 @@ struct Slot {
 pub(super) struct Member {
     pub(super) volume: Arc<Volume>,
     pub(super) token: u64,
-    pub(super) held: Option<Box<dyn Any + Send>>,
+    pub(super) held: Option<Box<dyn Any + Send + Sync>>,
 }
 
 impl Drop for Member {
@@ -187,10 +187,9 @@ impl Conn {
     /// The connection was woken: by its socket (`writable`: it has room), or
     /// by the loop's queue.
     pub(super) fn woken(&self, writable: bool) {
-        let Some(mut state) = self.take(writable) else {
+        let Some((mut state, mut writable)) = self.take(writable) else {
             return;
         };
-        let mut writable = writable;
         loop {
             let was_ending = state.ending.is_some();
             let turn = catch_unwind(AssertUnwindSafe(|| self.turn(&mut state, writable)));
@@ -216,52 +215,67 @@ impl Conn {
             match next {
                 Next::Arm { read, by } => {
                     self.schedule(&mut state, by);
-                    let Some(back) = self.put_back(state, read) else {
+                    let Some(back) = self.put_back(state, read, false) else {
                         return;
                     };
                     (state, writable) = back;
                 }
                 Next::Run(job) => {
-                    // Armed first: the next record is another thread's.
-                    let by = self.idle_by(&state);
-                    self.schedule(&mut state, by);
-                    let back = self.put_back(state, true);
-                    job.run(&self.member.volume.export);
-                    let Some(back) = back else {
-                        return;
-                    };
-                    (state, writable) = back;
+                    // Given up first: this thread may stay in the request
+                    // as long as its disk likes, and the next record, or a
+                    // stalled send, is another's.
+                    let stall = self.replies.expiry(self.socket.timeouts().1);
+                    let by = [stall.ok().flatten(), self.idle_by(&state)];
+                    self.schedule(&mut state, by.into_iter().flatten().min());
+                    self.put_back(state, true, true);
+                    return job.run(&self.member.volume.export);
                 }
                 Next::End => return self.finish(state),
             }
         }
     }
 
-    fn take(&self, writable: bool) -> Option<Box<State>> {
+    fn take(&self, writable: bool) -> Option<(Box<State>, bool)> {
         let mut slot = lock_io(&self.slot).ok()?;
         let state = slot.state.take();
+        if state.is_some() {
+            // What was left for whoever came next.
+            slot.woken = false;
+        }
         if state.is_none() {
             slot.woken = true;
             slot.writable |= writable;
         }
-        state
+        let writable = state.is_some() && std::mem::take(&mut slot.writable) || writable;
+        state.map(|state| (state, writable))
     }
 
     /// Put the state back and arm the socket, under one lock: whoever is woken
     /// next finds it, and arms after. The state comes back if something came
-    /// for the connection meanwhile.
-    fn put_back(&self, state: Box<State>, read: bool) -> Option<(Box<State>, bool)> {
+    /// for the connection meanwhile, unless this thread has a request to run
+    /// (`runs`): then the queue hands that on too.
+    fn put_back(
+        &self,
+        state: Box<State>,
+        read: bool,
+        runs: bool,
+    ) -> Option<(Box<State>, bool)> {
         let mut slot = lock_io(&self.slot).ok()?;
-        if std::mem::take(&mut slot.woken) {
+        let woken = std::mem::take(&mut slot.woken);
+        if woken && !runs {
             return Some((state, std::mem::take(&mut slot.writable)));
         }
         let buffered = read && state.inbox.is_some();
         let mut events = EventFlags::empty();
         events.set(EventFlags::IN | EventFlags::RDHUP, read);
-        // A socket with room is ready at once: how bytes already read, of
-        // which the socket says nothing, wake a thread.
-        events.set(EventFlags::OUT, buffered || self.replies.stalled());
+        events.set(EventFlags::OUT, self.replies.stalled());
         slot.state = Some(state);
+        #[cfg(test)]
+        if let Ok(mut hook) = self.member.volume.probe.before_arm.lock()
+            && let Some(hook) = hook.as_mut()
+        {
+            hook();
+        }
         // With nothing to wait for it stays disarmed: a hung-up socket would
         // otherwise wake a thread for ever.
         if !events.is_empty()
@@ -273,6 +287,11 @@ impl Conn {
         {
             report(format_args!("connection: cannot arm: {e}"));
             self.socket.stop_reading();
+            self.member.volume.event_loop.wake(self.member.token);
+        }
+        // The socket says nothing of bytes already read: the queue does, for
+        // the next thread, whether or not the socket has room.
+        if buffered || woken {
             self.member.volume.event_loop.wake(self.member.token);
         }
         None
@@ -542,7 +561,12 @@ impl Conn {
         // A send that failed is why the connection ended, whatever the reading
         // saw after the shutdown.
         let why = state.ending.take().unwrap_or(Ok(()));
-        said(self.replies.failure().and(why));
+        let ended = self.replies.failure().and(why);
+        #[cfg(test)]
+        if let Ok(mut said) = volume.probe.ended.lock() {
+            said.push(ended.as_ref().copied().map_err(io::Error::kind));
+        }
+        said(ended);
         volume
             .event_loop
             .forget(self.socket.descriptor(), self.member.token);

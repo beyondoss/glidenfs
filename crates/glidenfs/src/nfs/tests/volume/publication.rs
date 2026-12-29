@@ -28,7 +28,7 @@ impl Book {
     fn boot(&self) -> Result<Fixture> {
         let mut f = Fixture::new()?;
         fs::write(f.root.join("item"), b"keep these bytes")?;
-        f.export.recover_from(&self.0.root)?;
+        f.export_mut()?.recover_from(&self.0.root)?;
         f.export.core.freeze_for_test();
         Ok(f)
     }

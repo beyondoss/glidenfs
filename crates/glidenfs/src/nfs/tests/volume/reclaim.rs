@@ -52,7 +52,7 @@ fn recovery(clients: &[(&[u8], Before)]) -> Result<Recovery> {
     let mut before = Fixture::new()?;
     fs::write(before.root.join("item"), b"data")?;
     let book = before.root.clone();
-    before.export.recover_from(&book)?;
+    before.export_mut()?.recover_from(&book)?;
     let mut published = vec![];
     for (owner, how) in clients {
         let (session, _) = before.owned_session(owner, 256, 8192, 256)?;
@@ -71,7 +71,7 @@ fn recovery(clients: &[(&[u8], Before)]) -> Result<Recovery> {
     }
     let mut after = Fixture::new()?;
     fs::write(after.root.join("item"), b"data")?;
-    after.export.recover_from(&book)?;
+    after.export_mut()?.recover_from(&book)?;
     Ok(Recovery {
         _before: before,
         after,
@@ -407,7 +407,7 @@ fn started(disk: &Ext4, change: impl FnOnce(&mut Policy)) -> Result<Fixture> {
     // No root of its own: what it serves outlives it, for the next start.
     Ok(Fixture {
         root: PathBuf::new(),
-        export,
+        export: export.into(),
         disk: None,
     })
 }

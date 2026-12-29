@@ -51,6 +51,19 @@ pub(super) struct Volume {
     fenced: Box<dyn Fn() + Send + Sync>,
     fired: AtomicBool,
     caps: Mutex<Caps>,
+    #[cfg(test)]
+    pub(super) probe: Probe,
+}
+
+/// What a test sees of a volume's connections.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Probe {
+    /// Runs when a connection's state is back and its socket not yet armed:
+    /// the window a test writes into.
+    pub(super) before_arm: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Why each connection that has ended did.
+    pub(super) ended: Mutex<Vec<Result<(), std::io::ErrorKind>>>,
 }
 
 impl Volume {
@@ -77,6 +90,8 @@ impl Volume {
             fenced,
             fired: AtomicBool::new(false),
             caps: Mutex::new(CAPS),
+            #[cfg(test)]
+            probe: Probe::default(),
         })
     }
 
@@ -207,6 +222,17 @@ impl Volume {
     pub(super) fn set_caps(&self, caps: Caps) {
         if let Ok(mut held) = lock(&self.caps) {
             *held = caps;
+        }
+    }
+
+    /// The closing flag alone, with no socket shut.
+    #[cfg(test)]
+    pub(super) fn flag(&self) {
+        self.closing.store(true, Ordering::Release);
+        if let Ok(gate) = lock(&self.gate) {
+            for &token in gate.connections.keys() {
+                self.event_loop.wake(token);
+            }
         }
     }
 

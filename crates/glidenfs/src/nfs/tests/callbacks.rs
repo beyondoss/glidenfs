@@ -8,7 +8,6 @@ use crate::session::callback_client::{
     answer, backchannel_ctl, bring_up, create_again, create_fore, create_shaped, deliver, flush,
     lease_renewed, new_client, next_call, none, offer, recall, restage, run_while_routes_held,
     scarce_export, space_export, started, started_scarce, started_sized, sys, sys_named, wake,
-    wake_after,
 };
 use crate::status::{INVAL, NO_SPACE};
 use crate::testing::session_bytes;
@@ -986,8 +985,6 @@ fn a_compound_during_a_slot_recall_does_not_wait_for_the_reply() -> Result<()> {
 // was dropped does not stay on the connection's list.
 #[test]
 fn a_back_connection_carries_a_session_once_and_forgets_dead_ones() -> Result<()> {
-    use rustix::fs::{OFlags, fcntl_getfl};
-    use rustix::io::{FdFlags, fcntl_getfd};
     let (export, id, mut bindings) = started(&[none()])?;
     export.bind(&mut bindings, id, crate::testing::BACK)?;
     export.bind(&mut bindings, id, crate::testing::BACK)?;

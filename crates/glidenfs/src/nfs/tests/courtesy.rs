@@ -62,7 +62,7 @@ impl Fixture {
         export.core.freeze_for_test();
         Ok(Self {
             root,
-            export,
+            export: export.into(),
             disk: None,
         })
     }
@@ -540,7 +540,7 @@ fn an_anonymous_read_ends_only_a_lapsed_client_that_denies_read() -> Result<()> 
 fn an_anonymous_read_on_a_recovering_export_ends_the_lapsed_deny_read_client() -> Result<()> {
     let mut f = Fixture::frozen()?;
     let book = f.root.clone();
-    f.export.recover_from(&book)?;
+    f.export_mut()?.recover_from(&book)?;
     let mut a = f.peer()?;
     open_item(&f, &mut a, b"owner", READ_ACCESS, DENY_READ, true)?;
     f.pause(&a, PAUSED)?;
@@ -814,7 +814,7 @@ const FATTR_SIZE: u32 = 1 << 4;
 fn a_size_setattr_and_an_open_of_one_file_both_finish_with_a_courtesy_client() -> Result<()> {
     let mut fixture = Fixture::frozen()?;
     let root = fixture.root.clone();
-    fixture.export.recover_from(&root)?;
+    fixture.export_mut()?.recover_from(&root)?;
     let f = std::sync::Arc::new(fixture);
     fs::write(root.join("item"), b"contents")?;
     let mut paused = f.peer()?;
@@ -907,7 +907,7 @@ fn close_against_end(during_write: Option<usize>) -> Result<Vec<u32>> {
     let root = fixture.root.clone();
     // The lapsed client's record leaves the recovery book before its state
     // is taken: the server is between the two while it writes.
-    fixture.export.recover_from(&root)?;
+    fixture.export_mut()?.recover_from(&root)?;
     let f = std::sync::Arc::new(fixture);
     let mut holder = f.peer()?;
     let held = open_item(&f, &mut holder, b"holder", READ_ACCESS, DENY_WRITE, true)?;
@@ -966,7 +966,7 @@ fn close_against_end(during_write: Option<usize>) -> Result<Vec<u32>> {
 fn a_client_ended_by_a_conflict_cannot_reclaim_after_a_restart() -> Result<()> {
     let mut before = Fixture::new()?;
     let book = before.root.clone();
-    before.export.recover_from(&book)?;
+    before.export_mut()?.recover_from(&book)?;
     before.export.core.freeze_for_test();
     let peer = |f: &Fixture, owner: &[u8]| -> Result<Peer> {
         let (session, client) = f.owned_session(owner, 256, 8192, 256)?;
@@ -989,7 +989,7 @@ fn a_client_ended_by_a_conflict_cannot_reclaim_after_a_restart() -> Result<()> {
 
     let mut after = Fixture::new()?;
     fs::write(after.root.join("item"), b"")?;
-    after.export.recover_from(&book)?;
+    after.export_mut()?.recover_from(&book)?;
     let (session, client) = after.owned_session(b"alice", 256, 8192, 256)?;
     let mut a = Peer {
         session,

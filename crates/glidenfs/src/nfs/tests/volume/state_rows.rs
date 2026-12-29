@@ -399,7 +399,7 @@ fn st_stateids_of_a_previous_server_instance_are_bad() -> Result<()> {
     let old = open_item(&f, &mut p, b"o")?;
     let again = Fixture {
         root: f.root.with_extension("again"),
-        export: crate::testing::export(Volume::new(&f.root)?)?,
+        export: crate::testing::export(Volume::new(&f.root)?)?.into(),
         disk: None,
     };
     let mut q = again.caller(true)?;

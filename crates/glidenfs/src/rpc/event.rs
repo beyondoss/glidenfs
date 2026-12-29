@@ -68,6 +68,7 @@ struct Acceptor {
 #[derive(Clone)]
 enum Entry {
     Conn(Arc<Conn>),
+    #[allow(dead_code)]
     Listener(Arc<Acceptor>),
 }
 
@@ -158,6 +159,8 @@ impl Loop {
 
     /// Accept from `listener` on the loop's threads, one call of `accept` at a
     /// time, until the returned value drops.
+    // The single process (lane ONE) accepts through it.
+    #[allow(dead_code)]
     pub(crate) fn listen(
         self: &Arc<Self>,
         listener: TcpListener,
@@ -288,7 +291,7 @@ impl Loop {
             if now >= tick {
                 tick = now + TICK;
                 ticks = ticks.wrapping_add(1);
-                self.tick(ticks % QUIET_TICKS == 0);
+                self.tick(ticks.is_multiple_of(QUIET_TICKS));
             }
             let Ok(mut timers) = lock_io(&self.timers) else {
                 return;
@@ -490,6 +493,7 @@ fn tick(export: &Export) {
 
 /// A listener on the loop. Dropping it closes the listener, after a call of
 /// its `accept` that is running returns.
+#[allow(dead_code)]
 pub(crate) struct Listening {
     event_loop: Arc<Loop>,
     token: u64,
@@ -517,14 +521,14 @@ impl Served {
         &self,
         socket: Arc<Socket>,
         principal: Option<Arc<Principal>>,
-        held: Box<dyn Any + Send>,
+        held: Box<dyn Any + Send + Sync>,
     ) -> io::Result<()> {
         self.join(socket, principal, held, false)
     }
 
     /// Answer a refused peer's calls with why, until it closes or the deadline
     /// of a peer that never authenticated passes.
-    pub(crate) fn deny(&self, socket: Arc<Socket>, held: Box<dyn Any + Send>) -> io::Result<()> {
+    pub(crate) fn deny(&self, socket: Arc<Socket>, held: Box<dyn Any + Send + Sync>) -> io::Result<()> {
         self.join(socket, None, held, true)
     }
 
@@ -532,7 +536,7 @@ impl Served {
         &self,
         socket: Arc<Socket>,
         principal: Option<Arc<Principal>>,
-        held: Box<dyn Any + Send>,
+        held: Box<dyn Any + Send + Sync>,
         denied: bool,
     ) -> io::Result<()> {
         let volume = &self.0;
@@ -568,6 +572,47 @@ impl Served {
         }
         event_loop.staff();
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_caps(&self, caps: glidenfs_kernels::inflight::Caps) {
+        self.0.set_caps(caps);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event_loop(&self) -> Arc<Loop> {
+        Arc::clone(&self.0.event_loop)
+    }
+
+    /// Requests in flight.
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> usize {
+        self.0.requests()
+    }
+
+    /// Threads of the loop that serves this volume.
+    #[cfg(test)]
+    pub(crate) fn live(&self) -> usize {
+        self.0.event_loop.threads()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_rearm(&self, hook: Box<dyn FnMut() + Send>) {
+        if let Ok(mut armed) = self.0.probe.before_arm.lock() {
+            *armed = Some(hook);
+        }
+    }
+
+    /// The server's stop flag alone, with no socket shut.
+    #[cfg(test)]
+    pub(crate) fn stop(&self) {
+        self.0.flag();
+    }
+
+    /// How the first connection to end did, once one has.
+    #[cfg(test)]
+    pub(crate) fn ended(&self) -> Option<Result<(), io::ErrorKind>> {
+        self.0.probe.ended.lock().ok()?.first().copied()
     }
 
     /// Connections added and not yet ended.

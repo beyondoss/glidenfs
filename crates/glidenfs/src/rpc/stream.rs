@@ -373,7 +373,7 @@ impl<T: Transport> ReplyStream<T> {
     /// The socket may have room again: try it. Only the thread that has the
     /// connection comes here, so it wakes nobody: a wakeup of its own would
     /// only send it round again while the socket is still full.
-    pub(super) fn resume(&self) -> io::Result<()> {
+    pub(crate) fn resume(&self) -> io::Result<()> {
         let mut outbox = lock_io(&self.outbox)?;
         let Some(since) = outbox.stalled else {
             return Ok(());
@@ -399,7 +399,7 @@ impl<T: Transport> ReplyStream<T> {
     }
 
     /// Fail a stream stalled past its [`ReplyStream::expiry`].
-    pub(super) fn expire(&self, limit: Option<Duration>) -> io::Result<()> {
+    pub(crate) fn expire(&self, limit: Option<Duration>) -> io::Result<()> {
         let expired = || -> io::Result<bool> {
             Ok(self.expiry(limit)?.is_some_and(|at| Instant::now() >= at))
         };

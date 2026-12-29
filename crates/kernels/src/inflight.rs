@@ -133,25 +133,25 @@ pub fn park(h: Held, caps: Caps) -> (r: (Held, bool))
 }
 
 /// A parked request waits no longer.
-pub fn unpark(h: Held, caps: Caps) -> (r: Held)
-    requires wf(h, caps), h.parked > 0,
-    ensures wf(r, caps), r == (Held { parked: (h.parked - 1) as u32, ..h }),
+pub fn unpark(h: Held, _caps: Caps) -> (r: Held)
+    requires wf(h, _caps), h.parked > 0,
+    ensures wf(r, _caps), r == (Held { parked: (h.parked - 1) as u32, ..h }),
 {
     Held { parked: h.parked - 1, ..h }
 }
 
 /// A request that is not parked was answered.
-pub fn answered(h: Held, caps: Caps) -> (r: Held)
-    requires wf(h, caps), h.parked < h.requests,
-    ensures wf(r, caps), r == (Held { requests: (h.requests - 1) as u32, ..h }),
+pub fn answered(h: Held, _caps: Caps) -> (r: Held)
+    requires wf(h, _caps), h.parked < h.requests,
+    ensures wf(r, _caps), r == (Held { requests: (h.requests - 1) as u32, ..h }),
 {
     Held { requests: h.requests - 1, ..h }
 }
 
 /// An ownership call was answered.
-pub fn owner_answered(h: Held, caps: Caps) -> (r: Held)
-    requires wf(h, caps), h.owners > 0,
-    ensures wf(r, caps), r == (Held { owners: (h.owners - 1) as u32, ..h }),
+pub fn owner_answered(h: Held, _caps: Caps) -> (r: Held)
+    requires wf(h, _caps), h.owners > 0,
+    ensures wf(r, _caps), r == (Held { owners: (h.owners - 1) as u32, ..h }),
 {
     Held { owners: h.owners - 1, ..h }
 }

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::export::Start;
 use crate::volume::Token;
-use crate::{rpc, volume::VolumeRoot};
+use crate::volume::VolumeRoot;
 use std::{
     ffi::OsString,
     fs::File,
@@ -262,7 +262,6 @@ impl<'a> Setup<'a> {
         };
         let pool = crate::pool::Pool::new(shape, self.exports)?;
         let Setup {
-            exports,
             listeners,
             woken,
             ..

@@ -2,7 +2,7 @@
 //! the two RFC 8881 procedures and the ownership program. Calls are taken here
 //! in the order they arrive, by the one thread that has the connection.
 use super::{
-    Dispatched, Job, LAST, Role, Serving,
+    Dispatched, Job, Role, Serving,
     frame::ReplyFrame,
     lend::owner_call,
     record::BAD_RECORD,

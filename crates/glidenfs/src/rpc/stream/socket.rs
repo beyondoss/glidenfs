@@ -87,7 +87,7 @@ impl Socket {
 
     /// The time left before the pre-authentication deadline, or `TimedOut`
     /// once it has passed.
-    pub(super) fn preauth_left(&self) -> io::Result<Option<Duration>> {
+    pub(crate) fn preauth_left(&self) -> io::Result<Option<Duration>> {
         self.preauth
             .until
             .map(|until| {
@@ -105,13 +105,13 @@ impl Socket {
     }
 
     /// Read what has arrived; `WouldBlock` if nothing has.
-    pub(super) fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
+    pub(crate) fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.preauth_left()?;
         Ok(recv(&self.stream, buf, RecvFlags::DONTWAIT)?.0)
     }
 
     /// Bytes that have arrived and are not yet read.
-    pub(super) fn arrived(&self) -> usize {
+    pub(crate) fn arrived(&self) -> usize {
         // A failed query is a dead socket, which the next read reports.
         usize::try_from(ioctl_fionread(&self.stream).unwrap_or(0)).unwrap_or(usize::MAX)
     }

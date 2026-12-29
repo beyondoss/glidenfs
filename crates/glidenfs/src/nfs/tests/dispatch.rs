@@ -1,11 +1,10 @@
-//! One connection's requests execute concurrently. The reader admits each
-//! request itself (SEQUENCE takes the slot), so a retry that follows on the
-//! same connection already finds it Running; the operations run on one of the
-//! export's workers, and no worker ever waits to send. Real loopback TCP, the
-//! production
-//! `tcp_connection`; a hook (`seam::arm_before_operations`) holds a request
-//! mid-flight so the order is exact and nothing sleeps for a race.
-//! Rows: verify/audit/concurrency.md.
+//! One connection's requests execute concurrently. Whoever has its reading
+//! side admits each request (SEQUENCE takes the slot), so a retry that follows
+//! on the same connection already finds it Running; what may wait for the disk
+//! runs after the connection is armed again, and no thread ever waits to send
+//! or for the peer. Real loopback TCP on the production event loop; a hook
+//! (`seam::arm_before_operations`) holds a request mid-flight so the order is
+//! exact and nothing sleeps for a race. Rows: verify/audit/concurrency.md.
 #![allow(
     clippy::indexing_slicing,
     reason = "reply words at fixed offsets of a reply the test just read"
@@ -14,15 +13,14 @@ use super::*;
 use crate::{
     ids::ClientId,
     limits::CONNECTION_REPLIES,
-    nfs::placement::{CALM_REQUESTS, READ_BACKLOG},
     rpc::{
-        Capacity, ReplyFrame, Staff,
+        Loop, ReplyFrame, Served,
         stream::{Memory, ReplyStream, socket::Socket},
-        workers::WORKER_NAME,
     },
     seam::{self, Gate},
     session::test_principal,
 };
+use glidenfs_kernels::inflight::{CAPS, Caps};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -117,26 +115,40 @@ fn read_reply(stream: &mut TcpStream) -> Result<(u32, Vec<u32>)> {
     Ok((words[0], words))
 }
 
-/// An operation that can block, so a worker takes it: TEST_STATEID of nothing.
+/// An operation that can block, so it runs after the connection is armed:
+/// TEST_STATEID of nothing.
 const ON_A_WORKER: &[u32] = &[55, 0];
 
-/// Run `body` with at most `threads` workers for one export.
-fn with_workers<T>(
-    f: &Fixture,
-    threads: usize,
-    body: impl FnOnce(&Staff<'_, '_>) -> Result<T>,
-) -> Result<T> {
-    let capacity = Capacity::new(threads);
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|scope| body(&capacity.start(scope, &f.export, &stop)))
+/// Run `body` against `f`'s export on an event loop, with at most `requests`
+/// of it in flight.
+fn with_loop<T>(f: &Fixture, requests: u32, body: impl FnOnce(&Served) -> Result<T>) -> Result<T> {
+    let event_loop = Loop::new()?;
+    let served = event_loop.serve(Arc::clone(&f.export), Box::new(|| {}));
+    served.set_caps(Caps { requests, ..CAPS });
+    let result = body(&served);
+    served.close();
+    let drained = served.closed_within(WAIT);
+    event_loop.shutdown();
+    let result = result?;
+    assert!(drained, "a connection did not end");
+    Ok(result)
 }
 
-/// Serve one connection of `f`'s export through `tcp_connection`, run `client`
-/// against it, and end the connection.
+/// Add `socket` as an admitted peer's connection.
+fn add(served: &Served, socket: &Arc<Socket>) -> std::io::Result<()> {
+    served.add(
+        Arc::clone(socket),
+        Some(Arc::new(test_principal())),
+        Box::new(()),
+    )
+}
+
+/// Serve one connection of `f`'s export, run `client` against it, and end the
+/// connection.
 fn serve<T>(
     f: &Fixture,
-    threads: usize,
-    client: impl FnOnce(&mut TcpStream, &TcpStream, &Staff<'_, '_>) -> Result<T>,
+    requests: u32,
+    client: impl FnOnce(&mut TcpStream, &TcpStream, &Served) -> Result<T>,
 ) -> Result<T> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let mut stream = TcpStream::connect(listener.local_addr()?)?;
@@ -145,17 +157,10 @@ fn serve<T>(
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(WAIT))?;
     let socket = Arc::new(Socket::new(peer.try_clone()?, false));
-    with_workers(f, threads, |staff| {
-        std::thread::scope(|scope| {
-            let server = scope.spawn(|| {
-                crate::rpc::tcp_connection(&socket, Some(Arc::new(test_principal())), staff)
-            });
-            let _close = Close(stream.try_clone()?);
-            let result = client(&mut stream, &peer, staff);
-            drop(_close);
-            let _ = server.join();
-            result
-        })
+    with_loop(f, requests, |served| {
+        add(served, &socket)?;
+        let _close = Close(stream.try_clone()?);
+        client(&mut stream, &peer, served)
     })
 }
 
@@ -203,34 +208,6 @@ fn two_slots_of_one_connection_execute_at_once_and_answer_in_completion_order() 
     })
 }
 
-/// A request never waits for a worker: with the only one held, the next is
-/// run by its reader, and answers first.
-#[test]
-fn with_no_free_worker_the_reader_runs_the_request() -> Result<()> {
-    let f = Fixture::new()?;
-    let session = session_with(&f, 4, 8192)?;
-    let gate = Arc::new(Gate::default());
-    let _hold = {
-        let gate = Arc::clone(&gate);
-        seam::arm_before_operations(crate::testing::AsSession::id(session), move |slot, _| {
-            if slot == 0 {
-                gate.wait(WAIT);
-            }
-            Box::new(())
-        })
-    };
-    let _release = gate.opens_on_drop();
-    serve(&f, 1, |client, _, _| {
-        let mut wire = call(&f, session, (1, 0, 1), &[ON_A_WORKER])?;
-        wire.extend(call(&f, session, (2, 1, 1), &[ON_A_WORKER])?);
-        client.write_all(&wire)?;
-        assert_eq!(read_reply(client)?.0, 2);
-        gate.open();
-        assert_eq!(read_reply(client)?.0, 1);
-        Ok(())
-    })
-}
-
 /// RFC 8881 §2.10.6.2: "A retry might be sent while the original request is
 /// still in progress on the replier. The replier SHOULD deal with the issue
 /// by returning NFS4ERR_DELAY as the reply to SEQUENCE". The retry follows the
@@ -267,13 +244,12 @@ fn a_retry_behind_its_original_on_one_connection_is_delayed_not_run_twice() -> R
 }
 
 /// A connection-bound operation (DESTROY_SESSION reads and changes this
-/// connection's bindings, RFC 8881 §18.37.3) runs on the reader, never on a
-/// worker, and does not wait behind a request that is held in flight on
+/// connection's bindings, RFC 8881 §18.37.3) does not wait behind a request that is held in flight on
 /// another slot. It also meets that request: "If there are outstanding
 /// requests... the replier MAY return NFS4ERR_DELAY", so the session, which the
 /// held request keeps alive, is not destroyed.
 #[test]
-fn a_connection_operation_runs_on_the_reader_beside_a_held_request() -> Result<()> {
+fn a_connection_operation_runs_beside_a_held_request() -> Result<()> {
     let f = Fixture::new()?;
     let session = session_with(&f, 4, 8192)?;
     let gate = Arc::new(Gate::default());
@@ -282,8 +258,7 @@ fn a_connection_operation_runs_on_the_reader_beside_a_held_request() -> Result<(
         let (gate, slots) = (Arc::clone(&gate), Arc::clone(&slots));
         seam::arm_before_operations(crate::testing::AsSession::id(session), move |slot, _| {
             if let Ok(mut seen) = slots.lock() {
-                let worker = std::thread::current().name() == Some(WORKER_NAME);
-                seen.push((slot, worker));
+                seen.push(slot);
             }
             if slot == 0 {
                 gate.wait(WAIT);
@@ -308,22 +283,18 @@ fn a_connection_operation_runs_on_the_reader_beside_a_held_request() -> Result<(
         assert_eq!(read_reply(client)?.0, 1);
         let mut ran = slots.lock().map(|seen| seen.clone()).unwrap_or_default();
         ran.sort_unstable();
-        assert_eq!(
-            ran,
-            [(0, true), (1, false)],
-            "the held request ran on a worker, DESTROY_SESSION on the reader"
-        );
+        assert_eq!(ran, [0, 1]);
         Ok(())
     })
 }
 
-/// Executions at once never exceed the workers plus the reader that
-/// runs one itself, and a connection with free workers does overlap: two
+/// A volume never has more requests in flight than its cap, what is over it
+/// waits and is answered, and a connection under the cap does overlap: two
 /// requests are held until both are inside their operations (a connection
 /// that ran them one by one never gets there and the wait times out).
 #[test]
-fn executing_requests_are_bounded_by_the_workers_plus_the_reader() -> Result<()> {
-    const WORKERS: usize = 3;
+fn executing_requests_are_bounded_by_the_volumes_cap() -> Result<()> {
+    const CAP: u32 = 3;
     let f = Fixture::new()?;
     let session = session_with(&f, 12, 8192)?;
     let (running, widest, arrived) = (
@@ -356,7 +327,7 @@ fn executing_requests_are_bounded_by_the_workers_plus_the_reader() -> Result<()>
             Box::new(Leave(Arc::clone(&running)))
         })
     };
-    serve(&f, WORKERS, |client, _, staff| {
+    serve(&f, CAP, |client, _, served| {
         let mut wire = Vec::new();
         for slot in 0..12 {
             wire.extend(call(&f, session, (slot + 1, slot, 1), &[ON_A_WORKER])?);
@@ -366,11 +337,11 @@ fn executing_requests_are_bounded_by_the_workers_plus_the_reader() -> Result<()>
             let (_, reply) = read_reply(client)?;
             assert_eq!((reply[REPLY_STATUS], reply[SEQUENCE_STATUS]), (0, 0));
         }
-        assert!(staff.busy() <= WORKERS);
+        assert!(served.busy() <= CAP as usize);
         Ok(())
     })?;
     assert!(met.load(Ordering::SeqCst), "two requests never overlapped");
-    assert!(widest.load(Ordering::SeqCst) <= WORKERS + 1);
+    assert!(widest.load(Ordering::SeqCst) <= CAP as usize);
     Ok(())
 }
 
@@ -381,57 +352,34 @@ impl Drop for Leave {
     }
 }
 
-/// R5: an export holds no worker while idle, starts them as requests need
-/// them up to its limit, and reaches the limit again after they have left.
+/// Threads are the loop's, not the connections': a thousand idle connections
+/// hold none, and the one that speaks is answered.
 #[test]
-fn workers_start_on_demand_leave_when_quiet_and_return() -> Result<()> {
-    const LIMIT: usize = 3;
+fn idle_connections_hold_no_thread() -> Result<()> {
+    const IDLE_CONNECTIONS: usize = 400;
     let f = Fixture::new()?;
-    let session = session_with(&f, 8, 8192)?;
-    let gate = Arc::new(std::sync::Mutex::new(Arc::new(Gate::default())));
-    let _hold = {
-        let gate = Arc::clone(&gate);
-        seam::arm_before_operations(crate::testing::AsSession::id(session), move |_, _| {
-            // The reader runs what no worker is free for, and is not held.
-            if std::thread::current().name() == Some(WORKER_NAME)
-                && let Ok(gate) = gate.lock().map(|g| Arc::clone(&g))
-            {
-                gate.wait(WAIT);
-            }
-            Box::new(())
-        })
-    };
-    serve(&f, LIMIT, |client, _, staff| {
-        for burst in 1..=2 {
-            assert_eq!(staff.live(), 0, "before burst {burst}");
-            let held = Arc::new(Gate::default());
-            if let Ok(mut gate) = gate.lock() {
-                *gate = Arc::clone(&held);
-            }
-            let _release = held.opens_on_drop();
-            let mut wire = Vec::new();
-            for slot in 0..5 {
-                wire.extend(call(&f, session, (slot + 1, slot, burst), &[ON_A_WORKER])?);
-            }
-            client.write_all(&wire)?;
-            // Two found every worker busy and ran on the reader.
-            read_reply(client)?;
-            read_reply(client)?;
-            assert_eq!(
-                (staff.live(), staff.busy()),
-                (LIMIT, LIMIT),
-                "burst {burst}"
-            );
-            held.open();
-            for _ in 0..LIMIT {
-                read_reply(client)?;
-            }
-            let deadline = Instant::now() + WAIT;
-            while staff.live() != 0 && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+    let session = session_with(&f, 4, 8192)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    with_loop(&f, CAPS.requests, |served| {
+        let mut clients = Vec::new();
+        for _ in 0..IDLE_CONNECTIONS {
+            let client = TcpStream::connect(listener.local_addr()?)?;
+            let (peer, _) = listener.accept()?;
+            add(served, &Arc::new(Socket::new(peer, false)))?;
+            clients.push(client);
         }
-        assert_eq!(staff.live(), 0);
+        assert_eq!(served.connections(), IDLE_CONNECTIONS);
+        let client = clients
+            .last_mut()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        client.set_read_timeout(Some(WAIT))?;
+        client.write_all(&call(&f, session, (1, 0, 1), &[ON_A_WORKER])?)?;
+        assert_eq!(read_reply(client)?.0, 1);
+        let deadline = Instant::now() + WAIT;
+        while served.live() > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(served.live(), 1, "one thread waits for all of them");
         Ok(())
     })
 }
@@ -449,7 +397,7 @@ fn a_client_that_never_reads_holds_no_worker() -> Result<()> {
     let session = session_with(&f, 16, 69632)?;
     let started = Arc::new(AtomicUsize::new(0));
     let _count = count_runs(session, &started);
-    serve(&f, 2, |client, server, staff| {
+    serve(&f, 2, |client, server, served| {
         rustix::net::sockopt::set_socket_send_buffer_size(server, 4096)?;
         rustix::net::sockopt::set_socket_recv_buffer_size(&*client, 4096)?;
         let [root, v000, name] = file(b"big");
@@ -476,12 +424,12 @@ fn a_client_that_never_reads_holds_no_worker() -> Result<()> {
         client.set_nonblocking(false)?;
         assert_eq!(sent, wire.len());
         let deadline = Instant::now() + WAIT;
-        while (started.load(Ordering::SeqCst) < REQUESTS as usize || staff.busy() != 0)
+        while (started.load(Ordering::SeqCst) < REQUESTS as usize || served.busy() != 0)
             && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let (began, held) = (started.load(Ordering::SeqCst), staff.busy());
+        let (began, held) = (started.load(Ordering::SeqCst), served.busy());
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..REQUESTS {
             let (xid, reply) = read_reply(client)?;
@@ -569,7 +517,7 @@ fn a_connection_stops_being_read_at_its_budget() -> Result<()> {
     let sessions = [session_with(&f, 32, 69632)?, session_with(&f, 32, 69632)?];
     let runs = Arc::new(AtomicUsize::new(0));
     let _count = sessions.map(|session| count_runs(session, &runs));
-    serve(&f, 4, |client, server, _| {
+    serve(&f, CAPS.requests, |client, server, _| {
         narrow(client, server)?;
         let mut xid = 0;
         for session in sessions {
@@ -608,125 +556,27 @@ fn an_oversized_record_is_refused_before_its_body() -> Result<()> {
     })
 }
 
-/// Start recording, for each request of `session` that runs, whether it did
-/// so on a worker.
-fn record_threads(session: SessionId, ran: &Arc<std::sync::Mutex<Vec<bool>>>) -> impl Drop {
-    let ran = Arc::clone(ran);
-    seam::arm_before_operations(crate::testing::AsSession::id(session), move |_, _| {
-        if let Ok(mut seen) = ran.lock() {
-            seen.push(std::thread::current().name() == Some(WORKER_NAME));
-        }
-        Box::new(())
-    })
-}
-
-/// The next request of slot 0, sent alone and answered before the caller goes
-/// on.
-fn one_at_a_time(
-    client: &mut TcpStream,
-    f: &Fixture,
-    session: SessionId,
-    serial: &mut u32,
-    op: &[u32],
-) -> Result<()> {
-    *serial += 1;
-    client.write_all(&call(f, session, (*serial, 0, *serial), &[op])?)?;
-    assert_eq!(read_reply(client)?.1[SEQUENCE_STATUS], 0);
-    Ok(())
-}
-
-/// A request that can block goes to a worker until the connection has had
-/// `CALM_REQUESTS` requests in a row with no overlap, and then stays on its
-/// reader. One that cannot block stays there from the start.
+/// A READ runs once while its data is cached. When the disk would have to be
+/// read, the attempt is given up and it runs again with its connection armed,
+/// with the same reply.
 #[test]
-fn a_connection_with_one_request_at_a_time_keeps_them_on_its_reader() -> Result<()> {
-    let f = Fixture::new()?;
-    let session = session_with(&f, 4, 8192)?;
-    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _record = record_threads(session, &ran);
-    let calm = CALM_REQUESTS as usize;
-    serve(&f, 4, |client, _, _| {
-        let mut serial = 0;
-        for _ in 0..calm + 2 {
-            one_at_a_time(client, &f, session, &mut serial, ON_A_WORKER)?;
-        }
-        Ok(())
-    })?;
-    let mut expected = vec![true; calm];
-    expected.extend([false, false]);
-    assert_eq!(ran.lock().map(|r| r.clone()).unwrap_or_default(), expected);
-    Ok(())
-}
-
-/// The first overlap sends requests that can block back to the workers, until
-/// the connection has been calm again.
-#[test]
-fn the_first_overlap_sends_requests_back_to_the_workers() -> Result<()> {
-    let f = Fixture::new()?;
-    let session = session_with(&f, 4, 8192)?;
-    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _record = record_threads(session, &ran);
-    let calm = CALM_REQUESTS as usize;
-    serve(&f, 4, |client, _, _| {
-        let mut serial = 0;
-        // Requests that cannot block count towards calm and stay here.
-        for _ in 0..calm {
-            one_at_a_time(client, &f, session, &mut serial, &[24])?;
-        }
-        one_at_a_time(client, &f, session, &mut serial, ON_A_WORKER)?;
-        // Two at once: the second has arrived before the first is answered.
-        serial += 1;
-        let mut both = call(&f, session, (serial, 0, serial), &[ON_A_WORKER])?;
-        both.extend(call(&f, session, (100, 1, 1), &[ON_A_WORKER])?);
-        client.write_all(&both)?;
-        read_reply(client)?;
-        read_reply(client)?;
-        one_at_a_time(client, &f, session, &mut serial, ON_A_WORKER)
-    })?;
-    let ran = ran.lock().map(|r| r.clone()).unwrap_or_default();
-    assert_eq!(ran.get(..=calm), Some(vec![false; calm + 1].as_slice()));
-    // The first of the pair, with the second waiting, and the one after it.
-    assert_eq!(ran.get(calm + 1), Some(&true));
-    assert_eq!(ran.get(calm + 3), Some(&true));
-    Ok(())
-}
-
-/// What never touches the disk stays on the reader, however much waits behind
-/// it.
-#[test]
-fn a_request_that_needs_no_disk_stays_on_its_reader() -> Result<()> {
-    let f = Fixture::new()?;
-    let session = session_with(&f, 4, 8192)?;
-    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _record = record_threads(session, &ran);
-    serve(&f, 4, |client, _, _| {
-        let mut wire = call(&f, session, (1, 0, 1), &[&[24]])?;
-        wire.extend(call(&f, session, (2, 1, 1), &[&[24]])?);
-        client.write_all(&wire)?;
-        read_reply(client)?;
-        read_reply(client)?;
-        Ok(())
-    })?;
-    assert_eq!(
-        ran.lock().map(|r| r.clone()).unwrap_or_default(),
-        [false, false]
-    );
-    Ok(())
-}
-
-/// A READ runs on the reader while its data is cached, and goes to a worker
-/// when the disk would have to be read, with the same reply.
-#[test]
-fn a_read_leaves_the_reader_only_if_it_would_block() -> Result<()> {
+fn a_read_that_would_block_runs_again_after_the_connection_is_armed() -> Result<()> {
     let f = Fixture::on_disk()?;
     fs::write(f.root.join("big"), vec![7; 65536])?;
     let session = session_with(&f, 4, 69632)?;
-    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _record = record_threads(session, &ran);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _record = {
+        let runs = Arc::clone(&runs);
+        seam::arm_before_operations(crate::testing::AsSession::id(session), move |_, _| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Box::new(())
+        })
+    };
     let client_id = f.export.client_of(session)?;
-    serve(&f, 4, |client, _, _| {
+    serve(&f, CAPS.requests, |client, _, _| {
         client.write_all(&read_big(&f, session, (1, 0, 1))?)?;
         let cached = read_reply(client)?.1;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
         let _uncached = seam::arm_uncached(client_id);
         client.write_all(&read_big(&f, session, (1, 0, 2))?)?;
         let uncached = read_reply(client)?.1;
@@ -735,47 +585,9 @@ fn a_read_leaves_the_reader_only_if_it_would_block() -> Result<()> {
             cached[cached.len() - 16_000..],
             uncached[uncached.len() - 16_000..]
         );
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
         Ok(())
-    })?;
-    // The second run of the second READ is the worker's.
-    assert_eq!(
-        ran.lock().map(|r| r.clone()).unwrap_or_default(),
-        [false, false, true]
-    );
-    Ok(())
-}
-
-/// With more waiting than `READ_BACKLOG`, even a cached READ goes to a worker.
-/// Two sessions give one connection enough READs in flight.
-#[test]
-fn a_read_with_a_long_backlog_goes_to_a_worker() -> Result<()> {
-    let f = Fixture::on_disk()?;
-    fs::write(f.root.join("big"), vec![7; 65536])?;
-    let sessions = [session_with(&f, 32, 69632)?, session_with(&f, 32, 69632)?];
-    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _record = sessions.map(|session| record_threads(session, &ran));
-    serve(&f, 16, |client, _, _| {
-        let mut wire = Vec::new();
-        let mut xid = 0;
-        for session in sessions {
-            for slot in 0..32 {
-                xid += 1;
-                wire.extend(read_big(&f, session, (xid, slot, 1))?);
-            }
-        }
-        assert!(wire.len() > READ_BACKLOG + 2048, "{}", wire.len());
-        client.write_all(&wire)?;
-        for _ in 0..64 {
-            assert_eq!(read_reply(client)?.1[REPLY_STATUS], 0);
-        }
-        Ok(())
-    })?;
-    let ran = ran.lock().map(|r| r.clone()).unwrap_or_default();
-    assert!(
-        ran.contains(&true),
-        "none of 64 waiting READs left the reader"
-    );
-    Ok(())
+    })
 }
 
 /// The request's hold on its session ends when its reply is recorded, not when
@@ -788,11 +600,11 @@ fn a_reply_still_unsent_does_not_delay_destroy_session() -> Result<()> {
     let session = session_with(&f, 4, 69632)?;
     let runs = Arc::new(AtomicUsize::new(0));
     let _count = count_runs(session, &runs);
-    serve(&f, 2, |client, server, staff| {
+    serve(&f, 2, |client, server, served| {
         narrow(client, server)?;
         client.write_all(&read_big(&f, session, (1, 0, 1))?)?;
         settled(&runs, 1);
-        while staff.busy() != 0 {
+        while served.busy() != 0 {
             std::thread::sleep(Duration::from_millis(5));
         }
         let mut destroy = vec![44];
@@ -842,17 +654,9 @@ fn stalled_reader(f: &Fixture, session: SessionId, half_close: bool) -> Result<S
     peer.set_write_timeout(Some(SEND_TIMEOUT))?;
     client.set_read_timeout(Some(WAIT))?;
     let socket = Arc::new(Socket::new(peer, false));
-    let capacity = Capacity::new(STALLED_READS as usize);
-    let stop = AtomicBool::new(false);
     let began = Instant::now();
-    std::thread::scope(|scope| {
-        let staff = capacity.start(scope, &f.export, &stop);
-        let server = scope.spawn(move || {
-            let staff = staff;
-            let result =
-                crate::rpc::tcp_connection(&socket, Some(Arc::new(test_principal())), &staff);
-            (began.elapsed(), result.map_err(|e| e.kind()))
-        });
+    with_loop(f, STALLED_READS, |served| {
+        add(served, &socket)?;
         let _close = Close(client.try_clone()?);
         let [root, v000, name] = file(b"big");
         // READ with the anonymous stateid, from offset 0, the whole file.
@@ -869,18 +673,20 @@ fn stalled_reader(f: &Fixture, session: SessionId, half_close: bool) -> Result<S
         } else {
             SEND_TIMEOUT * 4
         };
-        while !server.is_finished() && began.elapsed() < patience {
+        while served.ended().is_none() && began.elapsed() < patience {
             std::thread::sleep(Duration::from_millis(5));
         }
+        let teardown = began.elapsed();
         let mut stream = Vec::new();
         let ended = match client.read_to_end(&mut stream) {
             Ok(_) => true,
             Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
         };
         drop(_close);
-        let (teardown, result) = server
-            .join()
-            .map_err(|_| std::io::Error::other("the server panicked"))?;
+        assert!(served.closed_within(WAIT), "the connection did not end");
+        let result = served
+            .ended()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
         Ok(Stalled {
             stream,
             ended,
@@ -1136,10 +942,7 @@ fn a_write_over_the_grant_is_refused_not_cut() -> Result<()> {
 }
 
 /// A second connection to `f`'s export, served with `staff`.
-fn connect<'scope, 'env>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
-    staff: &'env Staff<'_, '_>,
-) -> Result<TcpStream> {
+fn connect(served: &Served) -> Result<TcpStream> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let stream = TcpStream::connect(listener.local_addr()?)?;
     let (peer, _) = listener.accept()?;
@@ -1147,10 +950,7 @@ fn connect<'scope, 'env>(
     stream.set_read_timeout(Some(WAIT))?;
     // So that a reply the client does not read stays in the server.
     rustix::net::sockopt::set_socket_send_buffer_size(&peer, 4096)?;
-    let socket = Arc::new(Socket::new(peer, false));
-    scope.spawn(move || {
-        crate::rpc::tcp_connection(&socket, Some(Arc::new(test_principal())), staff)
-    });
+    add(served, &Arc::new(Socket::new(peer, false)))?;
     Ok(stream)
 }
 
@@ -1164,76 +964,74 @@ fn with_no_large_buffer_reads_are_short_writes_wait_and_small_requests_run() -> 
     fs::write(f.root.join("big"), vec![7; MIB as usize])?;
     let session = session_of_size(&f, LARGE)?;
     let data = vec![9; (MIB / 4) as usize];
-    with_workers(&f, 2, |staff| {
-        std::thread::scope(|scope| {
-            let mut client = connect(scope, staff)?;
-            let _close = Close(client.try_clone()?);
-            client.write_all(&read_of(&f, session, (1, 0, 1), MIB)?)?;
-            let (_, full) = read_reply(&mut client)?;
-            // Where the READ's count is, in every reply to this COMPOUND.
-            let count_at = full.len() - (MIB / 4) as usize - 1;
-            assert_eq!(full[count_at], MIB);
-            // Each sends the mark of a large record and no more.
-            let mut holders = Vec::new();
-            for _ in 0..crate::buffers::LARGE_BUFFERS {
-                let mut holder = connect(scope, staff)?;
-                holder.write_all(&(0x8000_0000 | MIB).to_be_bytes())?;
-                holders.push(Close(holder));
-            }
-            // The holders' readers take their buffers in their own time.
-            let deadline = Instant::now() + WAIT;
-            let mut serial = 1;
-            loop {
-                serial += 1;
-                client.write_all(&read_of(&f, session, (serial, 0, serial), MIB)?)?;
-                let (_, reply) = read_reply(&mut client)?;
-                assert_eq!(reply[REPLY_STATUS], 0);
-                let (eof, count) = (reply[count_at - 1], reply[count_at]);
-                if count < MIB {
-                    // A small buffer's worth, short of the file's end.
-                    assert!((65_536..74_000).contains(&count), "count {count}");
-                    assert_eq!(eof, 0);
-                    break;
-                }
-                assert!(Instant::now() < deadline, "the buffers never ran out");
-            }
-            // A shortened READ leaves room for what follows it (audit
-            // 7b3490ae finding 7): GETATTR, and more large READs.
-            let [root, v000, name] = file(b"big");
-            let read: &[u32] = &[25, 0, 0, 0, 0, 0, 0, MIB];
-            let after: [&[&[u32]]; 2] = [&[read, &[9, 1, 1 << 3]], &[read, read, read]];
-            for rest in after {
-                serial += 1;
-                let mut ops: Vec<&[u32]> = vec![&root, &v000, &name];
-                ops.extend_from_slice(rest);
-                client.write_all(&call(&f, session, (serial, 0, serial), &ops)?)?;
-                let (_, reply) = read_reply(&mut client)?;
-                assert_eq!(reply[REPLY_STATUS], 0, "{} operations", ops.len());
-            }
-            let mut writer = connect(scope, staff)?;
-            let _closing = Close(writer.try_clone()?);
-            writer.write_all(&call(
-                &f,
-                session,
-                (100, 1, 1),
-                &[&root, &v000, &name, &write_words(&data)],
-            )?)?;
-            writer.set_read_timeout(Some(Duration::from_millis(500)))?;
-            assert!(
-                writer.read(&mut [0; 4]).is_err(),
-                "answered without a buffer"
-            );
+    with_loop(&f, CAPS.requests, |served| {
+        let mut client = connect(served)?;
+        let _close = Close(client.try_clone()?);
+        client.write_all(&read_of(&f, session, (1, 0, 1), MIB)?)?;
+        let (_, full) = read_reply(&mut client)?;
+        // Where the READ's count is, in every reply to this COMPOUND.
+        let count_at = full.len() - (MIB / 4) as usize - 1;
+        assert_eq!(full[count_at], MIB);
+        // Each sends the mark of a large record and no more.
+        let mut holders = Vec::new();
+        for _ in 0..crate::buffers::LARGE_BUFFERS {
+            let mut holder = connect(served)?;
+            holder.write_all(&(0x8000_0000 | MIB).to_be_bytes())?;
+            holders.push(Close(holder));
+        }
+        // The holders' readers take their buffers in their own time.
+        let deadline = Instant::now() + WAIT;
+        let mut serial = 1;
+        loop {
             serial += 1;
-            client.write_all(&read_of(&f, session, (serial, 0, serial), 4)?)?;
+            client.write_all(&read_of(&f, session, (serial, 0, serial), MIB)?)?;
             let (_, reply) = read_reply(&mut client)?;
-            assert_eq!(reply[REPLY_STATUS], 0, "a small request");
-            drop(holders);
-            writer.set_read_timeout(Some(WAIT))?;
-            let (_, reply) = read_reply(&mut writer)?;
-            assert_eq!(reply[REPLY_STATUS], 0, "the WRITE, once a buffer is free");
-            assert_eq!(reply[reply.len() - 4], MIB);
-            Ok(())
-        })
+            assert_eq!(reply[REPLY_STATUS], 0);
+            let (eof, count) = (reply[count_at - 1], reply[count_at]);
+            if count < MIB {
+                // A small buffer's worth, short of the file's end.
+                assert!((65_536..74_000).contains(&count), "count {count}");
+                assert_eq!(eof, 0);
+                break;
+            }
+            assert!(Instant::now() < deadline, "the buffers never ran out");
+        }
+        // A shortened READ leaves room for what follows it (audit
+        // 7b3490ae finding 7): GETATTR, and more large READs.
+        let [root, v000, name] = file(b"big");
+        let read: &[u32] = &[25, 0, 0, 0, 0, 0, 0, MIB];
+        let after: [&[&[u32]]; 2] = [&[read, &[9, 1, 1 << 3]], &[read, read, read]];
+        for rest in after {
+            serial += 1;
+            let mut ops: Vec<&[u32]> = vec![&root, &v000, &name];
+            ops.extend_from_slice(rest);
+            client.write_all(&call(&f, session, (serial, 0, serial), &ops)?)?;
+            let (_, reply) = read_reply(&mut client)?;
+            assert_eq!(reply[REPLY_STATUS], 0, "{} operations", ops.len());
+        }
+        let mut writer = connect(served)?;
+        let _closing = Close(writer.try_clone()?);
+        writer.write_all(&call(
+            &f,
+            session,
+            (100, 1, 1),
+            &[&root, &v000, &name, &write_words(&data)],
+        )?)?;
+        writer.set_read_timeout(Some(Duration::from_millis(500)))?;
+        assert!(
+            writer.read(&mut [0; 4]).is_err(),
+            "answered without a buffer"
+        );
+        serial += 1;
+        client.write_all(&read_of(&f, session, (serial, 0, serial), 4)?)?;
+        let (_, reply) = read_reply(&mut client)?;
+        assert_eq!(reply[REPLY_STATUS], 0, "a small request");
+        drop(holders);
+        writer.set_read_timeout(Some(WAIT))?;
+        let (_, reply) = read_reply(&mut writer)?;
+        assert_eq!(reply[REPLY_STATUS], 0, "the WRITE, once a buffer is free");
+        assert_eq!(reply[reply.len() - 4], MIB);
+        Ok(())
     })
 }
 
@@ -1251,36 +1049,34 @@ fn a_peer_that_stops_reading_keeps_only_its_share_of_large_buffers() -> Result<(
     let runs = Arc::new(AtomicUsize::new(0));
     let _count = count_runs(hoarded, &runs);
     let data = vec![9; (MIB / 4) as usize];
-    with_workers(&f, 2, |staff| {
-        std::thread::scope(|scope| {
-            let mut hoarder = connect(scope, staff)?;
-            let _close = Close(hoarder.try_clone()?);
-            rustix::net::sockopt::set_socket_recv_buffer_size(&hoarder, 4096)?;
-            for slot in 0..ASKED {
-                hoarder.write_all(&read_of(&f, hoarded, (slot + 1, slot, 1), MIB)?)?;
-            }
-            // The reader stops at its connection's budget of replies.
-            let ran = settled(&runs, CONNECTION_REPLIES);
-            assert!(ran >= CONNECTION_REPLIES, "{ran} ran");
-            let mut client = connect(scope, staff)?;
-            let _closing = Close(client.try_clone()?);
-            let [root, v000, name] = file(b"big");
-            client.write_all(&call(
-                &f,
-                session,
-                (100, 0, 1),
-                &[&root, &v000, &name, &write_words(&data)],
-            )?)?;
-            let (_, reply) = read_reply(&mut client)?;
-            assert_eq!(reply[REPLY_STATUS], 0, "WRITE");
-            assert_eq!(reply[reply.len() - 4], MIB);
-            client.write_all(&read_of(&f, session, (101, 0, 2), MIB)?)?;
-            let (_, reply) = read_reply(&mut client)?;
-            assert_eq!(reply[REPLY_STATUS], 0, "READ");
-            let at = reply.len() - data.len();
-            assert_eq!(reply[at - 2..at], [1, MIB], "a short READ");
-            Ok(())
-        })
+    with_loop(&f, CAPS.requests, |served| {
+        let mut hoarder = connect(served)?;
+        let _close = Close(hoarder.try_clone()?);
+        rustix::net::sockopt::set_socket_recv_buffer_size(&hoarder, 4096)?;
+        for slot in 0..ASKED {
+            hoarder.write_all(&read_of(&f, hoarded, (slot + 1, slot, 1), MIB)?)?;
+        }
+        // The reader stops at its connection's budget of replies.
+        let ran = settled(&runs, CONNECTION_REPLIES);
+        assert!(ran >= CONNECTION_REPLIES, "{ran} ran");
+        let mut client = connect(served)?;
+        let _closing = Close(client.try_clone()?);
+        let [root, v000, name] = file(b"big");
+        client.write_all(&call(
+            &f,
+            session,
+            (100, 0, 1),
+            &[&root, &v000, &name, &write_words(&data)],
+        )?)?;
+        let (_, reply) = read_reply(&mut client)?;
+        assert_eq!(reply[REPLY_STATUS], 0, "WRITE");
+        assert_eq!(reply[reply.len() - 4], MIB);
+        client.write_all(&read_of(&f, session, (101, 0, 2), MIB)?)?;
+        let (_, reply) = read_reply(&mut client)?;
+        assert_eq!(reply[REPLY_STATUS], 0, "READ");
+        let at = reply.len() - data.len();
+        assert_eq!(reply[at - 2..at], [1, MIB], "a short READ");
+        Ok(())
     })
 }
 
@@ -1296,25 +1092,23 @@ fn a_lone_connections_large_reads_in_flight_are_not_short() -> Result<()> {
     let session = session_of(&f, LARGE, ASKED)?;
     let runs = Arc::new(AtomicUsize::new(0));
     let _count = count_runs(session, &runs);
-    with_workers(&f, 2, |staff| {
-        std::thread::scope(|scope| {
-            let mut client = connect(scope, staff)?;
-            let _close = Close(client.try_clone()?);
-            for slot in 0..ASKED {
-                client.write_all(&read_of(&f, session, (slot + 1, slot, 1), MIB)?)?;
-            }
-            // Every reply is built before the client reads the first.
-            assert_eq!(settled(&runs, ASKED as usize), ASKED as usize);
-            for _ in 0..ASKED {
-                let (_, reply) = read_reply(&mut client)?;
-                assert_eq!(reply[REPLY_STATUS], 0);
-                // Short of a whole transfer, the reply is shorter than one.
-                let at = reply.len().checked_sub((MIB / 4) as usize);
-                let header = at.and_then(|at| reply.get(at - 2..at));
-                assert_eq!(header, Some([1, MIB].as_slice()), "a short READ");
-            }
-            Ok(())
-        })
+    with_loop(&f, CAPS.requests, |served| {
+        let mut client = connect(served)?;
+        let _close = Close(client.try_clone()?);
+        for slot in 0..ASKED {
+            client.write_all(&read_of(&f, session, (slot + 1, slot, 1), MIB)?)?;
+        }
+        // Every reply is built before the client reads the first.
+        assert_eq!(settled(&runs, ASKED as usize), ASKED as usize);
+        for _ in 0..ASKED {
+            let (_, reply) = read_reply(&mut client)?;
+            assert_eq!(reply[REPLY_STATUS], 0);
+            // Short of a whole transfer, the reply is shorter than one.
+            let at = reply.len().checked_sub((MIB / 4) as usize);
+            let header = at.and_then(|at| reply.get(at - 2..at));
+            assert_eq!(header, Some([1, MIB].as_slice()), "a short READ");
+        }
+        Ok(())
     })
 }
 
@@ -1328,61 +1122,39 @@ fn a_large_record_before_authentication_closes_the_connection() -> Result<()> {
     let (peer, _) = listener.accept()?;
     client.set_read_timeout(Some(WAIT))?;
     let socket = Arc::new(Socket::new(peer, true));
-    with_workers(&f, 1, |staff| {
-        std::thread::scope(|scope| {
-            scope.spawn(|| crate::rpc::tcp_connection(&socket, None, staff));
-            client.write_all(&(0x8000_0000 | MIB).to_be_bytes())?;
-            assert_eq!(client.read(&mut [0; 1])?, 0, "the connection stayed open");
-            Ok(())
-        })
+    with_loop(&f, CAPS.requests, |served| {
+        served.add(Arc::clone(&socket), None, Box::new(()))?;
+        client.write_all(&(0x8000_0000 | MIB).to_be_bytes())?;
+        assert_eq!(client.read(&mut [0; 1])?, 0, "the connection stayed open");
+        Ok(())
     })
 }
 
-/// A socket that counts the sends tried on it.
-struct Counted(Arc<Socket>, Arc<AtomicUsize>);
-
-impl crate::rpc::stream::Transport for Counted {
-    fn write_now(&self, records: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
-        self.1.fetch_add(1, Ordering::Relaxed);
-        self.0.write_now(records)
-    }
-
-    fn shutdown(&self) {
-        self.0.shutdown();
-    }
-
-    fn socket(&self) -> Option<&Socket> {
-        Some(&self.0)
-    }
-}
-
-// The reader of a connection whose socket is full sleeps until the socket has
-// room: a peer that reads nothing costs a few sends, not a core. Unit: the
-// system calls are what is asked about, and no reply shows them.
+// A connection whose socket is full sleeps until the socket has room: a peer
+// that reads nothing costs a few wakeups, not a core. Unit: the wakeups are
+// what is asked about, and no reply shows them.
 #[test]
-fn a_full_socket_is_waited_for_not_polled_in_a_loop() -> std::io::Result<()> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    let client = std::net::TcpStream::connect(listener.local_addr()?)?;
-    rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096)?;
-    let (peer, _) = listener.accept()?;
-    rustix::net::sockopt::set_socket_send_buffer_size(&peer, 4096)?;
-    let socket = Arc::new(Socket::new(peer, false));
-    socket.configure(Duration::from_millis(500))?;
-    let sends = Arc::new(AtomicUsize::new(0));
-    let replies = crate::rpc::stream::ReplyStream::new(Counted(socket, Arc::clone(&sends)));
-    let mut reply = crate::rpc::ReplyFrame::new(Arc::<crate::buffers::Buffers>::default().take());
-    reply.0.resize(1 << 16, 0);
-    let pool = Arc::<crate::buffers::Buffers>::default();
-    let mut second = crate::rpc::ReplyFrame::new(pool.take());
-    second.0.resize(1 << 16, 0);
-    replies.post(reply);
-    replies.post(second);
-    replies.finish()?;
-    assert!(replies.failure().is_err(), "the peer read nothing");
-    let sends = sends.load(Ordering::Relaxed);
-    assert!(sends < 20, "{sends} sends to a full socket");
-    drop(client);
-    Ok(())
+fn a_full_socket_is_waited_for_not_polled_in_a_loop() -> Result<()> {
+    let (f, session) = stalled_fixture()?;
+    serve(&f, CAPS.requests, |client, server, served| {
+        narrow(client, server)?;
+        let turns = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&turns);
+        served.before_rearm(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        for slot in 0..4 {
+            client.write_all(&read_big(&f, session, (slot + 1, slot, 1))?)?;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let turns = turns.load(Ordering::SeqCst);
+        assert!(turns < 40, "{turns} turns of a connection with a full socket");
+        widen(client, server)?;
+        for _ in 0..4 {
+            assert_eq!(read_reply(client)?.1[REPLY_STATUS], 0);
+        }
+        Ok(())
+    })
 }
 
 // A peer that reads a little at a time keeps restarting the send timeout; a
@@ -1397,8 +1169,8 @@ fn a_large_reply_read_in_drips_ends_at_its_deadline() -> std::io::Result<()> {
     rustix::net::sockopt::set_socket_send_buffer_size(&peer, 4096)?;
     let socket = Arc::new(Socket::new(peer, false));
     socket.configure(std::time::Duration::from_secs(60))?;
-    let (_reader, replies) = crate::rpc::stream::split_with_large_deadline(
-        socket,
+    let replies = crate::rpc::stream::with_large_deadline(
+        Arc::clone(&socket),
         std::time::Duration::from_millis(500),
     );
     let pool = Arc::<crate::buffers::Buffers>::default();
@@ -1414,7 +1186,22 @@ fn a_large_reply_read_in_drips_ends_at_its_deadline() -> std::io::Result<()> {
         }
     });
     replies.post(reply);
-    replies.finish()?;
+    // As the loop does: wait for room or the deadline, then write on.
+    while replies.stalled() && replies.failure().is_ok() {
+        let mut fds = [rustix::event::PollFd::from_borrowed_fd(
+            socket.descriptor(),
+            rustix::event::PollFlags::OUT,
+        )];
+        let wait = rustix::event::Timespec::try_from(std::time::Duration::from_millis(20))
+            .map_err(std::io::Error::other)?;
+        rustix::event::poll(&mut fds, Some(&wait))?;
+        if !fds[0].revents().is_empty() {
+            replies.resume()?;
+        }
+        if replies.expire(None).is_err() {
+            break;
+        }
+    }
     let ended = replies.failure();
     let took = began.elapsed();
     replies.close();
@@ -1440,7 +1227,7 @@ fn answers_past(
     let (entered, release) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
     let _slow = seam::arm_slow(f.export.client_of(session)?, name, &entered, &release);
     let _release = release.opens_on_drop();
-    serve(f, 4, |client, _, _| {
+    serve(f, CAPS.requests, |client, _, _| {
         client.write_all(&first(session)?)?;
         assert!(entered.wait(WAIT), "the slow work never ran");
         client.write_all(&then(session)?)?;
@@ -1512,56 +1299,14 @@ fn a_parked_read_does_not_delay_the_request_behind_it() -> Result<()> {
     Ok(())
 }
 
-/// Audit finding 1, the other side of it: with one request at a time a
-/// hand-off delays nothing and costs a wakeup, so a LOOKUP that reads the disk
-/// then stays on its reader. Before the connection is calm it runs on the
-/// reader, which gives it back, and again on a worker.
-#[test]
-fn a_cold_lookup_of_a_calm_connection_stays_on_its_reader() -> Result<()> {
-    let f = Fixture::new()?;
-    fs::write(f.root.join("cld"), b"cold")?;
-    let session = session_with(&f, 4, 8192)?;
-    let (entered, release) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
-    release.open();
-    let _slow = seam::arm_slow(
-        f.export.client_of(session)?,
-        Some(b"cld"),
-        &entered,
-        &release,
-    );
-    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _record = record_threads(session, &ran);
-    let calm = CALM_REQUESTS as usize;
-    serve(&f, 4, |client, _, _| {
-        let mut serial = 0;
-        for _ in 0..=calm {
-            serial += 1;
-            let [root, v000, cold] = file(b"cld");
-            client.write_all(&call(
-                &f,
-                session,
-                (serial, 0, serial),
-                &[&root, &v000, &cold],
-            )?)?;
-            assert_eq!(read_reply(client)?.1[REPLY_STATUS], 0);
-        }
-        Ok(())
-    })?;
-    let mut expected = [false, true].repeat(calm);
-    expected.push(false);
-    assert_eq!(ran.lock().map(|r| r.clone()).unwrap_or_default(), expected);
-    Ok(())
-}
-
-/// A connection whose reading has been lent to followers: its first request is
-/// held on the home thread and the second, sent with it, has been answered by
-/// a follower (ARCHITECTURE, "Leader and followers").
+/// A connection with one request held in flight and the second, sent with it,
+/// answered by another thread (ARCHITECTURE, "Who reads a connection").
 struct Lent {
     session: SessionId,
     gate: Arc<Gate>,
 }
 
-/// A LOOKUP, which may wait for the disk, so the reading moves on.
+/// A LOOKUP, which may wait for the disk.
 fn walk(f: &Fixture, session: SessionId, (xid, slot, serial): (u32, u32, u32)) -> Result<Vec<u8>> {
     let [root, v000, name] = file(b"big");
     call(f, session, (xid, slot, serial), &[&root, &v000, &name])
@@ -1577,7 +1322,7 @@ fn answered(client: &mut TcpStream, xid: u32) -> Result<()> {
 /// Run `body` on a connection in that state; the held request is answered
 /// after it.
 fn lent(
-    body: impl FnOnce(&Fixture, &Lent, &mut TcpStream, &Staff<'_, '_>) -> Result<()>,
+    body: impl FnOnce(&Fixture, &Lent, &mut TcpStream, &Served) -> Result<()>,
 ) -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("big"), vec![7; 4096])?;
@@ -1595,24 +1340,24 @@ fn lent(
     let held = Arc::clone(&gate);
     let _release = held.opens_on_drop();
     let lent = Lent { session, gate };
-    serve(&f, 4, |client, _, staff| {
+    serve(&f, CAPS.requests, |client, _, served| {
         let mut wire = walk(&f, session, (1, 0, 1))?;
         wire.extend(walk(&f, session, (2, 1, 1))?);
         client.write_all(&wire)?;
         answered(client, 2)?;
-        body(&f, &lent, client, staff)
+        body(&f, &lent, client, served)
     })
 }
 
-/// Bytes that arrive between a follower's last read and the re-arm wake the
+/// Bytes that arrive between a thread's last read and the re-arm wake the
 /// next one: re-arming looks at readiness.
 #[test]
 fn a_request_that_arrives_before_the_socket_is_armed_again_is_answered() -> Result<()> {
-    lent(|f, lent, client, staff| {
+    lent(|f, lent, client, served| {
         let late = walk(f, lent.session, (4, 3, 1))?;
         let mut writer = client.try_clone()?;
         let mut late = Some(late);
-        staff.before_rearm(Box::new(move || {
+        served.before_rearm(Box::new(move || {
             if let Some(late) = late.take() {
                 // A failed write leaves the reply missing below.
                 drop(writer.write_all(&late));
@@ -1628,10 +1373,10 @@ fn a_request_that_arrives_before_the_socket_is_armed_again_is_answered() -> Resu
     })
 }
 
-/// What the reader already has in its buffer is not on the socket: the next
-/// follower is woken all the same.
+/// What a thread has already read is not on the socket: the next one is woken
+/// all the same.
 #[test]
-fn requests_that_arrive_together_are_all_answered_by_followers() -> Result<()> {
+fn requests_that_arrive_together_are_all_answered() -> Result<()> {
     lent(|f, lent, client, _| {
         let mut wire = Vec::new();
         for n in 3..11 {
@@ -1648,21 +1393,21 @@ fn requests_that_arrive_together_are_all_answered_by_followers() -> Result<()> {
     })
 }
 
-/// Half a record goes back to the home, which waits for the rest: no follower
-/// waits for the peer, so only the held request has a worker.
+/// Half a record stays with its connection: no thread waits for the peer, so
+/// only the held request is in flight.
 #[test]
 fn a_record_that_arrives_in_two_parts_is_read_whole() -> Result<()> {
-    lent(|f, lent, client, staff| {
+    lent(|f, lent, client, served| {
         // Inside the record mark, then inside the body.
         for (n, cut) in [(3, 2), (4, 60)] {
             let wire = walk(f, lent.session, (n, n - 1, 1))?;
             client.write_all(&wire[..cut])?;
             std::thread::sleep(Duration::from_millis(50));
             let deadline = Instant::now() + Duration::from_secs(2);
-            while staff.busy() != 1 && Instant::now() < deadline {
+            while served.busy() != 1 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(staff.busy(), 1, "a follower waits for the rest");
+            assert_eq!(served.busy(), 1, "something waits for the rest");
             client.write_all(&wire[cut..])?;
             answered(client, n)?;
         }
@@ -1671,61 +1416,21 @@ fn a_record_that_arrives_in_two_parts_is_read_whole() -> Result<()> {
     })
 }
 
-/// A connection that ends while its requests run: they finish and their
-/// threads come back. `serve` joins the connection's thread.
+/// A connection that ends while its requests run: they finish and their slots
+/// come back.
 #[test]
 fn a_connection_that_ends_while_lent_lets_its_requests_finish() -> Result<()> {
-    lent(|_, lent, client, staff| {
+    lent(|_, lent, client, served| {
         client.shutdown(std::net::Shutdown::Both)?;
         std::thread::sleep(Duration::from_millis(50));
         lent.gate.open();
         let deadline = Instant::now() + WAIT;
-        while staff.busy() != 0 && Instant::now() < deadline {
+        while served.busy() != 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(staff.busy(), 0);
+        assert_eq!(served.busy(), 0);
         Ok(())
     })
-}
-
-/// ARCHITECTURE, "Who reads a connection": on a server that lends folders a
-/// stock client's reading is lent like any other; a connection that has carried
-/// an ownership call keeps one reader.
-#[test]
-fn an_ownership_call_keeps_its_connection_on_one_reader() -> Result<()> {
-    let mut f = Fixture::new()?;
-    fs::write(f.root.join("big"), vec![7; 4096])?;
-    fs::create_dir(f.root.join("private"))?;
-    f.export.owners = Some(Box::new(super::owners::owners(
-        &f.root.join("private"),
-        &f.root,
-    )?));
-    let session = session_with(&f, 16, 8192)?;
-    for holder in [false, true] {
-        serve(&f, 4, |client, _, staff| {
-            let lent = Arc::new(AtomicUsize::new(0));
-            let count = Arc::clone(&lent);
-            staff.before_rearm(Box::new(move || {
-                count.fetch_add(1, Ordering::SeqCst);
-            }));
-            if holder {
-                client.write_all(&owner_null(1)?)?;
-                assert_eq!(read_reply(client)?.0, 1);
-            }
-            let slots = if holder { 2..4 } else { 0..2 };
-            let mut wire = Vec::new();
-            for slot in slots.clone() {
-                wire.extend(walk(&f, session, (slot + 2, slot, 1))?);
-            }
-            client.write_all(&wire)?;
-            for _ in slots {
-                assert_eq!(read_reply(client)?.1[SEQUENCE_STATUS], 0);
-            }
-            assert_eq!(lent.load(Ordering::SeqCst) == 0, holder, "holder {holder}");
-            Ok(())
-        })?;
-    }
-    Ok(())
 }
 
 /// The ownership program's NULL procedure, as a record.
@@ -1740,10 +1445,10 @@ fn owner_null(xid: u32) -> Result<Vec<u8>> {
     Ok(record.0)
 }
 
-/// The idle timeout and the server's stop are the home's to keep while the
-/// reading is lent.
+/// The idle timeout, a shut socket and the volume's stop each end a
+/// connection.
 #[test]
-fn a_lent_connection_still_ends_when_idle_or_stopped() -> Result<()> {
+fn a_connection_ends_when_idle_shut_or_stopped() -> Result<()> {
     for ends_by in ["idle", "socket", "flag"] {
         let f = Fixture::new()?;
         fs::write(f.root.join("big"), vec![7; 4096])?;
@@ -1756,27 +1461,239 @@ fn a_lent_connection_still_ends_when_idle_or_stopped() -> Result<()> {
         if ends_by == "idle" {
             socket.configure(Duration::from_millis(300))?;
         }
-        with_workers(&f, 4, |staff| {
-            std::thread::scope(|scope| {
-                let server = scope.spawn(|| {
-                    crate::rpc::tcp_connection(&socket, Some(Arc::new(test_principal())), staff)
-                });
-                let _close = Close(client.try_clone()?);
-                let mut wire = walk(&f, session, (1, 0, 1))?;
-                wire.extend(walk(&f, session, (2, 1, 1))?);
-                client.write_all(&wire)?;
-                read_reply(&mut client)?;
-                read_reply(&mut client)?;
-                match ends_by {
-                    "socket" => socket.stop_reading(),
-                    "flag" => staff.stop(),
-                    _ => {}
-                }
-                assert_eq!(client.read(&mut [0; 1])?, 0, "{ends_by}: still open");
-                drop(server.join());
-                Ok(())
-            })
+        with_loop(&f, CAPS.requests, |served| {
+            add(served, &socket)?;
+            let mut wire = walk(&f, session, (1, 0, 1))?;
+            wire.extend(walk(&f, session, (2, 1, 1))?);
+            client.write_all(&wire)?;
+            read_reply(&mut client)?;
+            read_reply(&mut client)?;
+            match ends_by {
+                "socket" => socket.stop_reading(),
+                "flag" => served.stop(),
+                _ => {}
+            }
+            assert_eq!(client.read(&mut [0; 1])?, 0, "{ends_by}: still open");
+            Ok(())
         })?;
     }
     Ok(())
+}
+
+/// Hold every request of `session` inside its operations until the returned
+/// gate opens.
+fn hold_all(session: SessionId) -> (Arc<Gate>, impl Drop) {
+    let gate = Arc::new(Gate::default());
+    let held = Arc::clone(&gate);
+    let hook = seam::arm_before_operations(crate::testing::AsSession::id(session), move |_, _| {
+        held.wait(WAIT);
+        Box::new(())
+    });
+    (gate, hook)
+}
+
+/// A volume full of requests still takes an ownership call, the one that could
+/// give back what they wait for; a plain connection waits for a slot, and a
+/// holder's connection, which must go on being read, is told DELAY.
+#[test]
+fn a_full_volume_still_admits_an_ownership_call() -> Result<()> {
+    let mut f = Fixture::new()?;
+    fs::create_dir(f.root.join("private"))?;
+    let owners = super::owners::owners(&f.root.join("private"), &f.root)?;
+    f.export_mut()?.owners = Some(Box::new(owners));
+    let session = session_with(&f, 4, 8192)?;
+    let held = session_with(&f, 4, 8192)?;
+    let (gate, _hold) = hold_all(held);
+    let _release = gate.opens_on_drop();
+    with_loop(&f, 1, |served| {
+        let mut full = connect(served)?;
+        let mut plain = connect(served)?;
+        let mut holder = connect(served)?;
+        full.write_all(&call(&f, held, (1, 0, 1), &[ON_A_WORKER])?)?;
+        let deadline = Instant::now() + WAIT;
+        while served.busy() != 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        plain.write_all(&call(&f, session, (2, 0, 1), &[ON_A_WORKER])?)?;
+        holder.write_all(&owner_null(3)?)?;
+        assert_eq!(read_reply(&mut holder)?.0, 3);
+        holder.write_all(&call(&f, session, (4, 1, 1), &[ON_A_WORKER])?)?;
+        let (xid, delayed) = read_reply(&mut holder)?;
+        assert_eq!((xid, delayed[REPLY_STATUS]), (4, DELAY));
+        plain.set_read_timeout(Some(Duration::from_millis(200)))?;
+        assert!(plain.read(&mut [0; 1]).is_err(), "answered past the cap");
+        plain.set_read_timeout(Some(WAIT))?;
+        gate.open();
+        assert_eq!(read_reply(&mut full)?.0, 1);
+        assert_eq!(read_reply(&mut plain)?.0, 2);
+        Ok(())
+    })
+}
+
+/// A volume parks only so many requests: with its one place taken by a READ
+/// behind a WRITE of the same file, the next is told DELAY and holds nothing.
+#[test]
+fn a_request_past_the_parked_cap_is_delayed() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), b"before..")?;
+    let session = session_with(&f, 4, 8192)?;
+    let (entered, release) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let _slow = seam::arm_slow(f.export.client_of(session)?, None, &entered, &release);
+    let _release = release.opens_on_drop();
+    with_loop(&f, CAPS.requests, |served| {
+        served.set_caps(Caps { parked: 1, ..CAPS });
+        let mut client = connect(served)?;
+        let [root, v000, name] = file(b"big");
+        let write = write_words(&[0x6166_7465, 0x722e_2e2e]);
+        client.write_all(&call(&f, session, (1, 0, 1), &[&root, &v000, &name, &write])?)?;
+        assert!(entered.wait(WAIT), "the slow work never ran");
+        client.write_all(&read_of(&f, session, (2, 1, 1), 8)?)?;
+        client.write_all(&read_of(&f, session, (3, 2, 1), 8)?)?;
+        let (xid, delayed) = read_reply(&mut client)?;
+        assert!(xid == 2 || xid == 3, "{xid}: {delayed:08x?}");
+        assert_eq!(delayed[REPLY_STATUS], DELAY);
+        release.open();
+        let mut rest = [read_reply(&mut client)?, read_reply(&mut client)?];
+        rest.sort_by_key(|(xid, _)| *xid);
+        assert_eq!(rest.map(|(_, reply)| reply[REPLY_STATUS]), [0, 0]);
+        Ok(())
+    })
+}
+
+/// Two volumes on one loop: with every request of one stuck on its disk, more
+/// than it may have in flight, the other answers as before.
+#[test]
+fn a_stuck_volume_takes_no_thread_another_needs() -> Result<()> {
+    const STUCK: u32 = 8;
+    let (slow, quick) = (Fixture::new()?, Fixture::new()?);
+    let stuck = session_with(&slow, STUCK * 2, 8192)?;
+    let session = session_with(&quick, 4, 8192)?;
+    let (gate, _hold) = hold_all(stuck);
+    let _release = gate.opens_on_drop();
+    let event_loop = Loop::new()?;
+    let serve = |f: &Fixture| event_loop.serve(Arc::clone(&f.export), Box::new(|| {}));
+    let (slow_served, quick_served) = (serve(&slow), serve(&quick));
+    slow_served.set_caps(Caps {
+        requests: STUCK,
+        ..CAPS
+    });
+    let result = (|| {
+        let mut held = connect(&slow_served)?;
+        for slot in 0..STUCK * 2 {
+            held.write_all(&call(&slow, stuck, (slot + 1, slot, 1), &[ON_A_WORKER])?)?;
+        }
+        let deadline = Instant::now() + WAIT;
+        while slow_served.busy() != STUCK as usize && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut client = connect(&quick_served)?;
+        for serial in 1..=50 {
+            let began = Instant::now();
+            client.write_all(&call(&quick, session, (serial, 0, serial), &[ON_A_WORKER])?)?;
+            assert_eq!(read_reply(&mut client)?.0, serial);
+            assert!(began.elapsed() < Duration::from_secs(1));
+        }
+        assert_eq!(slow_served.busy(), STUCK as usize);
+        gate.open();
+        for _ in 0..STUCK * 2 {
+            assert_eq!(read_reply(&mut held)?.1[SEQUENCE_STATUS], 0);
+        }
+        Ok(())
+    })();
+    gate.open();
+    slow_served.close();
+    quick_served.close();
+    let drained = slow_served.closed_within(WAIT) && quick_served.closed_within(WAIT);
+    event_loop.shutdown();
+    result.map(|()| assert!(drained))
+}
+
+/// Closing a volume under load: what was admitted finishes and its reply
+/// leaves whole, nothing is taken after, and every connection goes.
+#[test]
+fn a_volume_closes_and_drains_under_load() -> Result<()> {
+    let f = Fixture::new()?;
+    let sessions: Vec<_> = (0..4)
+        .map(|_| session_with(&f, 16, 8192))
+        .collect::<Result<_>>()?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _count: Vec<_> = sessions.iter().map(|s| count_runs(*s, &runs)).collect();
+    with_loop(&f, CAPS.requests, |served| {
+        let mut clients = Vec::new();
+        for session in &sessions {
+            let mut client = connect(served)?;
+            let mut wire = Vec::new();
+            for slot in 0..16 {
+                wire.extend(call(&f, *session, (slot + 1, slot, 1), &[ON_A_WORKER])?);
+            }
+            client.write_all(&wire)?;
+            clients.push(client);
+        }
+        served.close();
+        assert!(served.closed_within(WAIT), "a connection did not end");
+        assert_eq!((served.connections(), served.busy()), (0, 0));
+        let mut answered = 0;
+        for client in &mut clients {
+            let mut stream = Vec::new();
+            // A reset says no more than the end does here.
+            drop(client.read_to_end(&mut stream));
+            let mut rest = stream.as_slice();
+            while let Some((mark, body)) = rest.split_first_chunk::<4>() {
+                let len = (u32::from_be_bytes(*mark) & 0x7fff_ffff) as usize;
+                assert!(body.len() >= len, "a torn reply");
+                rest = &body[len..];
+                answered += 1;
+            }
+        }
+        assert!(answered <= runs.load(Ordering::SeqCst), "a reply with no run");
+        let late = TcpListener::bind(("127.0.0.1", 0))?;
+        let _peer = TcpStream::connect(late.local_addr()?)?;
+        let socket = Arc::new(Socket::new(late.accept()?.0, false));
+        assert!(add(served, &socket).is_err(), "added after close");
+        Ok(())
+    })
+}
+
+/// The loop accepts for a listener, with no thread of its own, until the
+/// listener is dropped.
+#[test]
+fn a_listener_on_the_loop_accepts_until_dropped() -> Result<()> {
+    let f = Fixture::new()?;
+    let session = session_with(&f, 4, 8192)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    with_loop(&f, CAPS.requests, |served| {
+        let event_loop = served.event_loop();
+        let accepting = served.clone();
+        let listening = event_loop.listen(
+            listener,
+            Box::new(move |stream, _| {
+                drop(add(&accepting, &Arc::new(Socket::new(stream, false))));
+            }),
+        )?;
+        for serial in 1..=3 {
+            let mut client = TcpStream::connect(address)?;
+            client.set_read_timeout(Some(WAIT))?;
+            client.write_all(&call(&f, session, (serial, 0, serial), &[ON_A_WORKER])?)?;
+            assert_eq!(read_reply(&mut client)?.0, serial);
+        }
+        drop(listening);
+        assert!(TcpStream::connect(address).is_err(), "still listening");
+        Ok(())
+    })
+}
+
+/// RFC 5531 §11: a record is whole however its bytes arrive.
+#[test]
+fn a_record_that_arrives_byte_by_byte_is_answered() -> Result<()> {
+    let f = Fixture::new()?;
+    let session = session_with(&f, 4, 8192)?;
+    serve(&f, CAPS.requests, |client, _, _| {
+        for byte in call(&f, session, (1, 0, 1), &[ON_A_WORKER])? {
+            client.write_all(&[byte])?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(read_reply(client)?.1[SEQUENCE_STATUS], 0);
+        Ok(())
+    })
 }

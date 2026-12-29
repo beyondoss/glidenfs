@@ -11,7 +11,7 @@ use super::*;
 fn the_exchange_id_reply_names_the_identity_set_on_the_export() -> Result<()> {
     const IDENTITY: [u8; 18] = [0x42; 18];
     let mut f = Fixture::new()?;
-    f.export.owner = IDENTITY;
+    f.export_mut()?.owner = IDENTITY;
     let mut arg = Output::default();
     arg.quad(7);
     arg.opaque(b"owner")?;
