@@ -360,12 +360,13 @@ fn the_same_bad_change_is_not_logged_each_time() -> Result<()> {
     Ok(())
 }
 
-/// A volume under 512 MiB has blocks of 1 KiB, and an owner's mark is one
-/// attribute, which must fit one: a folder is lent there, and the mark written
-/// again with the grant's room in it.
+/// An owner's mark is one attribute, which must fit one block, and ext4 has
+/// blocks of 1 KiB at the smallest (`mke2fs` picks that under 512 MiB): a
+/// folder is lent on such a volume, and the mark written again with the grant's
+/// room in it.
 #[test]
 fn a_small_volume_lends_a_folder() -> Result<()> {
-    let disk = crate::volume::ext4::Ext4::sized(400 << 20)?;
+    let disk = crate::volume::ext4::Ext4::with_blocks(400 << 20, 1024)?;
     let mut fixture = Fixture::within(&disk.export(), None)?;
     fixture._disk = Some(disk);
     assert_eq!(rustix::fs::statvfs(&fixture.root)?.f_frsize, 1024);
