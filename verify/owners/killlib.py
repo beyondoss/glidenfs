@@ -25,10 +25,20 @@ def volume(n):
     return root, img
 
 
+def backed(source):
+    """A loop device by the image behind it: its number is whichever was free."""
+    try:
+        with open(f"/sys/block/{source.group(1)}/loop/backing_file") as image:
+            return image.read().strip()
+    except FileNotFoundError:
+        return source.group(0)
+
+
 def mounts():
     # a peer group's number changes when this script itself remounts the volume
     # `resuid` is the one change a preparation leaves on a volume: its reserve goes to the export's private id
-    return sorted(re.sub(r" (shared|master):\d+|,resuid=\d+", "", l.split(" ", 4)[4]) for l in open("/proc/self/mountinfo") if "/run/user" not in l)
+    lines = (l.split(" ", 4)[4] for l in open("/proc/self/mountinfo") if "/run/user" not in l)
+    return sorted(re.sub(r"/dev/(loop\d+)", backed, re.sub(r" (shared|master):\d+|,resuid=\d+", "", l)) for l in lines)
 
 
 def processes():
