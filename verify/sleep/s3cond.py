@@ -33,6 +33,7 @@ def refusal(key):
 
 class Proxy(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 5  # seconds an idle connection is kept, as a store closes its own: GlideFS's are counted
 
     def log_message(self, *_):
         pass  # versitygw writes the access log
