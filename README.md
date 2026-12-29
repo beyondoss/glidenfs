@@ -9,7 +9,7 @@ GlideNFS is an experimental NFSv4.1 server written in Rust. Stock Linux clients 
 - **One process.** One server serves every volume, [confined](ARCHITECTURE.md#what-hostile-code-in-the-server-can-do) to the volumes' own mounts with no `CAP_SYS_ADMIN` and a seccomp filter. A panic ends one volume. Each volume is sure of a floor of memory, descriptors and buffers and draws the rest from [shared pools](ARCHITECTURE.md#requests-and-replay), so one volume cannot take another's. A crash or memory exhaustion ends all of them, and code that takes over the server reaches every volume it has open.
 - **File ownership.** Requests act as the calling user, the Linux kernel decides what that user may do, and `chown` works.
 - **Restarts.** 30 planned whole-server restarts under load [failed no calls](ARCHITECTURE.md#what-happens-when-something-fails), the same as Linux nfsd.
-- **Verification.** [Verus proofs](crates/kernels/src) of the server's decisions, [models that run the same code](crates/kernels/tests), [492 planted bugs](verify/faults.sh) that must each turn a check red, a [power-cut harness](verify/powercut/powercut.py), and [comparison with Linux nfsd](verify/README.md#real-client-filesystem-suites) on pynfs, xfstests and Connectathon.
+- **Verification.** [Verus proofs](crates/kernels/src) of the server's decisions, [models that run the same code](crates/kernels/tests), [500 planted bugs](verify/faults.sh) that must each turn a check red, a [power-cut harness](verify/powercut/powercut.py), and [comparison with Linux nfsd](verify/README.md#real-client-filesystem-suites) on pynfs, xfstests and Connectathon.
 
 ## Status
 
