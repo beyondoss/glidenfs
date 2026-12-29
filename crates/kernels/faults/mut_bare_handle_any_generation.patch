@@ -2,7 +2,7 @@ An 8-byte handle with generation 0, which ext4 takes as any, may be asked of the
 verus: refused
 --- a/crates/kernels/src/handle.rs
 +++ b/crates/kernels/src/handle.rs
-@@ -27,7 +27,7 @@
+@@ -26,7 +26,7 @@
  pub fn bare_openable(inode: u32, generation: u32) -> (may: bool)
      ensures may == (inode >= 11 && generation != 0),
  {
@@ -10,4 +10,4 @@ verus: refused
 +    openable(inode)
  }
  
- /// Most lanes one volume's helper answers: one socket each and one request at
+ } // verus!
