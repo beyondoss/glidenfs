@@ -10,7 +10,7 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[2] / "crates/glidenfs/src"
 # `invalid` is the one function lib.rs defines; `seam` holds the test hooks.
 LEAVES = {
-    "account", "budget", "buffers", "digest", "dirty", "fence", "grant", "identity", "ids", "invalid", "lease", "limits", "random", "report", "seam",
+    "account", "budget", "buffers", "digest", "dirty", "fence", "grant", "handover", "identity", "ids", "invalid", "lease", "limits", "random", "report", "seam",
     "status", "sync", "wake", "xdr",
 }
 # Still a cycle: state is reached through `core`, whose files and callback
@@ -19,19 +19,18 @@ LEAVES = {
 KNOT = {"core", "export", "nfs", "owner", "rpc", "session", "volume"}
 # Bottom up: a module may name the leaves and what is listed for it.
 ALLOWED = {
-    "add": {"handover", "server", "volume"},
+    "add": {"server", "volume"},
     "descriptors": set(),
-    "handover": set(),
     "pool": set(),
     "admission": {"pool"},
     "core": {"rpc", "session", "volume"},
-    "volume": {"core", "handover", "owner", "pool", "session"},
+    "volume": {"core", "owner", "pool", "session"},
     "session": {"core", "export", "owner", "rpc"},
     "nfs": {"core", "export", "session", "volume"},
     "rpc": {"admission", "export", "nfs", "owner", "session"},
     "export": {"core", "owner", "rpc", "volume"},
     "owner": {"core", "export", "rpc", "session", "volume"},
-    "server": {"admission", "descriptors", "export", "handover", "pool", "rpc", "volume"},
+    "server": {"admission", "descriptors", "export", "pool", "rpc", "volume"},
 }
 TEST_MODULE = re.compile(
     r"#\[cfg\((?:test|all\(test[^\]]*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([a-z]+\))?\s+)?mod\s+(\w+)\s*;"
