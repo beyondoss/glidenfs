@@ -167,7 +167,7 @@ pub(super) fn open(
         security: security.as_bytes(),
         members: &members,
     };
-    let mut export = Export::new(volume, Export::replay_bytes(1), start)?;
+    let mut export = Export::new(volume, crate::export::REPLAY_BYTES, start)?;
     export.owner = owner.unwrap_or(export.owner);
     if opening.flags.owners {
         export.lend()?;

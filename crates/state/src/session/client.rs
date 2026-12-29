@@ -192,7 +192,7 @@ impl<T: Types> State<T> {
             self.drop_state(ctx, victim);
         }
         let who = client.principal.clone();
-        if !self.clients.fits(&who, 1, client_bytes::<T>(&client.owner)) {
+        if !self.growth.memory || !self.clients.fits(&who, 1, client_bytes::<T>(&client.owner)) {
             return self.shed(ctx, key, &who);
         }
         let machine = client.machine;

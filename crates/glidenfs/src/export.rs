@@ -14,10 +14,9 @@ use glidenfs_kernels::{admission::Principal, ownership::Millis};
 use glidenfs_state::{Limits, State};
 use std::{io, sync::Arc};
 
-/// The reply cache memory every export of one server draws on, and the most
-/// one of them gets.
-const PROCESS_REPLAY_BYTES: usize = 512 << 20;
-const EXPORT_REPLAY_BYTES: usize = 64 << 20;
+/// The most reply cache memory one export's sessions reserve. What the
+/// server's exports hold between them is its memory pool's (`account`).
+pub(crate) const REPLAY_BYTES: usize = 64 << 20;
 
 /// What a start gives an export to take up where the last one stopped.
 pub(crate) struct Start<'a> {
@@ -93,6 +92,7 @@ impl Export {
         };
         core.root(volume.root_entry()?)
             .map_err(|status| io::Error::other(format!("export root refused: {}", status.0)))?;
+        core.charge_to(Arc::clone(volume.account()));
         Ok(Self {
             fence: Arc::clone(core.fence()),
             core,
@@ -183,13 +183,5 @@ impl Export {
             })?;
         }
         self.volume.drain(self.core.unflushed())
-    }
-
-    /// The replay share of each of `exports`.
-    pub(crate) fn replay_bytes(exports: usize) -> usize {
-        PROCESS_REPLAY_BYTES
-            .checked_div(exports)
-            .unwrap_or(PROCESS_REPLAY_BYTES)
-            .min(EXPORT_REPLAY_BYTES)
     }
 }

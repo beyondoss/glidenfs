@@ -65,6 +65,7 @@ pub use recovery::{Found, Recovered, Recovery};
 pub use reply::{Change, Flags, Res, Status};
 pub use session::{Admission, Admitted, Arrival, Sequence, SessionView};
 pub use state::{
-    CACHED_REPLY_BYTES, Limits, RECORD_BYTES, RECORDS, SESSION_BYTES, SLOT_BYTES, SLOTS, State,
+    CACHED_REPLY_BYTES, Growth, Limits, RECORD_BYTES, RECORDS, SESSION_BYTES, SLOT_BYTES, SLOTS,
+    State,
 };
 pub use types::{Caller, Channel, ClientId, Conn, Handle, Key, RequestId, SessionId, Types, User};

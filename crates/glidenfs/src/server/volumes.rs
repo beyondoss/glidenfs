@@ -9,15 +9,16 @@ use super::{
     setup::{self, Flags},
 };
 use crate::{
+    account::{Account, Machine},
     admission,
     export::Export,
-    pool::{Permit, Pool, Shape},
+    pool::Pool,
     report::report,
     rpc,
     volume::{Pools, Token},
 };
 use glidenfs_kernels::{
-    descriptors::{PER_VOLUME, Plan, admits},
+    descriptors::Plan,
     identity::Window,
     tenancy::{self, Action, End, Event, Phase, Tenancy},
 };
@@ -97,8 +98,8 @@ struct Entry {
     instance: u64,
     serving: Option<Serving>,
     identity: Option<[u8; 18]>,
-    /// The descriptors the volume holds from `ADD` to its end.
-    holds: Vec<Permit>,
+    /// What the volume holds of the machine from `ADD` to its end.
+    account: Arc<Account>,
 }
 
 pub(super) struct Volumes {
@@ -108,7 +109,9 @@ pub(super) struct Volumes {
     event_loop: Arc<rpc::Loop>,
     pools: Pools,
     connections: Arc<Pool>,
-    descriptors: Arc<Pool>,
+    machine: Arc<Machine>,
+    /// The handles, and data descriptors, one volume may pin.
+    table: usize,
     entries: HashMap<Name, Entry>,
     /// Listeners `LISTEN` left.
     waiting: HashMap<Name, TcpListener>,
@@ -133,6 +136,7 @@ impl Volumes {
         flags: Flags,
         window: Option<Window>,
         plan: &Plan,
+        memory: usize,
         event_loop: Arc<rpc::Loop>,
         mail: Mail,
     ) -> Self {
@@ -142,12 +146,8 @@ impl Volumes {
             event_loop,
             pools: Pools::new(plan),
             connections: Pool::new(admission::connections(plan.connections)),
-            descriptors: Pool::new(Shape {
-                name: "volumes_refused",
-                total: plan.objects,
-                ceiling: PER_VOLUME,
-                reserve: 0,
-            }),
+            machine: Machine::new(memory, plan.objects, memory / 2),
+            table: plan.table,
             entries: HashMap::new(),
             waiting: HashMap::new(),
             gone: VecDeque::new(),
@@ -312,7 +312,10 @@ impl Volumes {
         };
         // The words are checked before anything is taken.
         setup::group(&self.flags, &spec.words(name)).map_err(invalid)?;
-        let holds = self.hold().map_err(|e| (Refusal::Full, e))?;
+        let account = Account::open(&self.machine, self.table).ok_or_else(|| {
+            let e = io::Error::other("no memory or descriptors left for one more volume");
+            (Refusal::Full, e)
+        })?;
         let listener = match listener {
             Some(listener) => listener,
             None => TcpListener::bind(name).map_err(|e| (Refusal::Listen, e))?,
@@ -329,7 +332,7 @@ impl Volumes {
                 instance: 0,
                 serving: None,
                 identity: None,
-                holds,
+                account,
             },
         );
         self.open(name);
@@ -360,18 +363,6 @@ impl Volumes {
         }
     }
 
-    /// The descriptors one more volume keeps.
-    fn hold(&self) -> io::Result<Vec<Permit>> {
-        let full = || io::Error::other("no descriptors left for one more volume");
-        if !admits(self.descriptors.free(), 0) {
-            return Err(full());
-        }
-        let share = self.descriptors.share();
-        std::iter::repeat_with(|| share.acquire().ok_or_else(full))
-            .take(PER_VOLUME)
-            .collect()
-    }
-
     /// Start opening an instance of `name`.
     fn open(&mut self, name: Name) {
         self.instances = self.instances.saturating_add(1);
@@ -381,7 +372,7 @@ impl Volumes {
         entry.instance = self.instances;
         let spec = Arc::clone(&entry.spec);
         let flags = Arc::clone(&self.flags);
-        let shares = self.pools.share();
+        let shares = self.pools.share(Arc::clone(&entry.account));
         let mail = self.mail.clone();
         let words = spec.words(name);
         let (restored, saved) = (entry.restored, entry.saved.take());
@@ -580,10 +571,7 @@ impl Volumes {
 
     /// `name` has ended and nothing is held for it.
     fn finished(&mut self, name: Name, end: End) {
-        let saved = self.entries.remove(&name).and_then(|e| {
-            drop(e.holds);
-            e.left
-        });
+        let saved = self.entries.remove(&name).and_then(|e| e.left);
         self.unclean |= self.stopping && end != End::Clean;
         self.gone.retain(|(other, ..)| *other != name);
         if self.gone.len() >= REMEMBERED {

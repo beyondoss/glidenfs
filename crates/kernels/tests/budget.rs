@@ -41,3 +41,25 @@ fn a_session_is_not_given_slots_another_is_owed() {
     // Fewer than the assured number are granted as asked, however full.
     assert_eq!(grant(8, 0), 8);
 }
+
+/// `lease`: whatever the other volumes hold, one within its floor is given
+/// what it asks, and one past it takes only what is free, or nothing.
+/// `mut_lease_starves_the_floor` and `mut_lease_overdraws` turn these red.
+#[test]
+fn a_volume_within_its_floor_is_never_refused_and_none_overdraws() {
+    use glidenfs_kernels::budget::lease;
+    let (floor, ceiling) = (10, 100);
+    // Admission takes the floor, or nothing.
+    assert_eq!(lease(0, floor, floor, ceiling, 10), floor);
+    assert_eq!(lease(0, floor, floor, ceiling, 9), 0);
+    // An empty pool: the floor still serves.
+    assert_eq!(lease(floor, 3, floor, ceiling, 0), floor);
+    assert_eq!(lease(floor, floor, floor, ceiling, 0), floor);
+    // Past it, only what is free, all or nothing.
+    assert_eq!(lease(floor, 30, floor, ceiling, 19), floor);
+    assert_eq!(lease(floor, 30, floor, ceiling, 20), 30);
+    assert_eq!(lease(floor, 500, floor, ceiling, 500), ceiling);
+    // What is given back is taken back, down to the floor.
+    assert_eq!(lease(30, 12, floor, ceiling, 0), 12);
+    assert_eq!(lease(30, 0, floor, ceiling, 0), floor);
+}

@@ -18,6 +18,7 @@ mod io;
 mod isolation;
 mod locks;
 mod lockwire;
+mod machine;
 mod matrix;
 mod names;
 mod namespace;

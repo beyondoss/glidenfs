@@ -3,6 +3,7 @@
 //! is full of live ones gives an answer that ends.
 
 use crate::bounded::Weigh;
+use crate::reply::Status;
 use crate::session::{Client, Next, Stage};
 use crate::state::{Ctx, State};
 use crate::types::{ClientId, Key, Types};
@@ -49,6 +50,17 @@ impl<T: Types> State<T> {
                 .of_client(id)
                 .into_iter()
                 .any(|s| self.ranges_of(s).next().is_some()),
+        }
+    }
+
+    /// What a refusal for a full table answers: `status` when the export's own
+    /// table is full, DELAY when the machine has no memory to lend, which
+    /// another export giving some back cures.
+    pub(crate) fn full(&self, status: Status) -> Status {
+        if self.growth.memory {
+            status
+        } else {
+            Status::Delay
         }
     }
 

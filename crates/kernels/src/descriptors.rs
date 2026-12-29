@@ -127,13 +127,4 @@ pub fn plan(limit: usize) -> (r: Option<Plan>)
     })
 }
 
-/// Whether a pool of objects with `free` of them left takes one more volume:
-/// its standing descriptors, and after them one for every volume that holds
-/// nothing yet (`budget`'s reserve).
-pub fn admits(free: usize, reserve: usize) -> (r: bool)
-    ensures r == (free >= PER_VOLUME + reserve),
-{
-    free >= PER_VOLUME && free - PER_VOLUME >= reserve
-}
-
 } // verus!

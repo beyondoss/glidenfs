@@ -257,6 +257,7 @@ impl<T: Types> State<T> {
         // A restarted client's new session takes the room of the old one's.
         // They go before the record is written, not after: the write can only
         // succeed or leave the disk unknown, and that fences the export.
+        let mut freed = false;
         if let Some(old) = replaces {
             let held: Vec<SessionId> = self.sessions.by(&old).collect();
             if !self.sessions.fits(who, 1, session.bytes())
@@ -266,13 +267,21 @@ impl<T: Types> State<T> {
             {
                 for id in held {
                     self.remove_session(ctx, id);
+                    freed = true;
                 }
             }
         }
-        if self.sessions.fits(who, 1, session.bytes()) {
+        // One that takes the room of another adds nothing.
+        let room = self.growth.memory || freed;
+        if room && self.sessions.fits(who, 1, session.bytes()) {
             return None;
         }
-        self.make_room(ctx, key, Room::Sessions)
+        let next = self.make_room(ctx, key, Room::Sessions);
+        if next.is_none() && !room {
+            self.release(ctx, key);
+            return Some(Next::fail(Status::Delay));
+        }
+        next
     }
 
     /// The first session of a record confirms it, which goes on disk first.

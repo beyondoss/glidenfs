@@ -52,8 +52,26 @@ const TURN: Timespec = Timespec {
 pub(crate) fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected --control SOCKET --ids BASE[:COUNT] [--recovery] --attested [--owners], or a control line",
+        "expected --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners], or a control line",
     )
+}
+
+/// The share of the machine's memory the volumes' protocol state may take
+/// when `--memory` names none; their buffers may take half as much again.
+const MEMORY_SHARE: usize = 4;
+
+fn memory_pool() -> usize {
+    let info = rustix::system::sysinfo();
+    let bytes = u64::from(info.mem_unit).saturating_mul(info.totalram);
+    usize::try_from(bytes).unwrap_or(usize::MAX) / MEMORY_SHARE
+}
+
+/// `MIB` of `--memory`.
+fn mebibytes(word: &OsString) -> io::Result<usize> {
+    word.to_str()
+        .and_then(|w| w.parse::<usize>().ok())
+        .and_then(|mib| mib.checked_mul(1 << 20))
+        .ok_or_else(usage)
 }
 
 /// One line to whoever started this process, in one write.
@@ -76,8 +94,8 @@ pub(crate) fn expire_leases(export: Option<&crate::export::Export>) {
 }
 
 /// Serve what the control socket asks until `stop`, then stop every volume
-/// side by side. `args` is `--control SOCKET --ids BASE[:COUNT]` and the
-/// server's flags. `READY` on stdout says that the socket takes commands.
+/// side by side. `args` is `--control SOCKET --ids BASE[:COUNT] [--memory
+/// MIB]` and the server's flags. `READY` on stdout says that the socket takes commands.
 pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let [control, socket, rest @ ..] = args else {
         return Err(usage());
@@ -95,6 +113,11 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         #[cfg(not(feature = "fixture"))]
         _ => return Err(usage()),
     };
+    let (memory, rest) = match rest {
+        [flag, mib, rest @ ..] if flag == "--memory" => (Some(mebibytes(mib)?), rest),
+        _ => (None, rest),
+    };
+    let memory = memory.unwrap_or_else(memory_pool);
     let (flags, rest) = Flags::parse(rest)?;
     if !rest.is_empty() {
         return Err(usage());
@@ -113,7 +136,7 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         confine::confine(window)?;
     }
     let control = bound.listen()?;
-    let serving = Serving::new(flags, window, &plan)?;
+    let serving = Serving::new(flags, window, &plan, memory)?;
     say(format_args!("READY"))?;
     serving.run(stop, Some(control), Some(signalled))
 }
@@ -126,7 +149,7 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let (flags, args) = Flags::parse(args)?;
     let groups = setup::groups(&flags, args)?;
     let plan = crate::descriptors::plan()?;
-    let mut serving = Serving::new(flags, None, &plan)?;
+    let mut serving = Serving::new(flags, None, &plan, memory_pool())?;
     for words in groups {
         let line = words
             .iter()
@@ -156,13 +179,20 @@ struct Serving {
 }
 
 impl Serving {
-    fn new(flags: Flags, window: Option<Window>, plan: &Plan) -> io::Result<Self> {
+    fn new(flags: Flags, window: Option<Window>, plan: &Plan, memory: usize) -> io::Result<Self> {
         let event_loop = rpc::Loop::new()?;
         let (woken, wake) = io::pipe()?;
         rustix::io::ioctl_fionbio(&woken, true)?;
         let (send, done) = mpsc::channel();
         let mail = Mail::new(send, wake)?;
-        let volumes = Volumes::new(flags, window, plan, Arc::clone(&event_loop), mail.clone());
+        let volumes = Volumes::new(
+            flags,
+            window,
+            plan,
+            memory,
+            Arc::clone(&event_loop),
+            mail.clone(),
+        );
         beat(volumes.watched(), mail)?;
         Ok(Self {
             volumes,

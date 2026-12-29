@@ -1,5 +1,6 @@
 //! Each authority holds a pinned volume directory. No client-supplied absolute
 //! paths, process working-directory changes or path concatenation during lookup.
+use crate::account::Account;
 use crate::status::{
     ACCESS, BAD_STATE, BADHANDLE, DELAY, IO, ISDIR, NO_FH, NOENT, NOTDIR, ROFS, SYMLINK,
     WRONG_TYPE, XDEV,
@@ -183,6 +184,8 @@ pub(crate) struct Volume {
     /// Resident handles State may pin.
     table: usize,
     data_slots: data::Slots,
+    /// What this volume holds of the machine.
+    account: Arc<Account>,
     /// Recovery records, until `take_records` gives them to `core`.
     records: Option<records::Records>,
     pseudo: ObjectId,
@@ -217,6 +220,7 @@ pub(crate) struct Pools {
 /// One volume's handles on [`Pools`].
 pub(crate) struct Shares {
     writeback: crate::pool::Share,
+    account: Arc<Account>,
     table: usize,
     opens: usize,
 }
@@ -235,8 +239,9 @@ impl Pools {
         }
     }
 
-    pub(crate) fn share(&self) -> Shares {
+    pub(crate) fn share(&self, account: Arc<Account>) -> Shares {
         Shares {
+            account,
             table: self.table,
             opens: self.opens,
             writeback: self.writeback.share(),
@@ -252,7 +257,10 @@ impl Shares {
         // pool, and the OPEN and listing fixtures hold some 200 objects.
         let (table, opens) = glidenfs_kernels::descriptors::plan(4096)
             .map_or((0, 0), |plan| (plan.table, plan.opens));
+        #[allow(clippy::expect_used, reason = "a fixture's own pool holds its floors")]
+        let account = Account::solo().expect("an account of its own pool");
         Self {
+            account,
             table,
             opens,
             writeback: crate::pool::Share::solo(execute::SHAPE),
@@ -359,7 +367,8 @@ impl Volume {
             unmapped: crate::report::Counter::new(),
             open_limit: shares.opens,
             table: shares.table,
-            data_slots: data::Slots::new(shares.table),
+            data_slots: data::Slots::new(shares.table, Arc::clone(&shares.account)),
+            account: shares.account,
             records: None,
             pseudo,
             boot: random()?,
@@ -413,6 +422,9 @@ impl Volume {
             moved_folder: false,
             most_read: usize::MAX,
         }
+    }
+    pub(crate) fn account(&self) -> &Arc<Account> {
+        &self.account
     }
     /// The first change value of this instance.
     pub(crate) fn change_seed(&self) -> u64 {
