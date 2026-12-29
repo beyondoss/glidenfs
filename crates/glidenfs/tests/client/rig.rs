@@ -1,8 +1,7 @@
 //! The real server binary as its own process, and a TCP relay that drops
 //! replies, so that a request has run and its answer is lost.
 use crate::port::free_port;
-pub(crate) use crate::server::Server;
-use crate::server::fresh_root;
+pub(crate) use crate::server::{Server, ShortLease};
 #[path = "../../../client/tests/memory/mod.rs"]
 mod memory;
 
@@ -12,7 +11,6 @@ pub(crate) use memory::Memory;
 use std::{
     io::{Read, Result, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -20,61 +18,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-/// The server in this process with a lease of `seconds`, which the binary
-/// cannot be given.
-pub(crate) struct ShortLease {
-    root: PathBuf,
-    port: u16,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<Result<()>>>,
-}
-
-impl ShortLease {
-    pub(crate) fn new(name: &str, seconds: u32) -> Result<Self> {
-        glidenfs::set_fixture_lease_seconds(seconds);
-        let root = fresh_root(name)?;
-        let port = free_port()?;
-        let args = [
-            "127.0.0.1".into(),
-            port.to_string().into(),
-            root.clone().into_os_string(),
-            "127.0.0.1".into(),
-        ];
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let thread = thread::spawn(move || glidenfs::serve_until(&args, &flag));
-        let server = Self {
-            root,
-            port,
-            stop,
-            thread: Some(thread),
-        };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(server.address()).is_err() {
-            if Instant::now() > deadline {
-                return Err(std::io::Error::other("the server did not start"));
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        Ok(server)
-    }
-
-    pub(crate) fn address(&self) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], self.port))
-    }
-}
-
-impl Drop for ShortLease {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        glidenfs::set_fixture_lease_seconds(0);
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
 
 /// A client of the server at `address`, as the user running the test.
 pub(crate) fn client(address: SocketAddr, name: &str) -> Result<Arc<Client>> {

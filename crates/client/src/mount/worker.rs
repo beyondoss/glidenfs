@@ -242,5 +242,20 @@ fn finish(
     mount.lend(settings.route, owner)?;
     mount.listen()?;
     mount.find_root(&folder)?;
+    keep_lease(&mount)?;
     Ok(mount)
+}
+
+/// Keep the lease of a mount no program calls on, for as long as there is a
+/// mount.
+fn keep_lease(mount: &Arc<Mount>) -> io::Result<()> {
+    let mount = Arc::downgrade(mount);
+    std::thread::Builder::new().spawn(move || {
+        while let Some(held) = mount.upgrade() {
+            let next = held.client.keep_lease();
+            drop(held);
+            std::thread::sleep(next);
+        }
+    })?;
+    Ok(())
 }

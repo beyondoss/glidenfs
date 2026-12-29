@@ -26,6 +26,8 @@ const CONFIRMED: u32 = 0x8000_0000;
 const LARGEST: u32 = (1 << 20) + 4096;
 /// The longest a call waits for the platform's word.
 const UNWORDED: Duration = Duration::from_secs(10);
+/// When to look again while the lease time is not read yet.
+const UNREAD: Duration = Duration::from_secs(1);
 /// The longest reply kept for a retry.
 const CACHED: u32 = 2048;
 
@@ -327,6 +329,24 @@ impl Client {
             Err(e) => return Err(e),
         }
         Ok(())
+    }
+
+    /// Renew the lease if a lapse would lose something, an open or a lock
+    /// under one (RFC 8881 §8.3): nothing else carries it while no program
+    /// calls. Holding neither, it is left to lapse, so that an idle volume can
+    /// sleep. Returns when to ask again: thrice in a lease.
+    pub fn keep_lease(&self) -> Duration {
+        let held = |open: &Opened| matches!(open.state, OpenState::Open(_));
+        if self.store.opens().iter().any(held)
+            && let Err(e) = self.renew()
+        {
+            log(format_args!(
+                "renewal_errors_total={}: the lease was not renewed: {e}",
+                counted(&self.counts.renewal_errors)
+            ));
+        }
+        let lease = lock(&self.session).and_then(|s| s.limits);
+        lease.map_or(UNREAD, |limits| (limits.lease / 3).max(UNREAD))
     }
 
     /// Renew the lease with a SEQUENCE of its own, and say when it was sent:

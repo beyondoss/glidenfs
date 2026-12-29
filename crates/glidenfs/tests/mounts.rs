@@ -19,12 +19,13 @@ use glidenfs_client::{
     nfs::Route,
 };
 use rustix::{
+    fs::{FlockOperation, flock},
     mount::{UnmountFlags, unmount},
     process::{Pid, Signal, kill_process},
 };
-use server::Server;
+use server::{Server, ShortLease};
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     net::SocketAddr,
     os::unix::fs::MetadataExt,
@@ -332,6 +333,47 @@ fn idle(dir: &Path, server: &Server, count: usize) -> io::Result<()> {
     )
 }
 
+/// RFC 8881 §8.3: "the lease is renewed" only by operations the client sends,
+/// so a mount no program calls on sends its own, or the first other client to
+/// ask takes what its programs hold (§8.4.3).
+fn idle_lock(dir: &Path) -> io::Result<()> {
+    const LEASE: u32 = 3;
+    let server = ShortLease::new("mounts-lease", LEASE)?;
+    folders(dir, 2)?;
+    let mut process = client_command(dir, server.address(), 2)?.spawn()?;
+    until("mounted", || mounted(dir, 2))?;
+    let open = |n: usize| {
+        let mut how = OpenOptions::new();
+        how.read(true).write(true).create(true).truncate(false);
+        how.open(target(dir, n).join("locked"))
+    };
+    let lock = |file: &File| flock(file, FlockOperation::NonBlockingLockExclusive);
+    let mut held = open(0)?;
+    lock(&held)?;
+    let other = open(1)?;
+    check(
+        || "two hold the lock".into(),
+        lock(&other) == Err(rustix::io::Errno::AGAIN),
+    )?;
+    // Nothing is called on either mount.
+    thread::sleep(Duration::from_secs(3 * u64::from(LEASE)));
+    let got = lock(&other);
+    check(
+        || format!("the lock of an idle mount was given away: {got:?}"),
+        got == Err(rustix::io::Errno::AGAIN),
+    )?;
+    held.write_all(b"still held")?;
+    held.sync_all()?;
+    drop((held, other));
+    unmount_all(dir, 2)?;
+    check(
+        || "the client did not end".into(),
+        process.wait()?.success(),
+    )?;
+    println!("MOUNTS idle for three leases: the lock stayed held");
+    Ok(())
+}
+
 fn parent() -> io::Result<()> {
     let server = Server::lending("mounts")?;
     let base = server.root().with_extension("mounts");
@@ -339,6 +381,7 @@ fn parent() -> io::Result<()> {
         let dir = base.join(name);
         fs::create_dir_all(&dir).map(|()| dir)
     };
+    idle_lock(&each("lease")?)?;
     killed_with_a_store(&each("store")?, &server)?;
     killed_without_a_store(&each("bare")?, &server)?;
     upgraded(&each("upgrade")?, &server)?;

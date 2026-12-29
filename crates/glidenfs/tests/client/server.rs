@@ -5,6 +5,10 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -253,5 +257,62 @@ impl Drop for Server {
             thread::panicking() || killed.is_ok(),
             "a server was left running: {killed:?}"
         );
+    }
+}
+
+/// The server in this process with a lease of `seconds`, which the binary
+/// cannot be given.
+#[allow(dead_code, reason = "not every test shortens a lease")]
+pub(crate) struct ShortLease {
+    root: PathBuf,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<Result<()>>>,
+}
+
+#[allow(dead_code, reason = "not every test shortens a lease")]
+impl ShortLease {
+    pub(crate) fn new(name: &str, seconds: u32) -> Result<Self> {
+        glidenfs::set_fixture_lease_seconds(seconds);
+        let root = fresh_root(name)?;
+        let port = free_port()?;
+        let args = [
+            "127.0.0.1".into(),
+            port.to_string().into(),
+            root.clone().into_os_string(),
+            "127.0.0.1".into(),
+        ];
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = thread::spawn(move || glidenfs::serve_until(&args, &flag));
+        let server = Self {
+            root,
+            port,
+            stop,
+            thread: Some(thread),
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while TcpStream::connect(server.address()).is_err() {
+            if Instant::now() > deadline {
+                return Err(std::io::Error::other("the server did not start"));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(server)
+    }
+
+    pub(crate) fn address(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+}
+
+impl Drop for ShortLease {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        glidenfs::set_fixture_lease_seconds(0);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }

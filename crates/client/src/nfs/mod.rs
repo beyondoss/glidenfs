@@ -179,6 +179,8 @@ pub struct Limits {
 pub struct Counts {
     /// Connections that failed.
     pub connection_errors: AtomicU64,
+    /// Renewals of an idle mount's lease that failed.
+    pub renewal_errors: AtomicU64,
     /// Sessions established again.
     pub recoveries: AtomicU64,
     /// Opens or locks the server revoked or would not give back.
