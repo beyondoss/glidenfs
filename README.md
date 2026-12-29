@@ -2,20 +2,20 @@
 
 Shared volumes for sandboxes: mount one volume in many at once, fork it without copying its data, and keep it for some tens of KiB of server memory while it is idle.
 
-GlideNFS is an experimental NFSv4.1 server written in Rust. Stock Linux clients mount it.
+GlideNFS is an NFSv4.1 server written in Rust. Stock Linux clients mount it.
 
 - **Snapshots and forks.** Put a volume on [GlideFS](https://github.com/beyondoss/glidefs#core-properties), a copy-on-write block device, then snapshot it or fork it. No data is copied. The copy holds fsynced writes, not what a client or server still has in memory.
 - **Idle cost.** 1,000 idle volumes on one 16-CPU server (c8i.4xlarge) hold [20 MiB](ARCHITECTURE.md#what-an-idle-volume-costs), not counting their ext4 mounts and storage. A launcher can also [put a volume to sleep](ARCHITECTURE.md#sleeping-volumes): stop it, release its disk and wake it on the next connection.
 - **One process.** One server serves every volume, [confined](ARCHITECTURE.md#what-hostile-code-in-the-server-can-do) to the volumes' own mounts with no `CAP_SYS_ADMIN` and a seccomp filter. A panic ends one volume. Each volume is sure of a floor of memory, descriptors and buffers and draws the rest from [shared pools](ARCHITECTURE.md#requests-and-replay), so one volume cannot take another's. A crash or memory exhaustion ends all of them, and code that takes over the server reaches every volume it has open.
 - **File ownership.** Requests act as the calling user, the Linux kernel decides what that user may do, and `chown` works.
 - **Restarts.** 30 planned whole-server restarts under load [failed no calls](ARCHITECTURE.md#what-happens-when-something-fails), the same as Linux nfsd.
-- **Verification.** [Verus proofs](crates/kernels/src) of the server's decisions, [models that run the same code](crates/kernels/tests), [500 planted bugs](verify/faults.sh) that must each turn a check red, a [power-cut harness](verify/powercut/powercut.py), and [comparison with Linux nfsd](verify/README.md#real-client-filesystem-suites) on pynfs, xfstests and Connectathon.
+- **Verification.** [Verus proofs](crates/kernels/src) of the server's decisions, [models that run the same code](crates/kernels/tests), [499 planted bugs](verify/faults.sh) that must each turn a check red, a [power-cut harness](verify/powercut/powercut.py), and [comparison with Linux nfsd](verify/README.md#real-client-filesystem-suites) on pynfs, xfstests and Connectathon.
 
 ## Status
 
-Experimental. Use disposable data on a trusted machine.
+Version 1.0. It passed its whole test suite and thousands of simulated power cuts. What it does not do:
 
-- The server implements a subset of NFSv4.1. Production authentication, delegations and recovery after storage loss are unfinished. See [limits](ARCHITECTURE.md#limits-of-this-implementation) and [what would qualify a release](ARCHITECTURE.md#what-would-qualify-a-release).
+- The server implements a subset of NFSv4.1: AUTH_SYS only, and no delegations. See [limits](ARCHITECTURE.md#limits-of-this-implementation) and [what would qualify a release](ARCHITECTURE.md#what-would-qualify-a-release).
 - A release build [admits only granted peers](ARCHITECTURE.md#who-can-access-a-volume): addresses the host vouches for (`--attested`). `--attested` is only as strong as the host's anti-spoofing, and root inside a client can claim any user.
 - Kerberos (RPCSEC_GSS) is not supported, as with EFS; RFC 8881 requires it, so GlideNFS does not meet that MUST.
 - After a server crash, an `unlink` or `rename` that happened can [report "no such file"](ARCHITECTURE.md#what-happens-when-something-fails).
