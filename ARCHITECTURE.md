@@ -819,7 +819,7 @@ The launcher gives the server's cgroup `memory.high` below `memory.max`
 
 No connection has a thread. One [`rpc::Loop`](crates/glidenfs/src/rpc/event.rs) a process
 holds one `epoll` set with every connection of every volume in it, each armed one-shot, the
-threads that serve that set, and one timer thread.
+threads that wait on that set, and one timer thread.
 
 * A connection's reading side is one owned value: the role (session bindings, callback
   path), what has arrived and the record it is assembling
@@ -831,11 +831,7 @@ threads that serve that set, and one timer thread.
   callback to send and room in the connection's budget come through the same set
   (`EPOLLOUT`, or the loop's own queue). Deadlines are the timer thread's.
 * A thread that takes an event makes another first if none is left waiting, so one is
-  always idle. One idle thread waits on the set; the others are parked and it wakes the
-  last of them to take its place ([`idle.rs`](crates/glidenfs/src/rpc/event/idle.rs)):
-  threads that all waited on the set spent most of their time on its lock in the kernel.
-  A parked thread goes after half a second unchosen, the waiting one after a second
-  without an event, and the last idle one stays. At most
+  always waiting; it goes after a second without work, except the last. At most
   `MAX_THREADS` = 4,096, of which requests may hold all but `RESERVED_THREADS` = 64.
   Once requests hold half of those, a volume starts no request past 4 of its own
   ([`inflight::short`](crates/kernels/src/inflight.rs)), so volumes whose disks
