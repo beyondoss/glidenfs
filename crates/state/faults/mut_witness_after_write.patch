@@ -1,13 +1,15 @@
 model: remove-open
 red: success only when durable
+diff --git a/crates/state/src/files/io.rs b/crates/state/src/files/io.rs
+index 1671e7b1..36aa8e3a 100644
 --- a/crates/state/src/files/io.rs
 +++ b/crates/state/src/files/io.rs
-@@ -260,7 +260,7 @@
+@@ -264,7 +264,7 @@ impl<T: Types> State<T> {
          if !self.can_change([file]) {
              return Next::fail(Status::Io);
          }
 -        let opens = !sync && witness.is_none();
 +        let opens = false;
          if opens {
-             self.witnesses += 1;
+             self.witnesses = self.witnesses.saturating_add(1);
          }

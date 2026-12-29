@@ -1,10 +1,12 @@
 model: flush-error-seen
 red: success only when durable
+diff --git a/crates/state/src/files/io.rs b/crates/state/src/files/io.rs
+index 1671e7b1..60d004fd 100644
 --- a/crates/state/src/files/io.rs
 +++ b/crates/state/src/files/io.rs
-@@ -264,7 +264,7 @@
+@@ -268,7 +268,7 @@ impl<T: Types> State<T> {
          if opens {
-             self.witnesses += 1;
+             self.witnesses = self.witnesses.saturating_add(1);
          }
 -        let drain = witness.filter(|_| sync);
 +        let drain = witness.filter(|_| sync && false);

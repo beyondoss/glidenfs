@@ -15,7 +15,6 @@ fn reported(take: impl FnOnce()) -> Option<String> {
 fn a_lock_taken_out_of_order_is_reported() {
     let state = Ranked::new(Rank::State, ());
     let leaf = Ranked::new(Rank::Leaf, ());
-    let other = Ranked::new(Rank::Leaf, ());
     let routes = RankedRw::new(Rank::Routes, ());
 
     assert_eq!(
@@ -37,16 +36,17 @@ fn a_lock_taken_out_of_order_is_reported() {
         }),
         None
     );
-    for (wrong, said) in [
-        (
-            (&leaf, &state),
-            "lock order: State taken while Leaf is held",
-        ),
-        ((&leaf, &other), "lock order: Leaf taken while Leaf is held"),
+    // A reported order unwinds with the first lock held, which poisons it: each
+    // case takes its own locks.
+    for (second, said) in [
+        (Rank::State, "lock order: State taken while Leaf is held"),
+        (Rank::Leaf, "lock order: Leaf taken while Leaf is held"),
     ] {
+        let first = Ranked::new(Rank::Leaf, ());
+        let second = Ranked::new(second, ());
         let got = reported(|| {
-            let _first = wrong.0.lock();
-            let _second = wrong.1.lock();
+            let _first = first.lock();
+            let _second = second.lock();
         });
         assert_eq!(got.as_deref(), Some(said));
     }

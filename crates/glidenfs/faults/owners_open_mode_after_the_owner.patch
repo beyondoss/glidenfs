@@ -1,7 +1,9 @@
 sweep: write on a read-only open
+diff --git a/crates/state/src/files/io.rs b/crates/state/src/files/io.rs
+index 1671e7b1..bdb1d7ef 100644
 --- a/crates/state/src/files/io.rs
 +++ b/crates/state/src/files/io.rs
-@@ -131,6 +131,9 @@
+@@ -131,6 +131,9 @@ impl<T: Types> State<T> {
              Named::Entry(id) => {
                  let open = self.open_behind(id).and_then(|open| self.states.get(open));
                  let fd = match open.map(|h| &h.held) {
@@ -9,5 +11,5 @@ sweep: write on a read-only open
 +                        fds.iter().flatten().next().cloned()
 +                    }
                      Some(Held::Open { modes, fds, .. }) if modes.access & want.mode != 0 => {
-                         fds.get(want.mode as usize - 1).cloned().flatten()
-                     }
+                         (want.mode as usize)
+                             .checked_sub(1)
