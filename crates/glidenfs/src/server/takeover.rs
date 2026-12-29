@@ -159,7 +159,7 @@ fn socket() -> io::Result<OwnedFd> {
 }
 
 /// Where the server that serves `control` waits for its successor.
-fn beside(control: &Path) -> PathBuf {
+pub(super) fn beside(control: &Path) -> PathBuf {
     let mut path = control.as_os_str().to_owned();
     path.push(".handoff");
     path.into()
@@ -263,6 +263,10 @@ fn offer(serving: &mut Serving, control: &Control, peer: &OwnedFd) -> io::Result
             let committed = send(peer, &Message::Commit, &[]);
             step("old-committed");
             let sent = committed.is_ok();
+            if sent {
+                let successor = asked.pid.as_raw_nonzero().get();
+                serving.manager.moved_to(successor);
+            }
             if old_step(old, OldEvent::Committed { sent }).1 == OldDoes::Exit {
                 // At once, running no destructor: the successor holds the
                 // tree locks and every socket now.
@@ -410,7 +414,16 @@ pub(super) fn take(serving: &mut Serving, offered: Offered, args: &[OsString]) -
     } = image;
     step("new-asked");
     let taken = (|| -> io::Result<Control> {
-        serving.volumes.take_up(volumes, &mut fds)?;
+        // On a thread of its own: a volume that recovers reads its files as
+        // their owner, which the main thread must never do.
+        let taking = &mut serving.volumes;
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("glidenfs-take".into())
+                .spawn_scoped(scope, || taking.take_up(volumes, &mut fds))?
+                .join()
+                .map_err(|_| wrong("taking up the volumes panicked"))?
+        })?;
         serving.door = Some(Door {
             listener: fds.take(listener)?,
             args: words(args),

@@ -58,9 +58,23 @@ the tests use it without root.
 
 A new binary takes over from the running one, and no client can tell: it is the
 same instance going on, so there is no grace period, no `NFS4ERR_BADSESSION`
-and nothing resent. Start it with the running server's command line and
-`--handoff-from SOCKET.handoff` in front, where `SOCKET` is the control socket
-(mode 0600, root or the server's own user). It confines itself as at any start.
+and nothing resent. `glidenfs upgrade`, given the running server's arguments,
+starts the new binary as `glidenfs --handoff-from SOCKET.handoff ...`, where
+`SOCKET` is the control socket (the door is mode 0600, root or the server's own
+user), and returns 0 once it serves. The successor confines itself as at any
+start. The server cannot start its successor itself: it can run no program.
+
+Under systemd ([`deploy/glidenfs.service`](deploy/glidenfs.service)) that
+command is `ExecReload=`, so `systemctl reload glidenfs` is the upgrade and the
+successor is in the unit's cgroup. A server started from nothing says `READY=1`;
+after a commit the old server says `MAINPID=` of its successor before it exits
+([`server/service.rs`](crates/glidenfs/src/server/service.rs)), and systemd
+follows that process and restarts it on failure. The unit needs
+`NotifyAccess=exec`: with `main`, systemd gives the reload command no socket,
+and the second upgrade ends the unit. An old server killed between its commit
+and that message takes the unit down with it, to be started again.
+[`verify/service/upgrade.sh`](verify/service/upgrade.sh) runs the unit under a
+real systemd: five reloads under a writing client, a refused one, and a kill.
 
 What moves, by `SCM_RIGHTS` and one memfd: the listeners, the control socket
 and its clients, each volume's two mounts and the descriptor that holds its
@@ -84,6 +98,9 @@ between changes, folder chains and the indexes of lent folders.
 Exactly one server serves at any moment.
 [`handover`](crates/kernels/src/handover.rs) decides it, and its
 [model](crates/kernels/tests/handover.rs) crashes either side at every step:
+
+The successor takes the volumes up on a thread of their own: a volume that
+recovers reads its files as their owner, which its main thread never does.
 
 1. The old server stops every connection between two records and waits for
    what runs. If it does not end within 5 s, the handover is abandoned.

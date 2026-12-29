@@ -11,8 +11,10 @@ mod gate;
 mod instance;
 pub(crate) mod owned;
 pub(crate) mod protocol;
+mod service;
 mod setup;
 mod takeover;
+mod upgrade;
 mod volumes;
 
 use crate::rpc;
@@ -37,6 +39,7 @@ use std::{
     thread,
     time::Duration,
 };
+pub(crate) use upgrade::upgrade;
 use volumes::{Done, Mail, Volumes, Watched};
 
 /// How long a stop may take to finish the requests it holds and write what is
@@ -158,6 +161,7 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             Some((bound, takeover::door(Path::new(socket), args)?))
         }
     };
+    let manager = service::Manager::connect()?;
     let signalled = termination()?;
     let plan = crate::descriptors::plan()?;
     if let Some(window) = window {
@@ -169,6 +173,7 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             let control = bound.listen()?;
             let mut serving = Serving::new(flags, window, &plan, memory)?;
             serving.door = Some(door);
+            serving.manager = manager;
             (control, serving)
         }
         (None, Some(successor)) => {
@@ -178,11 +183,16 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             serving.event_loop.pause();
             let control = takeover::take(&mut serving, offered, args);
             serving.event_loop.resume();
+            serving.manager = manager;
             (control, serving)
         }
         (None, None) => return Err(usage()),
     };
     say(format_args!("READY"))?;
+    // The manager learns of a successor from its predecessor.
+    if from.is_none() {
+        serving.manager.ready();
+    }
     serving.run(stop, Some(control), Some(signalled))
 }
 
@@ -219,6 +229,7 @@ struct Serving {
     event_loop: Arc<rpc::Loop>,
     /// Where a successor asks for everything.
     door: Option<takeover::Door>,
+    manager: service::Manager,
     /// A fixture's server: it says `READY` when every volume serves, and ends
     /// when one cannot.
     #[cfg(any(test, feature = "fixture"))]
@@ -247,6 +258,7 @@ impl Serving {
             woken,
             event_loop,
             door: None,
+            manager: service::Manager::default(),
             #[cfg(any(test, feature = "fixture"))]
             fixture: false,
         })

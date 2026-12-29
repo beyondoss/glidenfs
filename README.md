@@ -61,6 +61,8 @@ Then mount from the client:
 sudo mount -t nfs4 -o vers=4.1,port=2049,proto=tcp,sec=sys,hard SERVER_IP:/v000 /mnt
 ```
 
+To run it as a service that upgrades with no client noticing, install [`deploy/glidenfs.service`](deploy/glidenfs.service): after installing a new binary, `sudo systemctl reload glidenfs` [hands everything over](ARCHITECTURE.md#handing-over-to-a-new-server).
+
 Every flag, the launcher protocol and failure handling: [starting it](ARCHITECTURE.md#starting-it). A launcher of your own talks to the [control socket](ARCHITECTURE.md#the-control-socket): `SOCK_SEQPACKET`, one command a message.
 
 ## Snapshots and forks
