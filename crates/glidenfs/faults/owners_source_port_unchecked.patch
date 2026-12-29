@@ -1,12 +1,12 @@
 sweep: an unprivileged port
---- a/crates/glidenfs/src/server.rs
-+++ b/crates/glidenfs/src/server.rs
-@@ -216,7 +216,7 @@
+--- a/crates/glidenfs/src/server/gate.rs
++++ b/crates/glidenfs/src/server/gate.rs
+@@ -67,7 +67,7 @@
+         // the export switches it off. Asked after the grant: a stranger is
          // told nothing. Every call is AUTH_SYS, so once per connection
          // is once per call.
-         if let Some(owned) = identity::owned()
--            && !port_admission(owned.ports, Flavor::Sys, peer.port())
-+            && !port_admission(owned.ports, Flavor::Sys, peer.port().min(1))
-         {
+-        if !port_admission(self.ports, Flavor::Sys, peer.port()) {
++        if !port_admission(self.ports, Flavor::Sys, peer.port().min(1)) {
              self.refused.unprivileged.bump(
                  "unprivileged_source_ports_refused",
+                 &format_args!("port {}", peer.port()),

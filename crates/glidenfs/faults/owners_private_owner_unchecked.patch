@@ -1,7 +1,7 @@
 gate: private-not-the-private-id
---- a/crates/prepare/src/checks.rs
-+++ b/crates/prepare/src/checks.rs
-@@ -101,7 +101,7 @@ pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
+--- a/crates/glidenfs/src/add/checks.rs
++++ b/crates/glidenfs/src/add/checks.rs
+@@ -89,7 +89,7 @@
          if inner.stx_mnt_id != stat.stx_mnt_id {
              return Err(not_a_volume("not on the volume root's own mount"));
          }

@@ -1,7 +1,7 @@
 gate: root-mode
---- a/crates/prepare/src/checks.rs
-+++ b/crates/prepare/src/checks.rs
-@@ -93,7 +93,7 @@
+--- a/crates/glidenfs/src/add/checks.rs
++++ b/crates/glidenfs/src/add/checks.rs
+@@ -68,7 +68,7 @@
          shown.push(name);
          (here, stat) = directory(&here, Path::new(name), &shown)?;
      }
@@ -9,4 +9,4 @@ gate: root-mode
 +    if stat.stx_uid != 0 && stat.stx_mode & MODE != ROOT_MODE {
          return Err(refused(root, "a volume root is owned by root, mode 0700"));
      }
-     // One export a file system: the open helper reaches every inode of it, and
+     // One export a file system: the server opens its inodes by handle, and

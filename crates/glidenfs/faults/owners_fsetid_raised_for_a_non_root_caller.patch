@@ -1,12 +1,12 @@
 sweep: and stays dropped
 --- a/crates/glidenfs/src/identity.rs
 +++ b/crates/glidenfs/src/identity.rs
-@@ -132,7 +132,7 @@
+@@ -188,7 +188,7 @@
      /// file whose group root is not in, as on a local file system. It is
      /// effective at no other time: a write always clears set-ID bits.
      pub(crate) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
--        let root = OWNED.get().is_some() && self.who().uid == 0;
-+        let root = OWNED.get().is_some();
+-        let root = confined() && self.who().uid == 0;
++        let root = confined();
          self.run(|| {
              let _raised = root.then(Raised::new);
              work()
