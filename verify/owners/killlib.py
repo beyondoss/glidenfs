@@ -1,5 +1,5 @@
 """What the scripts that serve volumes share. Root, on a machine that is thrown away."""
-import os, re, select, socket, subprocess, sys, time
+import os, queue, re, select, socket, subprocess, sys, threading, time
 
 # A clean stop that saved state says `clean TOKEN`: the checks read `clean`.
 TOKEN = re.compile(r"^(STOPPED \S+ \S+ clean) [0-9a-f]{64}$")
@@ -98,20 +98,52 @@ def add(binary, sock, words):
 
 
 class Control:
-    """A client of the control socket. BUSY and IDLE are passed over."""
+    """A client of the control socket. BUSY and IDLE are passed over.
+
+    What the server says is read as it comes, as a launcher does: the server
+    drops a client that leaves its lines in the socket."""
 
     def __init__(self, sock):
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.connect(sock)
-        self.lines = Lines(self.sock)
+        self.lines = self
+        self.said = queue.Queue()
+        threading.Thread(target=self.drain, daemon=True).start()
+
+    def drain(self):
+        try:
+            for line in self.sock.makefile("r"):
+                self.said.put(TOKEN.sub(r"\1", line.rstrip("\n")))
+        except OSError:
+            pass  # closed
+        self.said.put(None)
+
+    def get(self, timeout):
+        """The next line, or None: nothing in `timeout`, or the server hung up."""
+        try:
+            line = self.said.get(timeout=max(0, timeout))
+        except queue.Empty:
+            return None
+        if line is None:
+            self.said.put(None)
+        return line
 
     def tell(self, line):
         self.sock.sendall(f"{line}\n".encode())
 
     def until(self, pred, timeout=30):
-        return self.lines.until(lambda l: not l.startswith(("BUSY ", "IDLE ")) and pred(l), timeout)
+        end = time.time() + timeout
+        while True:
+            line = self.get(end - time.time())
+            if line is None or (not line.startswith(("BUSY ", "IDLE ")) and pred(line)):
+                return line
 
     def close(self):
+        # shutdown: the reader holds the socket open past close.
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.sock.close()
 
 
