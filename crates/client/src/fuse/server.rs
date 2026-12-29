@@ -25,18 +25,10 @@ use std::{
 /// be what kills them.
 const MOST_TRIES: u8 = 3;
 
-/// Tell the supervisor this server has come up, before it asks anything of
-/// another: the start limit is on our own process alone.
-pub fn up(device: &Device) -> io::Result<()> {
-    slots::serving(&device.memory)
-}
-
 /// Serve the mount until it is unmounted. Returns at the first error of any
-/// reader, a panic included: the caller ends the process, and its successor is
-/// the recovery.
-pub fn serve(device: Device, config: Config, filesystem: Arc<impl Filesystem>) -> io::Result<()> {
+/// reader, a panic included: the caller ends that mount.
+pub fn serve(device: &Device, config: Config, filesystem: Arc<impl Filesystem>) -> io::Result<()> {
     let memory = slots::map(&device.memory, config)?;
-    slots::serving(&device.memory)?;
     let (waited, unused): (Vec<_>, Vec<_>) = memory
         .parked
         .into_iter()

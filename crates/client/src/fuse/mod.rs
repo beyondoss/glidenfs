@@ -1,9 +1,9 @@
 //! A minimal FUSE transport over `/dev/fuse`, for one property: the process
 //! that serves may die at any instant and a successor finishes what it held.
 //!
-//! Two processes. The parent mounts and keeps the device and a memory file
-//! ([`attach`], [`crate::supervisor`]); it serves nothing while a child can.
-//! The child ([`serve`]) reads each request
+//! One process serves every mount. What outlives it ([`attach`]) is the
+//! device, a memory file and the root folder, kept by the service manager
+//! ([`crate::mounts`]). [`serve`] reads each request
 //! into a buffer mapped from the memory file, so the request is outside the
 //! dying process from the moment the kernel has copied it. A successor finds
 //! every unanswered one there and hands it to the file system again, marked
@@ -22,6 +22,7 @@
 //! found by [`Request::unique`].
 mod abi;
 mod call;
+mod folder;
 mod mount;
 mod notify;
 mod refuse;
@@ -34,13 +35,14 @@ mod slots;
 pub use abi::{Header, flag, fopen, opcode};
 pub use call::{Call, Changes, Lock, LockKind};
 pub use mount::{Device, attach, detach};
+pub(crate) use mount::{device_at, listed};
 pub use notify::Notifier;
 pub use refuse::refuse;
 pub use request::{Request, Waiting};
-pub use server::{serve, up};
+pub use server::serve;
 pub(crate) use signals::ends_wait;
 
-/// What both processes must agree on.
+/// What a process and its successor must agree on.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// The threads that read requests, each with a buffer ready.

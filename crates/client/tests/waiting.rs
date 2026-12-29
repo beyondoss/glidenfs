@@ -155,7 +155,7 @@ fn again(role: &str) -> io::Result<Command> {
 }
 
 fn server(dir: &Path) -> io::Result<()> {
-    let device = Device::inherited()?;
+    let device = guest::inherited()?;
     let gate = Arc::new(Gate {
         open: dir.join("open"),
         backing: OpenOptions::new()
@@ -167,13 +167,13 @@ fn server(dir: &Path) -> io::Result<()> {
     });
     let watched = Arc::clone(&gate);
     thread::spawn(move || watched.watch());
-    fuse::serve(device, CONFIG, gate)
+    fuse::serve(&device, CONFIG, gate)
 }
 
 fn start(device: &Device, dir: &Path) -> io::Result<Child> {
     let mut server = again("server")?;
     server.env(DIR, dir);
-    device.hand_over(&mut server)?;
+    guest::hand_over(device, &mut server)?;
     server.spawn()
 }
 

@@ -8,12 +8,12 @@
 //! kernel, and the call is then made again.
 use super::{later::Later, rule::Forgotten};
 use crate::{
-    fuse::{self, Notifier},
+    fuse::{self, Device, Notifier},
     log,
     nfs::{self, Client},
     owner::Owner,
     sync::lock,
-    syncer::{self, Asking, Line},
+    syncer,
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId, holder::Event};
 use std::{
@@ -54,8 +54,8 @@ pub(super) struct Forget {
 }
 
 /// Every write of the mount answered, those of `node` among them.
-fn write_out(line: &mut Line, asking: &Asking, node: NodeId) -> io::Result<()> {
-    line.write_back(asking)?;
+fn write_out(device: &Device, node: NodeId) -> io::Result<()> {
+    syncer::write_back(device)?;
     syncer::written(|| {
         log(format_args!(
             "a lock of {} waits: writes are still out",
@@ -67,8 +67,8 @@ fn write_out(line: &mut Line, asking: &Asking, node: NodeId) -> io::Result<()> {
 /// The way to have it done.
 pub(super) struct Pages {
     send: Sender<Forget>,
-    /// Who makes our `fdatasync`s.
-    pub(super) asking: Arc<Asking>,
+    /// The mount's, for its `syncfs`.
+    device: Arc<Device>,
     /// The calls whose file's writes could not be waited for.
     pub(super) unsynced: Arc<Mutex<HashSet<u64>>>,
     /// The grants whose writes are being waited for before they are given
@@ -77,16 +77,18 @@ pub(super) struct Pages {
 }
 
 impl Pages {
-    pub(super) fn start(notifier: &Arc<Notifier>, later: &Later) -> io::Result<Self> {
+    pub(super) fn start(
+        device: &Arc<Device>,
+        notifier: &Arc<Notifier>,
+        later: &Later,
+    ) -> io::Result<Self> {
         let (send, due) = mpsc::channel::<Forget>();
         let due = Arc::new(Mutex::new(due));
-        let asking = Arc::new(Asking::default());
         let unsynced = Arc::new(Mutex::new(HashSet::new()));
         for _ in 0..THREADS {
             let (due, notifier, later) = (Arc::clone(&due), Arc::clone(notifier), later.clone());
-            let (asking, unsynced) = (Arc::clone(&asking), Arc::clone(&unsynced));
+            let (device, unsynced) = (Arc::clone(device), Arc::clone(&unsynced));
             thread::Builder::new().spawn(move || {
-                let mut line = Line::default();
                 loop {
                     let next = lock(&due).recv();
                     let Ok(Forget {
@@ -100,7 +102,7 @@ impl Pages {
                         break;
                     };
                     if then == Forgotten::Written
-                        && let Err(e) = write_out(&mut line, &asking, node)
+                        && let Err(e) = write_out(&device, node)
                     {
                         log(format_args!("writes of {} are not waited for: {e}", node.0));
                         lock(&unsynced).insert(waiting.unique());
@@ -119,7 +121,7 @@ impl Pages {
         }
         Ok(Self {
             send,
-            asking,
+            device: Arc::clone(device),
             unsynced,
             held_back: Arc::default(),
         })
@@ -138,7 +140,7 @@ impl Pages {
         if !lock(&self.held_back).insert(number) {
             return Ok(());
         }
-        let (asking, held_back) = (Arc::clone(&self.asking), Arc::clone(&self.held_back));
+        let (device, held_back) = (Arc::clone(&self.device), Arc::clone(&self.held_back));
         let (owner, client) = (Arc::clone(owner), Arc::clone(client));
         let started = thread::Builder::new().spawn(move || {
             let waits = || {
@@ -150,12 +152,11 @@ impl Pages {
             };
             let held =
                 || owner.holder(|h| h.grants.iter().any(|g| g.number == number && !g.drained));
-            let mut line = Line::default();
             let mut tried = 0_u32;
             // Gone: lost or revoked, which is counted where it happens. Or a
             // write of it cannot be answered here.
             while held() {
-                let done = line.write_back(&asking);
+                let done = syncer::write_back(&device);
                 let Err(e) = done.and_then(|()| syncer::written(waits)) else {
                     if let Err(e) = owner.event(Event::Drained { number }, owner.clock()) {
                         log(format_args!("lent: grant {} stays: {e}", number.0));

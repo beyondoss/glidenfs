@@ -1,0 +1,544 @@
+//! Every mount of one process. Each is served by threads of its own, and ends
+//! alone: a mount that fails or panics is aborted, and the others go on.
+//!
+//! Of each, the service manager keeps the device, the memory file and the root
+//! folder ([`Store`]). A process started with them serves the mounts on from
+//! where the last one stopped, whether it was killed, or replaced by a newer
+//! binary. Without a store a process that ends takes its mounts with it.
+use crate::{
+    fuse::{self, Device},
+    log, mount,
+    mount::{FUSE, Failed, Settings, Snapshots},
+    nfs::Route,
+    service::{self, Store},
+    sync::lock,
+};
+use glidenfs_wire::{
+    codec::Xdr,
+    xdr::{Coded, Input, Malformed, Output},
+};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::OsStr,
+    io::{self, Write},
+    net::SocketAddr,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::FileExt, net::UnixStream},
+    },
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
+};
+
+/// How long a mount taken up again, with no server to be had, answers what is
+/// asked of it with EIO before it tries the server again.
+const RETRY: Duration = Duration::from_secs(10);
+/// The most bytes of a path or a name in a mount's description.
+const WORD: usize = 4096;
+/// The most names of a folder.
+const DEPTH: u32 = 256;
+/// What each descriptor kept of a mount is, after `gnfs-<mount>-`.
+const KINDS: [&str; 3] = ["device", "memory", "folder"];
+
+/// One mount: where, and of what.
+#[derive(Clone, Debug)]
+pub struct Spec {
+    /// The folder of the guest it is mounted on.
+    pub target: PathBuf,
+    /// What is mounted, and how.
+    pub settings: Settings,
+}
+
+/// A mount and the compaction setting it found, as the memory file keeps them.
+struct Described {
+    spec: Spec,
+    compaction: Option<String>,
+}
+
+fn put(out: &mut Output, bytes: &[u8]) -> Coded<()> {
+    out.opaque(bytes)
+}
+
+fn path(x: &mut Input<'_>) -> Coded<PathBuf> {
+    Ok(PathBuf::from(OsStr::from_bytes(x.opaque(WORD)?)))
+}
+
+fn millis(of: Duration) -> Coded<u64> {
+    u64::try_from(of.as_millis()).map_err(|_| Malformed)
+}
+
+impl<'a> Xdr<'a> for Described {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
+        let Spec { target, settings } = &self.spec;
+        put(out, target.as_os_str().as_bytes())?;
+        put(out, settings.route.server.to_string().as_bytes())?;
+        out.word(u32::from(settings.route.privileged_port));
+        out.quad(millis(settings.route.stall)?);
+        out.word(u32::try_from(settings.folder.len()).map_err(|_| Malformed)?);
+        for name in &settings.folder {
+            put(out, name)?;
+        }
+        put(out, settings.ring.as_os_str().as_bytes())?;
+        out.quad(millis(settings.patience)?);
+        put(out, settings.boot_id.as_os_str().as_bytes())?;
+        match &settings.snapshots {
+            Snapshots::Never => out.word(0),
+            Snapshots::Told(page) => {
+                out.word(1);
+                put(out, page.as_os_str().as_bytes())?;
+            }
+        }
+        out.word(u32::from(self.compaction.is_some()));
+        match &self.compaction {
+            Some(before) => put(out, before.as_bytes()),
+            None => Ok(()),
+        }
+    }
+
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
+        let target = path(x)?;
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).map_err(|_| Malformed);
+        let server: SocketAddr = text(x.opaque(WORD)?)?.parse().map_err(|_| Malformed)?;
+        let privileged_port = x.boolean()?;
+        let stall = Duration::from_millis(x.quad()?);
+        let names = x.word()?;
+        if names > DEPTH {
+            return Err(Malformed);
+        }
+        let folder = (0..names)
+            .map(|_| x.opaque(WORD).map(<[u8]>::to_vec))
+            .collect::<Coded<_>>()?;
+        let ring = path(x)?;
+        let patience = Duration::from_millis(x.quad()?);
+        let boot_id = path(x)?;
+        let snapshots = match x.word()? {
+            0 => Snapshots::Never,
+            1 => Snapshots::Told(path(x)?),
+            _ => return Err(Malformed),
+        };
+        let compaction = x.boolean()?.then(|| text(x.opaque(WORD)?)).transpose()?;
+        Ok(Self {
+            spec: Spec {
+                target,
+                settings: Settings {
+                    route: Route {
+                        server,
+                        privileged_port,
+                        stall,
+                    },
+                    folder,
+                    ring,
+                    patience,
+                    boot_id,
+                    snapshots,
+                },
+            },
+            compaction,
+        })
+    }
+}
+
+/// Where `device` keeps its description: its length, then its XDR.
+fn description(device: &Device) -> io::Result<(std::fs::File, u64)> {
+    let (file, base) = device.reserved(FUSE)?;
+    Ok((file, mount::spec_at(base)))
+}
+
+fn write_description(device: &Device, described: &Described) -> io::Result<()> {
+    let mut out = Output::default();
+    described
+        .encode(&mut out)
+        .map_err(|_| io::Error::other("a mount that cannot be described"))?;
+    let (file, at) = description(device)?;
+    let length = u32::try_from(out.0.len()).map_err(io::Error::other)?;
+    file.write_all_at(&out.0, at + 4)?;
+    file.write_all_at(&length.to_le_bytes(), at)
+}
+
+fn read_description(memory: &OwnedFd) -> io::Result<Described> {
+    let file = std::fs::File::from(memory.try_clone()?);
+    let base = Device::kept_base(FUSE)?;
+    let at = mount::spec_at(base);
+    let mut length = [0; 4];
+    file.read_exact_at(&mut length, at)?;
+    let mut bytes = vec![0; (u32::from_le_bytes(length) as usize).min(1 << 16)];
+    file.read_exact_at(&mut bytes, at + 4)?;
+    let mut input = Input(&bytes);
+    Described::decode(&mut input)
+        .and_then(|d| input.end().map(|()| d))
+        .map_err(|_| io::Error::other("a mount's description does not decode"))
+}
+
+/// A mount being served.
+struct Live {
+    spec: Spec,
+    device: Arc<Device>,
+    /// Its `major:minor`, by which the mount table is looked in.
+    id: String,
+    /// The name its descriptors are kept under.
+    name: String,
+    thread: thread::JoinHandle<()>,
+}
+
+/// The mounts of this process.
+pub struct Mounts {
+    store: Arc<Store>,
+    live: Mutex<HashMap<PathBuf, Live>>,
+    /// A byte for each mount thread that ends.
+    ended: (UnixStream, UnixStream),
+}
+
+/// How a mount's thread runs it until it is over. `first` hears whether it
+/// came to serve, and then a failure to start ends it; a mount taken up again
+/// has no `first`, and waits for its server.
+fn run(
+    device: &Arc<Device>,
+    settings: &Settings,
+    mut first: Option<mpsc::Sender<io::Result<()>>>,
+) -> io::Result<()> {
+    loop {
+        let added = first.clone();
+        let served = mount::work(device, settings, || {
+            if let Some(added) = &added {
+                // Nobody waits for one already given up.
+                let _ = added.send(Ok(()));
+            }
+        });
+        match served {
+            Ok(()) => return Ok(()),
+            Err(Failed::Serving(e)) => return Err(e),
+            Err(Failed::Starting(e)) => {
+                if let Some(first) = first.take() {
+                    let _ = first.send(Err(io::Error::new(e.kind(), e.to_string())));
+                    return Err(e);
+                }
+                log(format_args!("what is asked of the mount gets EIO: {e}"));
+                if !fuse::refuse(device, FUSE, RETRY)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+impl Mounts {
+    /// No mounts, kept by `store`.
+    pub fn new(store: Store) -> io::Result<Self> {
+        let ended = UnixStream::pair()?;
+        ended.0.set_nonblocking(true)?;
+        if !store.keeps() {
+            log(format_args!(
+                "no descriptor store: the mounts end when this process does"
+            ));
+        }
+        Ok(Self {
+            store: Arc::new(store),
+            live: Mutex::default(),
+            ended,
+        })
+    }
+
+    /// Take up every mount the manager started this process with.
+    pub fn adopt(&self) -> io::Result<()> {
+        let mut kept: BTreeMap<String, [Option<OwnedFd>; 3]> = BTreeMap::new();
+        for (name, fd) in service::taken()? {
+            let found = name
+                .rsplit_once('-')
+                .and_then(|(mount, kind)| Some((mount, KINDS.iter().position(|k| *k == kind)?)));
+            let Some((mount, kind)) = found else {
+                continue;
+            };
+            if let Some(at) = kept.entry(mount.to_owned()).or_default().get_mut(kind) {
+                *at = Some(fd);
+            }
+        }
+        for (name, fds) in kept {
+            let [Some(device), Some(memory), Some(folder)] = fds else {
+                // The process died while it was storing them.
+                log(format_args!("{name} was kept in part, and is let go"));
+                self.forget(&name);
+                continue;
+            };
+            let described = match read_description(&memory) {
+                Ok(described) => described,
+                Err(e) => {
+                    log(format_args!(
+                        "mount_ended_total: {name} cannot be taken up: {e}"
+                    ));
+                    self.forget(&name);
+                    continue;
+                }
+            };
+            let device = Device::kept(device, memory, Some(folder), described.compaction);
+            let id = fuse::device_at(&described.spec.target)?.unwrap_or_default();
+            self.start(Arc::new(device), described.spec, id, name, None)?;
+        }
+        Ok(())
+    }
+
+    /// Mount `spec`, and return once programs are answered on it. A target
+    /// that has this very mount is left as it is.
+    pub fn add(&self, spec: Spec) -> io::Result<()> {
+        if let Some(there) = lock(&self.live).get(&spec.target) {
+            let same = there.spec.settings.folder == spec.settings.folder
+                && there.spec.settings.route.server == spec.settings.route.server;
+            return if same {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another mount is there",
+                ))
+            };
+        }
+        let device = Arc::new(mount::attach(&spec.target)?);
+        let made = self.keep(&device, &spec);
+        let (name, id) = match made {
+            Ok(made) => made,
+            Err(e) => {
+                abort(&spec.target);
+                return Err(e);
+            }
+        };
+        let (served, told) = mpsc::channel();
+        let target = spec.target.clone();
+        self.start(device, spec, id, name, Some(served))?;
+        let outcome = told
+            .recv()
+            .unwrap_or_else(|_| Err(io::Error::other("the mount ended as it began")));
+        if outcome.is_err() {
+            self.remove(&target)?;
+        }
+        outcome
+    }
+
+    /// Describe `device`'s mount and hand it to the store. Nothing has been
+    /// asked of it that a death here would leave unanswered.
+    fn keep(&self, device: &Device, spec: &Spec) -> io::Result<(String, String)> {
+        write_description(
+            device,
+            &Described {
+                spec: spec.clone(),
+                compaction: device.compaction().map(str::to_owned),
+            },
+        )?;
+        let id = fuse::device_at(&spec.target)?
+            .ok_or_else(|| io::Error::other("the mount is not in the mount table"))?;
+        let mut random = [0; 8];
+        io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut random)?;
+        let name = format!("gnfs-{:016x}", u64::from_le_bytes(random));
+        let folder = device
+            .folder()
+            .ok_or_else(|| io::Error::other("a new mount without its folder"))?;
+        let (fuse, memory) = device.descriptors();
+        let fds = [fuse, memory, folder.as_fd()];
+        for (kind, fd) in KINDS.iter().zip(fds) {
+            if let Err(e) = self.store.keep(&format!("{name}-{kind}"), fd) {
+                self.forget(&name);
+                return Err(e);
+            }
+        }
+        Ok((name, id))
+    }
+
+    fn forget(&self, name: &str) {
+        for kind in KINDS {
+            if let Err(e) = self.store.forget(&format!("{name}-{kind}")) {
+                log(format_args!("{name}-{kind} stays stored: {e}"));
+            }
+        }
+    }
+
+    /// Serve `device` on a thread of its own.
+    fn start(
+        &self,
+        device: Arc<Device>,
+        spec: Spec,
+        id: String,
+        name: String,
+        first: Option<mpsc::Sender<io::Result<()>>>,
+    ) -> io::Result<()> {
+        let mut over = self.ended.1.try_clone()?;
+        let (serving, settings, target) = (
+            Arc::clone(&device),
+            spec.settings.clone(),
+            spec.target.clone(),
+        );
+        let ours = id.clone();
+        let thread = thread::Builder::new().spawn(move || {
+            let ran = catch_unwind(AssertUnwindSafe(|| run(&serving, &settings, first)));
+            let why = match ran {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("it panicked".to_owned()),
+            };
+            if let Some(why) = why {
+                log(format_args!(
+                    "mount_ended_total: {} is aborted: {why}",
+                    target.display()
+                ));
+            }
+            // Over with its mount still there: it failed, or was aborted by
+            // hand. Its programs are not left waiting.
+            serving.let_go();
+            if fuse::device_at(&target).is_ok_and(|id| id.is_some_and(|id| id == ours)) {
+                abort(&target);
+            }
+            if let Err(e) = over.write_all(&[0]) {
+                log(format_args!("a mount's end is not heard: {e}"));
+            }
+        })?;
+        let target = spec.target.clone();
+        let live = Live {
+            spec,
+            device,
+            id,
+            name,
+            thread,
+        };
+        lock(&self.live).insert(target, live);
+        Ok(())
+    }
+
+    /// Unmount `target`, send and give back what it holds, and forget it. One
+    /// that is not there is done.
+    pub fn remove(&self, target: &Path) -> io::Result<()> {
+        let Some(live) = lock(&self.live).remove(target) else {
+            return Ok(());
+        };
+        if fuse::device_at(target)?.as_deref() == Some(live.id.as_str()) {
+            // The thread may have ended and unmounted it meanwhile.
+            if let Err(e) = fuse::detach(target)
+                && fuse::device_at(target)?.is_some_and(|id| id == live.id)
+            {
+                lock(&self.live).insert(target.to_owned(), live);
+                return Err(e);
+            }
+        }
+        self.over(live);
+        Ok(())
+    }
+
+    fn over(&self, live: Live) {
+        live.device.let_go();
+        if live.thread.join().is_err() {
+            log(format_args!("a mount's thread did not end well"));
+        }
+        self.forget(&live.name);
+    }
+
+    /// Whether no mount is left.
+    pub fn is_empty(&self) -> bool {
+        lock(&self.live).is_empty()
+    }
+
+    /// Serve until every mount is unmounted: the folder of one that left the
+    /// mount table is closed, which ends its file system.
+    pub fn wait(&self) -> io::Result<()> {
+        let table = std::fs::File::open("/proc/self/mountinfo")?;
+        while !self.is_empty() {
+            let mut fds = [
+                // The kernel says a mount table changed as an error.
+                PollFd::new(&table, PollFlags::PRI),
+                PollFd::new(&self.ended.0, PollFlags::IN),
+            ];
+            let look = Timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            };
+            match poll(&mut fds, Some(&look)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+            self.look()?;
+        }
+        Ok(())
+    }
+
+    /// Close the folders of mounts that have been unmounted, and forget the
+    /// mounts whose threads have ended.
+    pub fn look(&self) -> io::Result<()> {
+        let mut bytes = [0; 64];
+        while matches!(io::Read::read(&mut &self.ended.0, &mut bytes), Ok(1..)) {}
+        let table = std::fs::read_to_string("/proc/self/mountinfo")?;
+        let done: Vec<Live> = {
+            let mut live = lock(&self.live);
+            for mount in live.values() {
+                if !fuse::listed(&table, &mount.id) {
+                    mount.device.let_go();
+                }
+            }
+            let ended: Vec<PathBuf> = live
+                .iter()
+                .filter(|(_, mount)| mount.thread.is_finished())
+                .map(|(target, _)| target.clone())
+                .collect();
+            ended.iter().filter_map(|t| live.remove(t)).collect()
+        };
+        done.into_iter().for_each(|mount| self.over(mount));
+        Ok(())
+    }
+}
+
+/// Abort what is mounted at `target`: its programs get an error at once.
+fn abort(target: &Path) {
+    use rustix::mount::{UnmountFlags, unmount};
+    if let Err(e) = unmount(target, UnmountFlags::FORCE | UnmountFlags::DETACH)
+        && e != rustix::io::Errno::INVAL
+        && e != rustix::io::Errno::NOENT
+    {
+        log(format_args!("{} stays mounted: {e}", target.display()));
+    }
+}
+
+/// The product's process: take up what the manager kept, add each of `specs`
+/// not among it, and serve until none is mounted.
+pub fn serve(specs: Vec<Spec>) -> io::Result<()> {
+    let mounts = Mounts::new(Store::from_env())?;
+    mounts.adopt()?;
+    for spec in specs {
+        mounts.add(spec)?;
+    }
+    mounts.wait()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unit test: the description is what a newer binary reads of an older
+    /// one's mount, field by field.
+    #[test]
+    fn a_description_reads_back() -> Coded<()> {
+        let described = Described {
+            spec: Spec {
+                target: "/mnt/a b".into(),
+                settings: Settings {
+                    route: Route {
+                        server: SocketAddr::from(([10, 0, 0, 1], 2049)),
+                        privileged_port: true,
+                        stall: Duration::from_millis(20_001),
+                    },
+                    folder: vec![b"v000".to_vec(), b"deep".to_vec()],
+                    ring: "/var/lib/ring".into(),
+                    patience: Duration::from_secs(120),
+                    boot_id: "/boot".into(),
+                    snapshots: Snapshots::Told("/dev/vmclock0".into()),
+                },
+            },
+            compaction: Some("1\n".into()),
+        };
+        let mut out = Output::default();
+        described.encode(&mut out)?;
+        let mut input = Input(&out.0);
+        let back = Described::decode(&mut input)?;
+        input.end()?;
+        assert_eq!(format!("{:?}", back.spec), format!("{:?}", described.spec));
+        assert_eq!(back.compaction, described.compaction);
+        Ok(())
+    }
+}

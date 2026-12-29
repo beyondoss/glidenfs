@@ -62,7 +62,7 @@ fn parent() -> io::Result<()> {
             mount,
         };
         thread::spawn(move || {
-            if let Err(e) = fuse::serve(device, config, Arc::new(served)) {
+            if let Err(e) = fuse::serve(&device, config, Arc::new(served)) {
                 eprintln!("serve: {e}");
                 std::process::exit(2);
             }

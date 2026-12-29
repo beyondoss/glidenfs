@@ -1,7 +1,7 @@
 [package]
 name = "glidenfs-client"
 version = "0.1.0"
-description = "The in-sandbox GlideNFS client: a FUSE file system that survives its own crash"
+description = "The in-sandbox GlideNFS client: one process for every mount of a sandbox"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -51,10 +51,6 @@ harness = false
 
 [[test]]
 name = "waiting"
-harness = false
-
-[[test]]
-name = "supervisor"
 harness = false
 
 # A Firecracker guest only: `tests/restored.sh`.
