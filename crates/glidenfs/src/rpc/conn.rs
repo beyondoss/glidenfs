@@ -22,7 +22,6 @@ use std::{
     any::Any,
     cell::RefCell,
     io,
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -203,24 +202,22 @@ impl Conn {
         };
         loop {
             let was_ending = state.ending.is_some();
-            let turn = catch_unwind(AssertUnwindSafe(|| self.turn(&mut state, writable)));
-            let next = match turn {
-                Ok(Ok(next)) => next,
-                failed => {
-                    let why = match failed {
-                        Ok(Err(e)) => Err(e),
-                        _ => {
-                            self.member.volume.fence();
-                            Ok(())
-                        }
-                    };
-                    self.end(&mut state, why);
+            let fence = &self.member.volume.export.fence;
+            let next = match fence.run("turn", || self.turn(&mut state, writable)) {
+                Some(Ok(next)) => next,
+                Some(Err(e)) => {
+                    self.end(&mut state, Err(e));
                     // One that cannot even end its work goes as it is.
                     if was_ending {
                         return self.finish(state);
                     }
                     writable = false;
                     continue;
+                }
+                // Fenced: nothing more of the volume is answered.
+                None => {
+                    self.end(&mut state, Ok(()));
+                    return self.finish(state);
                 }
             };
             match next {
@@ -559,7 +556,11 @@ impl Conn {
     fn finish(&self, mut state: Box<State>) {
         let volume = &self.member.volume;
         if let Some(named) = state.role.bindings.named() {
-            closed(&volume.export, named);
+            // A fenced volume is dropped whole, with nothing told to it.
+            volume
+                .export
+                .fence
+                .run("close", || closed(&volume.export, named));
         }
         // End the old transport before dropping its bindings can requeue
         // an unacknowledged callback onto a surviving connection.

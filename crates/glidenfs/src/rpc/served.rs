@@ -2,7 +2,7 @@
 //! and what its requests may hold of the server's threads. The decision is
 //! [`glidenfs_kernels::inflight`]; this keeps the counts and who waits.
 use super::event::Loop;
-use crate::{buffers::Buffers, export::Export, report::report, sync::lock};
+use crate::{buffers::Buffers, export::Export, sync::lock};
 use glidenfs_kernels::inflight::{self, CAPS, Caps, Held};
 use std::{
     cell::RefCell,
@@ -48,8 +48,6 @@ pub(super) struct Volume {
     /// The gate's `closing`, readable without it.
     closing: AtomicBool,
     pub(super) ticking: AtomicBool,
-    fenced: Box<dyn Fn() + Send + Sync>,
-    fired: AtomicBool,
     caps: Mutex<Caps>,
     #[cfg(test)]
     pub(super) probe: Probe,
@@ -72,7 +70,7 @@ impl Volume {
         export: Arc<Export>,
         fenced: Box<dyn Fn() + Send + Sync>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let volume = Arc::new(Self {
             export,
             buffers: Arc::default(),
             event_loop,
@@ -87,12 +85,20 @@ impl Volume {
             gone: Condvar::new(),
             closing: AtomicBool::new(false),
             ticking: AtomicBool::new(false),
-            fenced,
-            fired: AtomicBool::new(false),
             caps: Mutex::new(CAPS),
             #[cfg(test)]
             probe: Probe::default(),
-        })
+        });
+        // A request of the volume panicked: its connections close, then the
+        // server is told. The other volumes go on.
+        let tripped = Arc::downgrade(&volume);
+        volume.export.fence.on_trip(move || {
+            if let Some(volume) = tripped.upgrade() {
+                volume.close();
+            }
+            fenced();
+        });
+        volume
     }
 
     pub(super) fn closing(&self) -> bool {
@@ -260,16 +266,6 @@ impl Volume {
                 crate::sync::poisoned(&e);
                 false
             }
-        }
-    }
-
-    /// A request of this volume panicked: its state may be half changed, so
-    /// nothing more is served from it. The other volumes go on.
-    pub(super) fn fence(&self) {
-        if !self.fired.swap(true, Ordering::AcqRel) {
-            report(format_args!("volume_fenced: a request panicked"));
-            self.close();
-            (self.fenced)();
         }
     }
 }

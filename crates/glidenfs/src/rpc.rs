@@ -96,17 +96,22 @@ impl<T: Transport> Job<T> {
         } = self;
         let during = ticket.as_ref().map(Ticket::enter);
         make_room(&admitted, &mut reply, running.share());
-        if admitted
-            .run(&record.0, &mut reply, export, None, true)
-            .is_err()
-        {
-            reply.garbage_args();
-        }
+        let ran = export.fence.run("compound", || {
+            if admitted
+                .run(&record.0, &mut reply, export, None, true)
+                .is_err()
+            {
+                reply.garbage_args();
+            }
+        });
         drop(record);
         // The slot first: the client may send its next request on the reply.
         drop(during);
         drop(ticket);
-        running.answer(reply);
+        // A fenced volume sends nothing it made.
+        if ran.is_some() {
+            running.answer(reply);
+        }
     }
 }
 
@@ -159,7 +164,10 @@ impl<T: Transport> Serving<'_, T> {
 
     /// Post the reply.
     fn send(&self, out: ReplyFrame) -> io::Result<()> {
-        self.replies.post(out);
+        // Another thread's panic may have fenced the volume meanwhile.
+        if !self.export.fence.down() {
+            self.replies.post(out);
+        }
         self.replies.failure()
     }
 
