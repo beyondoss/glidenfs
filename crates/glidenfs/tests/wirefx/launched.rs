@@ -310,13 +310,16 @@ impl Launched {
         Ok(())
     }
 
-    /// Whether the server has anything under `root` open: a launcher could
-    /// then not unmount it.
+    /// Whether a volume of the server holds the lock on the folder at
+    /// `root`, which it does from before it reads it until it lets it go.
     pub(crate) fn holds(&self, root: &Path) -> Res<bool> {
-        let open = std::fs::read_dir(format!("/proc/{}/fd", self.child.id()))
-            .map_err(|e| e.to_string())?;
-        let mut links = open.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok());
-        Ok(links.any(|to| to.starts_with(root)))
+        use rustix::fs::{FlockOperation, flock};
+        let tree = std::fs::File::open(root.join("v000")).map_err(|e| e.to_string())?;
+        match flock(&tree, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(false),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     pub(crate) fn exit(&mut self) -> Res<ExitStatus> {

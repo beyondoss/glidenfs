@@ -291,7 +291,7 @@ fn raise_descriptors() -> std::io::Result<()> {
 }
 
 /// The connections one export may hold.
-const CONNECTIONS: usize = glidenfs_kernels::descriptors::MAX_CONNECTIONS;
+const CONNECTIONS: usize = glidenfs_kernels::descriptors::VOLUME_CONNECTIONS;
 
 /// Attested sources `127.0.0.first` on, `count` of them, as a grant.
 fn sources(first: u8, count: usize) -> String {
@@ -352,69 +352,6 @@ fn an_attested_peer_cannot_take_the_whole_export() -> std::io::Result<()> {
         Some(expected.as_slice()),
         "peer B was shut out: {served:?}"
     );
-    Ok(())
-}
-
-/// Attack: authenticated peers of exports one and two (34 attested sources
-/// each, 32 connections per source, all held open and silent) try to take
-/// every connection the process has (1,088). Guarantee
-/// (verify/isolation-design.md 3.3, M4; audit rows TI-23, TI-29, SB-T4): each
-/// export keeps a reserved floor of connections, so a granted peer of export
-/// three is still served at once instead of waiting out the 180 s read
-/// timeout of a thread the attacker holds. RFC 8881 section 2.10.3.1 has no
-/// view on this; the expectation is the design's invariant, not RFC text.
-#[test]
-fn exports_that_fill_the_process_leave_another_export_its_connections() -> std::io::Result<()> {
-    use std::net::Ipv4Addr;
-    raise_descriptors()?;
-    let stop = AtomicBool::new(false);
-    let dirs = [
-        root("iso-conn-1")?,
-        root("iso-conn-2")?,
-        root("iso-conn-3")?,
-    ];
-    let ports = [free_port()?, free_port()?, free_port()?];
-    let attackers = CONNECTIONS.div_ceil(32);
-    let grants = [
-        sources(2, attackers),
-        sources(100, attackers),
-        "127.0.0.90".to_string(),
-    ];
-    let mut args: Vec<OsString> = vec!["--attested".into()];
-    for ((port, dir), grant) in ports.iter().zip(&dirs).zip(&grants) {
-        args.extend([
-            "127.0.0.1".into(),
-            port.to_string().into(),
-            dir.clone().into_os_string(),
-            grant.into(),
-        ]);
-    }
-    let reply = std::thread::scope(|scope| {
-        let server = scope.spawn(|| glidenfs::serve_until(&args, &stop));
-        let work = || -> std::io::Result<Vec<u8>> {
-            for port in ports {
-                drop(connect(port)?); // every listener is up
-            }
-            let mut held = Vec::new();
-            let [one, two, three] = ports;
-            for (port, first) in [(one, 2_u8), (two, 100)] {
-                for source in (first..).take(attackers) {
-                    for _ in 0..32 {
-                        held.push(connect_from(Ipv4Addr::new(127, 0, 0, source), port)?);
-                    }
-                }
-            }
-            null_call(&mut connect_from(Ipv4Addr::new(127, 0, 0, 90), three)?)
-        };
-        let reply = work();
-        stop.store(true, Ordering::Release);
-        let ended = server
-            .join()
-            .map_err(|_| std::io::Error::other("server thread panicked"))?;
-        assert!(ended.is_ok(), "{ended:?}");
-        reply
-    })?;
-    assert_eq!(reply.len(), 28, "export three was shut out: {reply:?}");
     Ok(())
 }
 

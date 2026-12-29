@@ -183,7 +183,14 @@ impl Serving {
             while let Ok(done) = self.done.try_recv() {
                 self.volumes.done(done);
             }
-            if stop.load(Ordering::Acquire) {
+            // A fixture's volumes are all opened, or one refused, before a
+            // stop is heard: what a command line cannot serve is an error
+            // even when it is told to stop at once.
+            #[cfg(any(test, feature = "fixture"))]
+            let opening = self.fixture && !announced;
+            #[cfg(not(any(test, feature = "fixture")))]
+            let opening = false;
+            if !opening && stop.load(Ordering::Acquire) {
                 self.volumes.stop_all();
             }
             for said in self.volumes.said() {
@@ -192,11 +199,11 @@ impl Serving {
                 }
             }
             #[cfg(any(test, feature = "fixture"))]
-            if self.fixture && !stop.load(Ordering::Acquire) {
+            if opening {
                 if let Some(e) = self.volumes.failed() {
                     break Err(e);
                 }
-                if !announced && self.volumes.all_serve_now() {
+                if self.volumes.all_serve_now() {
                     announced = true;
                     say(format_args!("READY"))?;
                 }
