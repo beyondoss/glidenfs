@@ -1,6 +1,6 @@
 server: nfs::tests::owners::changes::what_an_owner_changes_has_another_change_value
 diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
-index f0358a79..ab2f393f 100644
+index a1886a96..e5c00598 100644
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
 @@ -347,7 +347,6 @@ impl Ownership {
@@ -10,4 +10,4 @@ index f0358a79..ab2f393f 100644
 -        export.core.made_outside(&std::mem::take(&mut lent.moved));
          let ran = ran?;
          if let Some((id, bytes)) = wrote {
-             export.volume.account().unwritten().wrote(id, bytes);
+             export.volume.account().unwritten().wrote(&id, bytes);
