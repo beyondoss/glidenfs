@@ -13,6 +13,7 @@
 //! kernels over the log), [`link`] (the line that sends it) and [`cache`] (what
 //! the guest kernel may answer without us).
 pub mod cache;
+pub mod control;
 pub mod fuse;
 mod haltpoll;
 pub mod holder;

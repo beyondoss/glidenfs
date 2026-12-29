@@ -573,7 +573,7 @@ fn worker(dir: &Path) -> io::Result<()> {
     // Only now: who reads it looks at the mount.
     fs::write(dir.join("pid.new"), std::process::id().to_string())?;
     fs::rename(dir.join("pid.new"), dir.join("pid"))?;
-    mounts.wait()
+    mounts.wait(false)
 }
 
 /// Run `command` on the mount, killing the worker all along if asked: how

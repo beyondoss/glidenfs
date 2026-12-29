@@ -12,9 +12,8 @@ use super::{
 use crate::{handover, report::report};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::Mode,
     io::Errno,
-    net::{AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType},
+    net::{SendFlags, SocketFlags},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -32,44 +31,13 @@ const TAKE_WITHIN: Duration = Duration::from_secs(1);
 /// told of ten thousand volumes.
 const MOST_OWED: usize = 1 << 20;
 
-fn socket(flags: SocketFlags) -> rustix::io::Result<OwnedFd> {
-    rustix::net::socket_with(
-        AddressFamily::UNIX,
-        SocketType::SEQPACKET,
-        flags | SocketFlags::CLOEXEC,
-        None,
-    )
-}
-
 /// A socket bound and not yet listening: no one can connect until the server
 /// has given up what it must.
 pub(super) struct Bound(OwnedFd);
 
 /// Bind `path`, mode 0600, over a socket no server answers on.
 pub(super) fn bind(path: &Path) -> io::Result<Bound> {
-    let address = SocketAddrUnix::new(path)?;
-    // Nonblocking: a server too busy to accept still answers.
-    match rustix::net::connect(&socket(SocketFlags::NONBLOCK)?, &address) {
-        Ok(()) | Err(Errno::AGAIN) => {
-            return Err(io::Error::other("a server already answers on it"));
-        }
-        // `PROTOTYPE`: a socket of another type, which no server here listens on.
-        Err(Errno::CONNREFUSED | Errno::PROTOTYPE) => {
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "the control socket, not a volume"
-            )]
-            std::fs::remove_file(path)?;
-        }
-        Err(Errno::NOENT) => {}
-        Err(e) => return Err(e.into()),
-    }
-    let socket = socket(SocketFlags::NONBLOCK)?;
-    let before = rustix::process::umask(Mode::RWXG | Mode::RWXO | Mode::XUSR);
-    let bound = rustix::net::bind(&socket, &address);
-    rustix::process::umask(before);
-    bound?;
-    Ok(Bound(socket))
+    handover::bind(path).map(Bound)
 }
 
 impl Bound {

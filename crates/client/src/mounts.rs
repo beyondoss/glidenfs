@@ -19,12 +19,12 @@ use glidenfs_wire::{
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     io::{self, Write},
     net::SocketAddr,
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::FileExt, net::UnixStream},
     },
     panic::{AssertUnwindSafe, catch_unwind},
@@ -42,7 +42,7 @@ const WORD: usize = 4096;
 /// The most names of a folder.
 const DEPTH: u32 = 256;
 /// What each descriptor kept of a mount is, after `gnfs-<mount>-`.
-const KINDS: [&str; 3] = ["device", "memory", "folder"];
+pub(crate) const KINDS: [&str; 3] = ["device", "memory", "folder"];
 
 /// One mount: where, and of what.
 #[derive(Clone, Debug)]
@@ -54,9 +54,9 @@ pub struct Spec {
 }
 
 /// A mount and the compaction setting it found, as the memory file keeps them.
-struct Described {
-    spec: Spec,
-    compaction: Option<String>,
+pub(crate) struct Described {
+    pub(crate) spec: Spec,
+    pub(crate) compaction: Option<String>,
 }
 
 fn put(out: &mut Output, bytes: &[u8]) -> Coded<()> {
@@ -188,6 +188,8 @@ struct Live {
 pub struct Mounts {
     store: Arc<Store>,
     live: Mutex<HashMap<PathBuf, Live>>,
+    /// Targets being mounted on.
+    adding: Mutex<HashSet<PathBuf>>,
     /// A byte for each mount thread that ends.
     ended: (UnixStream, UnixStream),
 }
@@ -238,14 +240,21 @@ impl Mounts {
         Ok(Self {
             store: Arc::new(store),
             live: Mutex::default(),
+            adding: Mutex::default(),
             ended,
         })
     }
 
     /// Take up every mount the manager started this process with.
     pub fn adopt(&self) -> io::Result<()> {
+        self.take_up(service::taken()?)
+    }
+
+    /// Serve on from the descriptors of another process's mounts, each named
+    /// `gnfs-<mount>-<kind>` ([`Mounts::descriptors`]).
+    pub(crate) fn take_up(&self, fds: Vec<(String, OwnedFd)>) -> io::Result<()> {
         let mut kept: BTreeMap<String, [Option<OwnedFd>; 3]> = BTreeMap::new();
-        for (name, fd) in service::taken()? {
+        for (name, fd) in fds {
             let found = name
                 .rsplit_once('-')
                 .and_then(|(mount, kind)| Some((mount, KINDS.iter().position(|k| *k == kind)?)));
@@ -280,9 +289,37 @@ impl Mounts {
         Ok(())
     }
 
+    /// Call `each` with the name and the three descriptors of every mount.
+    pub(crate) fn descriptors(
+        &self,
+        mut each: impl FnMut(&str, [BorrowedFd<'_>; 3]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        lock(&self.live).values().try_for_each(|live| {
+            // Without its folder a mount is unmounted, and on its way out.
+            let Some(folder) = live.device.folder() else {
+                return Ok(());
+            };
+            let (fuse, memory) = live.device.descriptors();
+            each(&live.name, [fuse, memory, folder.as_fd()])
+        })
+    }
+
     /// Mount `spec`, and return once programs are answered on it. A target
     /// that has this very mount is left as it is.
     pub fn add(&self, spec: Spec) -> io::Result<()> {
+        let target = spec.target.clone();
+        if !lock(&self.adding).insert(target.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "a mount is being added there",
+            ));
+        }
+        let added = self.add_alone(spec);
+        lock(&self.adding).remove(&target);
+        added
+    }
+
+    fn add_alone(&self, spec: Spec) -> io::Result<()> {
         if let Some(there) = lock(&self.live).get(&spec.target) {
             let same = there.spec.settings.folder == spec.settings.folder
                 && there.spec.settings.route.server == spec.settings.route.server;
@@ -448,11 +485,11 @@ impl Mounts {
         lock(&self.live).is_empty()
     }
 
-    /// Serve until every mount is unmounted: the folder of one that left the
-    /// mount table is closed, which ends its file system.
-    pub fn wait(&self) -> io::Result<()> {
+    /// Serve until every mount is unmounted, or for good if `stay`: the folder
+    /// of one that left the mount table is closed, which ends its file system.
+    pub fn wait(&self, stay: bool) -> io::Result<()> {
         let table = std::fs::File::open("/proc/self/mountinfo")?;
-        while !self.is_empty() {
+        while stay || !self.is_empty() {
             let mut fds = [
                 // The kernel says a mount table changed as an error.
                 PollFd::new(&table, PollFlags::PRI),
@@ -515,7 +552,7 @@ pub fn serve(specs: Vec<Spec>) -> io::Result<()> {
     for spec in specs {
         mounts.add(spec)?;
     }
-    mounts.wait()
+    mounts.wait(false)
 }
 
 #[cfg(test)]

@@ -15,4 +15,5 @@ pub mod codec;
 pub mod errno;
 pub mod owner;
 pub mod status;
+pub mod unix;
 pub mod xdr;
