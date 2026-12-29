@@ -15,6 +15,7 @@ mod forged;
 mod free;
 mod handles;
 mod io;
+mod isolation;
 mod locks;
 mod lockwire;
 mod matrix;

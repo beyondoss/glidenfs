@@ -182,6 +182,8 @@ pub(in crate::volume) fn open_by_handle(
         handle_type: object::EXT4_HANDLE,
         handle: native.to_vec(),
     };
+    #[cfg(any(test, feature = "fixture"))]
+    let _search = identity::FixtureSearch::raise()?;
     who.run(|| {
         open_by_handle_at(mount, &handle, libc::O_PATH | libc::O_CLOEXEC).map(File::from)
     })
