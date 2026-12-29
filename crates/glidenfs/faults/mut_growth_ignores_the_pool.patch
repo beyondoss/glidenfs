@@ -1,0 +1,12 @@
+binary: wirefx hostile::one_volume_taking_everything_leaves_its_neighbour_served
+--- a/crates/glidenfs/src/account.rs
++++ b/crates/glidenfs/src/account.rs
+@@ -167,7 +167,7 @@
+     pub(crate) fn growth(&self, footprint: usize, handles: usize) -> Growth {
+         let memory = FORGOTTEN.saturating_add(footprint);
+         Growth {
+-            memory: self.room(&self.memory, memory, MEMORY_STEP),
++            memory: self.room(&self.memory, memory, MEMORY_STEP) || memory > 0,
+             handles: self.room(&self.handles, handles, HANDLE_STEP),
+         }
+     }

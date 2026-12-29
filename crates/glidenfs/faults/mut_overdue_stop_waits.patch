@@ -1,0 +1,12 @@
+binary: wirefx launcher::a_stuck_volume_holds_up_neither_its_neighbour_nor_the_process
+--- a/crates/glidenfs/src/server/volumes.rs
++++ b/crates/glidenfs/src/server/volumes.rs
+@@ -554,7 +554,7 @@
+         let overdue: Vec<Name> = self
+             .entries
+             .iter()
+-            .filter(|(_, e)| e.due.is_some_and(|due| due <= now))
++            .filter(|(_, e)| e.due.is_some_and(|due| due > now && due <= now))
+             .map(|(&name, _)| name)
+             .collect();
+         for name in overdue {

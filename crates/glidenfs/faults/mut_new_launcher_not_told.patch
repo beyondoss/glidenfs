@@ -1,0 +1,12 @@
+binary: wirefx launcher::a_lost_or_broken_launcher_stops_nothing
+--- a/crates/glidenfs/src/server/volumes.rs
++++ b/crates/glidenfs/src/server/volumes.rs
+@@ -185,7 +185,7 @@
+             let tenancy = entry.tenancy;
+             match tenancy.phase {
+                 Phase::Serving { .. } | Phase::Opening | Phase::Reopening if tenancy.served => {
+-                    said.push(Said::Serving(name));
++                    let _ = Said::Serving(name);
+                     said.extend(tenancy.told.map(|busy| Said::Held(name, busy)));
+                 }
+                 Phase::Down => said.push(Said::Down(name)),
