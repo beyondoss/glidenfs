@@ -23,6 +23,7 @@ use std::{
     io,
     os::fd::{AsFd, AsRawFd, OwnedFd},
     path::Path,
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -45,6 +46,10 @@ pub(super) fn open(fuse: &OwnedFd, target: &Path, config: Config) -> io::Result<
         None,
     )?;
     let device = fuse.as_raw_fd();
+    // The thread's table has a copy of each descriptor, so one it dropped
+    // last would stay open here: the clone, and with it the folder's mount.
+    let (tree, theirs) = (Arc::new(tree), Arc::new(theirs));
+    let (cloned, line) = (Arc::clone(&tree), Arc::clone(&theirs));
     let opening = thread::Builder::new().spawn(move || -> io::Result<()> {
         // SAFETY: this thread alone leaves the shared table, and uses none of
         // the descriptors it then closes: `device` is its own copy's.
@@ -53,8 +58,8 @@ pub(super) fn open(fuse: &OwnedFd, target: &Path, config: Config) -> io::Result<
             rustix::io::close(device);
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let folder = rustix::fs::openat(&tree, ".", flags, Mode::empty())?;
-        send(&theirs, &folder)
+        let folder = rustix::fs::openat(&*cloned, ".", flags, Mode::empty())?;
+        send(&line, &folder)
     })?;
     // The kernel takes no read into less than its largest request.
     let mut request = vec![0; config.max_write as usize + abi::HEADROOM];
@@ -78,6 +83,7 @@ pub(super) fn open(fuse: &OwnedFd, target: &Path, config: Config) -> io::Result<
     opening
         .join()
         .map_err(|_| io::Error::other("the folder's opening panicked"))??;
+    drop((tree, theirs));
     receive(&ours)
 }
 

@@ -2668,8 +2668,8 @@ started to answer, so it is opened once, as the mount is made, before anything
 is stored: on a clone of the mount that is in no mount table, so no `umount` is
 busy, by a thread whose table of descriptors does not hold the device
 ([`folder.rs`](crates/client/src/fuse/folder.rs)). A mount that leaves the mount
-table has its folder closed, which ends its file system; what it holds is then
-sent and given back.
+table has its folder closed, the store's copy first, which ends its file system;
+what it holds is then sent and given back.
 
 | Failure | What happens |
 |---|---|

@@ -423,8 +423,20 @@ impl Mounts {
         Ok(())
     }
 
-    fn over(&self, live: Live) {
+    /// Close the folder of a mount that left the mount table, the store's
+    /// copy first: its file system ends when the last one is closed.
+    fn release(&self, live: &Live) {
+        if live.device.folder().is_none() {
+            return;
+        }
+        if let Err(e) = self.store.forget(&format!("{}-{}", live.name, KINDS[2])) {
+            log(format_args!("{}'s folder stays stored: {e}", live.name));
+        }
         live.device.let_go();
+    }
+
+    fn over(&self, live: Live) {
+        self.release(&live);
         if live.thread.join().is_err() {
             log(format_args!("a mount's thread did not end well"));
         }
@@ -469,7 +481,7 @@ impl Mounts {
             let mut live = lock(&self.live);
             for mount in live.values() {
                 if !fuse::listed(&table, &mount.id) {
-                    mount.device.let_go();
+                    self.release(mount);
                 }
             }
             let ended: Vec<PathBuf> = live

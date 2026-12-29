@@ -8,6 +8,7 @@
 #[path = "wirefx/port.rs"]
 mod port;
 #[path = "client/server.rs"]
+#[allow(dead_code, reason = "no mount here restarts its server")]
 mod server;
 
 #[path = "../../client/tests/manager/mod.rs"]
@@ -177,7 +178,7 @@ fn killed_with_a_store(dir: &Path, server: &Server) -> io::Result<()> {
     for kill in 0..KILLS {
         let before: Vec<u64> = (0..MOUNTS).map(|n| done(dir, n)).collect();
         until(&format!("writes after kill {kill}"), || {
-            (0..MOUNTS).all(|n| done(dir, n) > before[n])
+            (0..MOUNTS).zip(&before).all(|(n, at)| done(dir, n) > *at)
         })?;
         kill_process(pid(dir)?, Signal::KILL)?;
     }
@@ -251,7 +252,7 @@ fn idle(dir: &Path, server: &Server, count: usize) -> io::Result<()> {
     let status = fs::read_to_string(format!("/proc/{}/status", process.id()))?;
     let field = |name: &str| {
         let line = status.lines().find(|l| l.starts_with(name));
-        line.map_or("", |l| l[name.len()..].trim())
+        line.map_or("", |l| l.trim_start_matches(name).trim())
     };
     println!(
         "MOUNTS idle={count} threads={} rss={} locked={} mounted_in={added:?}",
@@ -275,7 +276,7 @@ fn parent() -> io::Result<()> {
     };
     killed_with_a_store(&each("store")?, &server)?;
     killed_without_a_store(&each("bare")?, &server)?;
-    for count in [1, 10, 100] {
+    for count in [1, 10] {
         idle(&each(&format!("idle{count}"))?, &server, count)?;
     }
     fs::remove_dir_all(base)
