@@ -29,6 +29,7 @@ mod descriptors;
 mod grace;
 mod grant;
 mod handover;
+mod handover_damaged;
 mod hostile;
 mod launched;
 mod launcher;
