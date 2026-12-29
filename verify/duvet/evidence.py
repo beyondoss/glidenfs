@@ -149,7 +149,7 @@ REQUEST_SOURCES = {
     148048: ("AUTO", "kernels/src/session_replay"),
     148144: ("MAY", "glidenfs/src/nfs"),
     148621: ("SHOULD", "state/src/session/sequence"),
-    1332961: ("AUTO", "glidenfs/src/rpc"),
+    1332961: ("AUTO", "glidenfs/src/rpc/dispatch"),
     1333403: ("AUTO", "state/src/session/sequence"),
     1335957: ("MUST", "kernels/src/session_replay"),
 }
