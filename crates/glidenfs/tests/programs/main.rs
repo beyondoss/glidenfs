@@ -14,6 +14,8 @@
 //! - which lock `F_GETLK` names and its pid: "Another sandbox's lock has pid 0"
 //!   and "touching runs of one kind joined";
 //! - a folder's size and link count: the local file system's own;
+//! - `flock` against record locks: they are one on an NFS client (flock(2),
+//!   "NFS details"; ARCHITECTURE does not say so), so a program takes one kind;
 //! - `flock` or a probe refused just after a close: "`close` does not wait for
 //!   the lock it ends ... Another sandbox can see it too", so it is asked
 //!   again for up to [`CLOSING`].
@@ -153,7 +155,7 @@ impl Pair {
                 return Ok(());
             }
             let closing = (words.starts_with("flock") && got == "E EAGAIN" && wanted == "ok")
-                || (words.starts_with("probe") && got == "free EAGAIN" && wanted == "free free");
+                || (words.ends_with("flock") && got == "EAGAIN" && wanted == "free");
             check(
                 || format!("`{words}`: ours {got:?}, ext4 {wanted:?}"),
                 closing && began.elapsed() < CLOSING,
@@ -165,6 +167,24 @@ impl Pair {
     fn end(self) -> io::Result<()> {
         self.ours.end()?;
         self.plain.end()
+    }
+}
+
+/// `words` as the program's kind of lock says them.
+fn spoken(words: &str, flocks: bool) -> String {
+    let mut parts = words.split(' ');
+    match (parts.next(), flocks) {
+        (Some("lock"), true) => {
+            let [slot, kind] = [parts.next(), parts.next()].map(Option::unwrap_or_default);
+            format!("flock {slot} {kind}")
+        }
+        // ext4 keeps no `flock` among the record locks `F_GETLK` looks at.
+        (Some("getlk"), true) => format!("fstat {}", parts.next().unwrap_or_default()),
+        (Some("probe"), _) => {
+            let family = if flocks { "flock" } else { "lockf" };
+            format!("{words} {family}")
+        }
+        _ => words.to_owned(),
     }
 }
 
@@ -207,10 +227,11 @@ impl World {
     }
 
     /// Locks, asked about by programs that hold none, one on each mount.
-    fn probes(probers: &mut [Pair; 2]) -> io::Result<()> {
+    fn probes(probers: &mut [Pair; 2], flocks: bool) -> io::Result<()> {
+        let family = if flocks { "flock" } else { "lockf" };
         for prober in probers.iter_mut().rev() {
             for name in NAMES {
-                prober.same(&format!("probe {name}"))?;
+                prober.same(&format!("probe {name} {family}"))?;
             }
         }
         Ok(())
@@ -237,7 +258,7 @@ impl World {
                 Step::Call { who, words } => {
                     self.seen.calls += 1;
                     if let Some(actor) = actors.get_mut(*who) {
-                        actor.same(words).map_err(said)?;
+                        actor.same(&spoken(words, program.flocks)).map_err(said)?;
                     }
                     continue;
                 }
@@ -254,10 +275,10 @@ impl World {
                 }
                 Step::Idle => continue,
             }
-            Self::probes(&mut probers).map_err(said)?;
+            Self::probes(&mut probers, program.flocks).map_err(said)?;
         }
         let at_end = |e: io::Error| io::Error::other(format!("at the end: {e}"));
-        Self::probes(&mut probers).map_err(at_end)?;
+        Self::probes(&mut probers, program.flocks).map_err(at_end)?;
         // What each held reads the same before it is let go.
         for actor in &mut actors {
             for slot in 0..2 {

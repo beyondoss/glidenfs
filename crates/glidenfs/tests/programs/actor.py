@@ -48,6 +48,8 @@ def mapped(fd, offset, length, fill):
 
 def call(words):
     op, a = words[0], words[1:]
+    if op == "lock":
+        op, a = "lockf", [a[0], a[1], a[2], a[3]]
     if op == "open":
         slot, name = a[0], a[1]
         flags = 0
@@ -119,7 +121,7 @@ def call(words):
     elif op == "probe":
         # Could another program lock the file now, by either kind of lock?
         said = []
-        for lock in (fcntl.lockf, fcntl.flock):
+        for lock in (fcntl.flock if a[1] == "flock" else fcntl.lockf,):
             fd = os.open(at(a[0]), os.O_RDWR)
             try:
                 lock(fd, LOCKS["ex"])
