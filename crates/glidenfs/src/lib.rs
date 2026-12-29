@@ -80,7 +80,17 @@ pub fn run(
         Some((first, _)) if first != "--control" && first != "--handoff-from" => {
             serve_until(args, stop)
         }
-        _ => server::run(args, stop),
+        _ => {
+            // A real-binary test waits out a lease in seconds, not 90.
+            #[cfg(feature = "fixture")]
+            if let Some(seconds) = std::env::var("GLIDENFS_FIXTURE_LEASE")
+                .ok()
+                .and_then(|seconds| seconds.parse().ok())
+            {
+                set_fixture_lease_seconds(seconds);
+            }
+            server::run(args, stop)
+        }
     }
 }
 
