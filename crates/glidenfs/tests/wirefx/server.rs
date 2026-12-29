@@ -6,6 +6,7 @@
 use crate::wire::{Boot, Client, Res, fail, free_ports};
 use std::{
     ffi::OsString,
+    io::{Read, Write},
     net::TcpStream,
     path::PathBuf,
     sync::{
@@ -75,7 +76,7 @@ fn durable_base() -> Res<PathBuf> {
 /// An empty export root with its `v000` directory, wiped first. A recovery
 /// root also has the identity key and epoch file a new volume starts from.
 pub(crate) fn fresh_root(name: &str, recovery: bool) -> Res<PathBuf> {
-    use std::{io::Read, io::Write, os::unix::fs::OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let root = durable_base()?.join(name);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
@@ -105,6 +106,20 @@ pub(crate) fn fresh_root(name: &str, recovery: bool) -> Res<PathBuf> {
 pub(crate) struct Who {
     pub(crate) owner: &'static [u8],
     pub(crate) verifier: u64,
+}
+
+/// Whether a NULL call to `port` gets a reply (RFC 5531 §9), within 100 ms.
+fn answers(port: u16) -> bool {
+    // The record mark, then xid, CALL, RPC 2, NFS 4, NULL, and no credential
+    // or verifier.
+    let call: [u32; 11] = [0x8000_0028, 1, 0, 2, 100_003, 4, 0, 0, 0, 0, 0];
+    let ask = || -> std::io::Result<()> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+        stream.write_all(&call.map(u32::to_be_bytes).concat())?;
+        stream.read_exact(&mut [0; 4])
+    };
+    ask().is_ok()
 }
 
 /// One running `serve_until` over `roots`, one listener each.
@@ -161,7 +176,7 @@ impl Server {
             stop,
             thread: Some(thread),
         };
-        server.wait_until_accepting()?;
+        server.wait_until_serving()?;
         Ok(server)
     }
 
@@ -170,23 +185,26 @@ impl Server {
         Self::start(&[fresh_root(name, recovery)?], recovery)
     }
 
-    fn wait_until_accepting(&mut self) -> Res<()> {
+    /// Until every export answers, or the server ends. A connect alone proves
+    /// nothing: a listener is bound before its volume is opened, or refused.
+    /// Only a volume that serves replies.
+    fn wait_until_serving(&mut self) -> Res<()> {
         for port in self.ports.clone() {
             let mut up = false;
             for _ in 0..400 {
                 if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
                     // The server ended before it served: say why.
                     self.shut()?;
-                    return fail("serve_until returned before it accepted");
+                    return fail("serve_until returned before it served");
                 }
-                if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                if answers(port) {
                     up = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             if !up {
-                return fail(format!("the listener on {port} never accepted"));
+                return fail(format!("the export on {port} never answered"));
             }
         }
         Ok(())
