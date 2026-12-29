@@ -183,7 +183,7 @@ fn settle(who: &AsCaller<'_>, pinned: &File, new: New<'_>, mode: Mode) -> Result
         // SGID from a setgid parent (`inode_init_owner`), and Linux nfsd sets
         // no mode after it. Even a redundant chmod can clear that SGID when
         // the caller is outside its group.
-        New::Directory => (mode - (Mode::SUID | Mode::SGID)) | (actual & Mode::SGID),
+        New::Directory => mode.difference(Mode::SUID | Mode::SGID) | (actual & Mode::SGID),
         New::Special(_) => mode,
     };
     let remode = to_remode(who, actual, intended, made.st_gid)?;

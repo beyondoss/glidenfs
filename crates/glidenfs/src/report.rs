@@ -42,7 +42,7 @@ impl Counter {
     }
 
     pub(crate) fn bump(&self, name: &str, cause: &dyn std::fmt::Display) {
-        let count = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = self.0.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         if count.is_power_of_two() {
             report(format_args!("{name}={count}: {cause}"));
         }
@@ -75,12 +75,19 @@ pub(crate) fn reports_since(from: usize) -> Vec<String> {
 /// A worker thread's result, or its panic reported and mapped to an error.
 pub(crate) fn joined<T>(what: &str, result: thread::Result<T>) -> io::Result<T> {
     result.map_err(|panic| {
-        let detail = panic
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("non-string panic");
-        report(format_args!("{what} thread panicked: {detail}"));
+        report(format_args!(
+            "{what} thread panicked: {}",
+            panicked(&*panic)
+        ));
         io::Error::other(format!("{what} stopped"))
     })
+}
+
+/// The message a panic carried.
+pub(crate) fn panicked(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic")
 }

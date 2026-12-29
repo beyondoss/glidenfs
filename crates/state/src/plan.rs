@@ -392,6 +392,6 @@ impl<T: Types> Outcome<T> {
     /// Take `id`'s turn out. `None` means it is parked.
     pub fn take(&mut self, id: RequestId) -> Option<Turn<T>> {
         let at = self.turns.iter().position(|(other, _)| *other == id)?;
-        Some(self.turns.remove(at).1)
+        self.turns.drain(at..=at).next().map(|(_, turn)| turn)
     }
 }

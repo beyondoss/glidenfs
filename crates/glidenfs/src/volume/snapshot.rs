@@ -150,8 +150,13 @@ impl Snapshot {
             return Err(crate::invalid(BAD_SNAPSHOT));
         }
         validate(records.keys().map(<[u8; 32]>::as_slice))?;
-        let mut bytes =
-            Vec::with_capacity(VERSION.len() + 32 + records.len() * WIDTH + 8 + blake3::OUT_LEN);
+        let mut bytes = Vec::with_capacity(
+            records
+                .len()
+                .saturating_mul(WIDTH)
+                .saturating_add(VERSION.len())
+                .saturating_add(32 + 8 + blake3::OUT_LEN),
+        );
         bytes.extend_from_slice(VERSION);
         bytes.extend_from_slice(&self.terms);
         for (id, entry) in records {

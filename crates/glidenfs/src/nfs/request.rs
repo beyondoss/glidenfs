@@ -74,7 +74,7 @@ impl Admitted {
         let reads = (1..self.count)
             .filter(|&i| ops.get(i).is_some_and(|op| op.read_count() > 0))
             .count();
-        (SMALL_DATA / reads.max(1)) & !3
+        SMALL_DATA.checked_div(reads).unwrap_or(SMALL_DATA) & !3
     }
 
     /// What running it may wait for ([`super::placement`] decides where).
@@ -185,9 +185,13 @@ impl Execution<'_> {
         let code = op.code();
         let offset = out.0.len();
         out.words(&[code.wire(), OK.0]);
-        let following = count - index - 1;
-        let budget = Budget::new(room(out, limit), following, too_big.0)
-            .before(ops.code(index + 1), ops.code(index + 2));
+        let following = count.saturating_sub(index).saturating_sub(1);
+        let budget = Budget::new(room(out, limit), following, too_big.0).before(
+            ops.code(index.saturating_add(1)),
+            ops.code(index.saturating_add(2)),
+        );
+        // Past the operation's number and status.
+        let results = offset.saturating_add(8);
         // Earlier operations in this COMPOUND may have blocked past another
         // client's deadline. Recheck before granting a lock or share.
         if code.grants_state() {
@@ -200,9 +204,9 @@ impl Execution<'_> {
         // Read-only responses can be sized after encoding. A failure may
         // itself carry data (LOCK_DENIED or a partially applied SETATTR).
         let result = match result {
-            Ok(()) => budget.check(out.0.len() - offset - 8),
-            Err(_) if out.0.len() > limit + 4 => {
-                out.0.truncate(offset + 8);
+            Ok(()) => budget.check(out.0.len().saturating_sub(results)),
+            Err(_) if out.0.len() > limit.saturating_add(4) => {
+                out.0.truncate(results);
                 Err(too_big)
             }
             Err(e) => Err(e),
@@ -210,7 +214,7 @@ impl Execution<'_> {
         let error = record_error(code, offset, result, out)?;
         // The header is already present, and index < count <= u32::MAX.
         if let Some(stop) =
-            glidenfs_kernels::reply::finish_operation(&mut out.0, offset + 8, code, index, error)
+            glidenfs_kernels::reply::finish_operation(&mut out.0, results, code, index, error)
         {
             //= rfc8881.txt#section-16.2.3
             //# The server continues this
@@ -285,7 +289,10 @@ impl Execution<'_> {
 // that could not be made large bounds the results too.
 fn room(out: &Output, limit: usize) -> usize {
     let buffered = out.0.capacity().max(crate::limits::BUFFER);
-    (limit + 4).min(buffered).saturating_sub(out.0.len())
+    limit
+        .saturating_add(4)
+        .min(buffered)
+        .saturating_sub(out.0.len())
 }
 
 // Write a failed operation's status into its header; the status, if any.
@@ -305,10 +312,10 @@ fn record_error(
     let error = if let Err(e) = result {
         #[cfg(debug_assertions)]
         crate::report::report(format_args!("operation={} status={}", op.wire(), e.0));
-        if op == OpCode::Setattr && out.0.len() == offset + 8 {
+        if op == OpCode::Setattr && out.0.len() == offset.saturating_add(8) {
             out.word(0);
         }
-        out.patch(offset + 4, e.0)?;
+        out.patch(offset.saturating_add(4), e.0)?;
         Some(e.0)
     } else {
         None

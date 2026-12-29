@@ -26,8 +26,10 @@ pub(super) const MADE: &str = "user.glidenfs.made";
 
 pub(super) fn made_value(owner: u128, id: u64) -> [u8; 24] {
     let mut value = [0; 24];
-    value[..16].copy_from_slice(&owner.to_be_bytes());
-    value[16..].copy_from_slice(&id.to_be_bytes());
+    let bytes = owner.to_be_bytes().into_iter().chain(id.to_be_bytes());
+    for (to, from) in value.iter_mut().zip(bytes) {
+        *to = from;
+    }
     value
 }
 

@@ -236,7 +236,7 @@ impl<T: Types> State<T> {
         let mut dropped = 0;
         for client in &image.clients {
             if !(admitted(&client.principal) && state.load_client(image.time, client)) {
-                dropped += 1;
+                dropped = usize::saturating_add(dropped, 1);
             }
         }
         // Clients something of which found no room.
@@ -266,7 +266,7 @@ impl<T: Types> State<T> {
                 }
             }
         }
-        dropped += full.len();
+        dropped = dropped.saturating_add(full.len());
         let mut ctx = Ctx::new(image.time);
         for client in full {
             state.drop_state(&mut ctx, client);

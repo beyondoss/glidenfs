@@ -14,6 +14,13 @@
 //! ```
 // Tests build their trees with std::fs; production code is what `clippy.toml`
 // holds to the disk module.
+// One process serves every volume, so a panic in shipped code ends all of
+// their requests: arithmetic says what it does at its bounds, and nothing
+// asserts.
+#![cfg_attr(
+    not(test),
+    deny(clippy::arithmetic_side_effects, clippy::disallowed_macros)
+)]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 // Rustdoc compiles examples as separate crates outside Cargo's lint settings.
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
@@ -22,12 +29,21 @@
 // The codec and status codes both ends share, under the names modules use.
 use glidenfs_wire::{status, xdr};
 
+// Lane ONE or LOOP rewrites it: the batch removes this.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
+)]
 mod admission;
 mod budget;
 mod buffers;
 mod core;
 mod digest;
 mod export;
+// Lanes ONE and LOOP call it: the batch removes the allow.
+#[allow(dead_code)]
+mod fence;
 mod ids;
 mod lease;
 mod limits;
@@ -44,8 +60,26 @@ mod sync;
 mod testing;
 mod wake;
 
+// Lane ONE or LOOP rewrites it: the batch removes this.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
+)]
 mod rpc;
+// Lane ONE or LOOP rewrites it: the batch removes this.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
+)]
 mod server;
+// Lane ONE or LOOP rewrites it: the batch removes this.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
+)]
 mod supervisor;
 /// Shorten the lease in this process. Fixture builds only.
 #[cfg(feature = "fixture")]
@@ -64,9 +98,21 @@ pub(crate) fn invalid(what: &'static str) -> std::io::Error {
 
 mod descriptors;
 mod handover;
+// Lane ONE or LOOP rewrites it: the batch removes this.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
+)]
 mod identity;
 mod nfs;
 mod owner;
+// Lane ONE or LOOP rewrites it: the batch removes this.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::disallowed_macros,
+    clippy::disallowed_methods
+)]
 mod pool;
 mod session;
 

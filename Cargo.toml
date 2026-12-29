@@ -25,6 +25,9 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+# `assert!` and its kind, listed in each crate's clippy.toml: denied by the
+# crate roots in shipped code, wanted in tests.
+disallowed_macros = "allow"
 
 # Protocol lengths and offsets cross integer widths and buffer boundaries.
 indexing_slicing = "deny"

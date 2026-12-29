@@ -134,7 +134,7 @@ impl Ownership {
             } else {
                 export
                     .core
-                    .held_by_others(ClientId(0))
+                    .held_by_others(ClientId(0))?
                     .into_iter()
                     .collect()
             };

@@ -90,7 +90,9 @@ impl Opener {
             }
             // A reply to a request that was given up on, by this process or an
             // earlier one, is dropped.
-            let (echo, errno) = reply.split_at(NATIVE);
+            let Some((echo, errno)) = reply.split_at_checked(NATIVE) else {
+                continue;
+            };
             if length != reply.len() || echo != asked {
                 continue;
             }
@@ -120,7 +122,7 @@ impl Opener {
         let turn = self.next.fetch_add(1, Ordering::Relaxed);
         let lane = self
             .lanes
-            .get(turn % self.lanes.len().max(1))
+            .get(turn.checked_rem(self.lanes.len()).unwrap_or(0))
             .ok_or_else(|| io::Error::other("no lane"))?;
         crate::sync::lock_io(lane)
     }

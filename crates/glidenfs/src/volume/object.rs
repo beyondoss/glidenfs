@@ -62,9 +62,10 @@ fn check(key: &[u8; 32], native: &[u8; NATIVE]) -> u64 {
 
 pub(super) fn seal(key: &[u8; 32], native: [u8; NATIVE]) -> io::Result<ObjectId> {
     let mut id = [0; HANDLE_BYTES];
-    let (object, sum) = id.split_at_mut(NATIVE);
-    object.copy_from_slice(&native);
-    sum.copy_from_slice(&check(key, &native).to_be_bytes());
+    let sum = check(key, &native).to_be_bytes();
+    for (to, from) in id.iter_mut().zip(native.into_iter().chain(sum)) {
+        *to = from;
+    }
     ObjectId::new(&id).ok_or_else(|| io::Error::other("a handle too long"))
 }
 

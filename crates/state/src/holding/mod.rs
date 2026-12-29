@@ -145,7 +145,10 @@ impl<T: Types> Holding<T> {
 
     pub(crate) fn weight_of(owner: &[u8]) -> usize {
         // The owner's copy in the index is charged too.
-        size_of::<Self>() + 2 * owner.len()
+        owner
+            .len()
+            .saturating_mul(2)
+            .saturating_add(size_of::<Self>())
     }
 }
 
@@ -195,7 +198,8 @@ impl<T: Types> State<T> {
 
     /// An entry of `held`'s kind entered the table.
     pub(crate) fn count(&mut self, held: &Held<T>) {
-        *self.tally.of(held) += 1;
+        let tally = self.tally.of(held);
+        *tally = tally.saturating_add(1);
     }
 
     /// An entry of `held`'s kind left the table, or is no longer of it.

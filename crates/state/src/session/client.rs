@@ -244,10 +244,10 @@ impl<T: Types> State<T> {
         let mut holders: Vec<(&Principal, usize, ClientId, u64)> = Vec::new();
         let mut total = 0;
         for (id, c) in self.clients.iter().filter(|(_, c)| !c.confirmed) {
-            total += 1;
+            total = usize::saturating_add(total, 1);
             match holders.iter_mut().find(|h| h.0 == &c.principal) {
                 Some(h) => {
-                    h.1 += 1;
+                    h.1 = h.1.saturating_add(1);
                     if c.renewed < h.3 {
                         (h.2, h.3) = (id, c.renewed);
                     }

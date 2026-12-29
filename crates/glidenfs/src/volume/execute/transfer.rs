@@ -173,7 +173,7 @@ fn start_writeback(file: &File, offset: u64, count: usize) -> std::io::Result<()
     if end == offset / WRITEBACK_WINDOW {
         return Ok(());
     }
-    let from = (end - 1) * WRITEBACK_WINDOW;
+    let from = end.saturating_sub(1).saturating_mul(WRITEBACK_WINDOW);
     // `DONTNEED` starts writeback and keeps the pages under it. A writeback
     // that fails is reported by the file's fsync, not here.
     fadvise(
@@ -232,7 +232,7 @@ fn encode_read(fd: &File, reading: &mut Reading<'_>) -> Result<()> {
     let pos = out.0.len();
     out.words(&[0, 0]);
     let start = out.0.len();
-    out.0.resize(start + count, 0);
+    out.0.resize(start.saturating_add(count), 0);
     // An offset above i64::MAX is past any file: pread would reject it
     // as negative. RFC 8881 18.22.3 answers OK, no data, eof TRUE.
     let n = if i64::try_from(offset).is_ok() {
@@ -241,10 +241,13 @@ fn encode_read(fd: &File, reading: &mut Reading<'_>) -> Result<()> {
         0
     };
     let out = &mut *reading.out;
-    out.0.resize(start + n.next_multiple_of(4), 0);
+    out.0.resize(start.saturating_add(n.next_multiple_of(4)), 0);
     let eof = offset.saturating_add(n as u64) >= fd.metadata()?.len();
     out.patch(pos, u32::from(eof))?;
     // discard: TryFromIntError carries no information; the size is the caller's
-    out.patch(pos + 4, u32::try_from(n).map_err(|_| BAD_XDR)?)?;
+    out.patch(
+        pos.saturating_add(4),
+        u32::try_from(n).map_err(|_| BAD_XDR)?,
+    )?;
     Ok(())
 }

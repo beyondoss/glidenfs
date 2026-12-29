@@ -250,6 +250,11 @@ impl Callback {
 /// `opaque_auth` body that follows.
 fn close_body(out: &mut Output, offset: usize) -> Result<()> {
     // discard: TryFromIntError carries no information; the size is the caller's
-    let size = u32::try_from(out.0.len() - offset - 4).map_err(|_| BAD_XDR)?;
+    let size = out
+        .0
+        .len()
+        .checked_sub(offset.saturating_add(4))
+        .and_then(|size| u32::try_from(size).ok())
+        .ok_or(BAD_XDR)?;
     Ok(out.patch(offset, size)?)
 }

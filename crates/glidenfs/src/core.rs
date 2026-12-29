@@ -9,9 +9,11 @@
 
 use crate::{
     digest::Digest,
+    fence::Fence,
     report::report,
     session::callback::{Backchannels, Callback},
     status,
+    sync::{Held, Rank, Ranked},
     volume::{data::Descriptor, records::Records},
     xdr::{Result, Status},
 };
@@ -29,7 +31,7 @@ use std::{
     io,
     ops::Deref,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        Arc, Condvar, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -72,7 +74,7 @@ impl ObjectId {
     /// `None` when `id` is longer than any handle this server issues.
     pub(crate) fn new(id: &[u8]) -> Option<Self> {
         let mut bytes = [0; 16];
-        bytes.get_mut(..id.len())?.copy_from_slice(id);
+        crate::xdr::copy(bytes.get_mut(..id.len())?, id)?;
         let len = u8::try_from(id.len()).ok()?;
         Some(Self { len, bytes })
     }
@@ -125,13 +127,15 @@ pub(crate) type Disk<'a> = dyn FnMut(Work<Server>) -> Done<Server> + 'a;
 
 /// One export's protocol state, and the only way to it.
 pub(crate) struct Core {
-    state: Mutex<State<Server>>,
+    state: Ranked<State<Server>>,
     /// The recovery records on disk; `None` without recovery.
-    records: Option<Mutex<Records>>,
+    records: Option<Ranked<Records>>,
+    /// Ends this export alone if a request of it panics.
+    fence: Arc<Fence>,
     /// Callback channels and their slot windows, by session.
     pub(crate) backchannels: Backchannels,
     /// Turns for parked requests.
-    mail: Mutex<HashMap<RequestId, Turn<Server>>>,
+    mail: Ranked<HashMap<RequestId, Turn<Server>>>,
     arrived: Condvar,
     /// The origin of State's clock, whose unit is one second.
     start: OnceLock<Instant>,
@@ -188,7 +192,11 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
+        // A request unwinding answers nothing: its volume is being fenced,
+        // and a second panic here would end the process.
+        if let Some(handle) = self.handle.take()
+            && !std::thread::panicking()
+        {
             self.core.answer(handle, None);
         }
     }
@@ -241,11 +249,12 @@ impl Core {
         digest_key: [u8; 32],
     ) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(state),
+            state: Ranked::new(Rank::State, state),
             since,
-            records: records.map(Mutex::new),
+            records: records.map(|records| Ranked::new(Rank::Leaf, records)),
+            fence: Arc::default(),
             backchannels: Backchannels::default(),
-            mail: Mutex::default(),
+            mail: Ranked::new(Rank::Leaf, HashMap::new()),
             arrived: Condvar::new(),
             start: OnceLock::new(),
             ticked: AtomicU64::new(0),
@@ -316,14 +325,24 @@ impl Core {
         self.clock.read(self.since.saturating_add(now))
     }
 
+    pub(crate) fn fence(&self) -> &Arc<Fence> {
+        &self.fence
+    }
+
     /// What a clean stop keeps; `None` when the export is not at rest.
     pub(crate) fn image(&self) -> Option<state::Image<ObjectId>> {
         let now = self.now();
-        self.lock().image(now, |pin| pin.unlinked())
+        let state = self.lock()?;
+        // Memory a panic left is never saved: the next instance reads the
+        // disk.
+        if self.fence.down() {
+            return None;
+        }
+        state.image(now, |pin| pin.unlinked())
     }
 
-    /// State is half updated if a holder panicked, and every request depends
-    /// on it: end the process and let recovery take over.
+    /// State is half updated if a holder panicked: the export is then fenced
+    /// and `None` answers every later taker, who refuses what it was asked.
     ///
     /// A holder is done in a microsecond or two, less than sleeping and being
     /// woken costs, so try for a while before sleeping. Without this, 64
@@ -331,20 +350,27 @@ impl Core {
     /// every request, asleep behind the workers. The bound keeps what is
     /// wasted on a holder that was preempted to about what the sleep it put
     /// off would have cost.
-    fn lock(&self) -> MutexGuard<'_, State<Server>> {
+    fn lock(&self) -> Option<Held<MutexGuard<'_, State<Server>>>> {
         for _ in 0..LOCK_TRIES {
             // Poisoned is for the blocking path below to report.
             if let Ok(state) = self.state.try_lock() {
-                return state;
+                return Some(state);
             }
             for _ in 0..PAUSES_PER_TRY {
                 std::hint::spin_loop();
             }
         }
-        match crate::sync::lock(&self.state) {
-            Ok(state) => state,
-            Err(_) => std::process::abort(),
+        let state = crate::sync::lock(&self.state);
+        if state.is_err() {
+            self.fence
+                .trip(&"a panic left the protocol state half changed");
         }
+        state.ok()
+    }
+
+    /// What State says of its own, or `otherwise` once it is not to be read.
+    fn state<R>(&self, otherwise: R, read: impl FnOnce(&mut State<Server>) -> R) -> R {
+        self.lock().map_or(otherwise, |mut state| read(&mut state))
     }
 
     fn drive(
@@ -423,7 +449,9 @@ impl Core {
     ) -> Result<Res<Server>> {
         let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
         let id = handle.id();
-        let deadline = Instant::now() + PARK_DEADLINE;
+        // A clock that cannot be moved on has reached its deadline.
+        let start = Instant::now();
+        let deadline = start.checked_add(PARK_DEADLINE).unwrap_or(start);
         let mut res = self.drive(Some(&mut *disk), Some(id), |state, now| {
             state.operation(now, handle, op)
         });
@@ -493,17 +521,20 @@ impl Core {
     fn await_turn(&self, id: RequestId, deadline: Instant) -> Result<Option<Turn<Server>>> {
         let mut mail = crate::sync::lock(&self.mail)?;
         loop {
+            // Whoever was to give this turn may be what panicked.
+            if self.fence.down() {
+                return Err(status::SERVERFAULT);
+            }
             if let Some(turn) = mail.remove(&id) {
                 return Ok(Some(turn));
             }
             let left = deadline.saturating_duration_since(Instant::now());
             let wait = left.max(Duration::from_millis(100));
-            let (next, timed) = self.arrived.wait_timeout(mail, wait).map_err(|e| {
-                crate::sync::poisoned(&e);
-                status::SERVERFAULT
-            })?;
+            let (next, timed_out) = mail
+                .wait_timeout(&self.arrived, wait)
+                .ok_or(status::SERVERFAULT)?;
             mail = next;
-            if timed.timed_out() && Instant::now() >= deadline {
+            if timed_out && Instant::now() >= deadline {
                 return Ok(mail.remove(&id));
             }
         }
@@ -540,7 +571,7 @@ impl Core {
 
     /// The client of a live session and who made it.
     pub(crate) fn session_client(&self, session: SessionId) -> Option<(ClientId, Principal)> {
-        self.lock().session_client(session)
+        self.state(None, |state| state.session_client(session))
     }
 
     /// A request the server makes in `client`'s name, for what an owner's
@@ -561,7 +592,11 @@ impl Core {
             ops: 1,
             sequence: None,
         };
-        let handle = self.lock().admit_own(client, arrival).map_err(wire)?;
+        let handle = self
+            .lock()
+            .ok_or(status::SERVERFAULT)?
+            .admit_own(client, arrival)
+            .map_err(wire)?;
         Ok(Running {
             core: Arc::clone(self),
             handle: Some(handle),
@@ -579,42 +614,46 @@ impl Core {
         client: ClientId,
         owner: &[u8],
     ) -> Option<(ObjectId, state::StateId)> {
-        self.lock().open_under(client, owner)
+        self.state(None, |state| state.open_under(client, owner))
     }
 
     /// Whether `client` holds folders as an owner.
     pub(crate) fn set_owner(&self, client: ClientId, owner: bool) {
-        self.lock().set_owner(client, owner);
+        self.state((), |state| state.set_owner(client, owner));
     }
 
     pub(crate) fn client_gone(&self, client: ClientId) -> bool {
-        self.lock().client_gone(client)
+        self.state(false, |state| state.client_gone(client))
     }
 
     /// Its lease ran out, or its record is gone.
     pub(crate) fn client_lapsed(&self, client: ClientId) -> bool {
-        self.lock().client_lapsed(client)
+        self.state(false, |state| state.client_lapsed(client))
     }
 
     pub(crate) fn client_revoked(&self, client: ClientId) -> bool {
-        self.lock().client_revoked(client)
+        self.state(true, |state| state.client_revoked(client))
     }
 
-    /// Every object another client than `client` has open or locked.
-    pub(crate) fn held_by_others(&self, client: ClientId) -> Vec<ObjectId> {
-        self.lock().held_by_others(client)
+    /// Every object another client than `client` has open or locked. Never
+    /// empty for want of State: a grant is decided on it.
+    pub(crate) fn held_by_others(&self, client: ClientId) -> Result<Vec<ObjectId>> {
+        let state = self.lock().ok_or(status::SERVERFAULT)?;
+        Ok(state.held_by_others(client))
     }
 
     /// Whether clients may still be reclaiming.
     pub(crate) fn in_grace(&self) -> bool {
         let now = self.now();
-        self.lock().in_grace(now)
+        self.state(true, |state| state.in_grace(now))
     }
 
     /// A CREATE_SESSION made or replayed `session`: give it a callback channel
     /// if it is still there.
     pub(crate) fn open_backchannel(&self, session: SessionId, highest_slot: u32) {
-        let state = self.lock();
+        let Some(state) = self.lock() else {
+            return;
+        };
         if let Some(view) = state.session(session) {
             self.backchannels.open(
                 session,
@@ -628,12 +667,12 @@ impl Core {
 
     /// The pin and kind of a resident object.
     pub(crate) fn view(&self, object: ObjectId) -> Option<View<Server>> {
-        self.lock().view(object)
+        self.state(None, |state| state.view(object))
     }
 
     /// The change attribute. Read it before what it speaks for.
     pub(crate) fn change_of(&self, object: ObjectId) -> u64 {
-        self.lock().change_of(object)
+        self.state(0, |state| state.change_of(object))
     }
 
     /// `read` an object's attributes with the change value that speaks for
@@ -644,9 +683,12 @@ impl Core {
         mut read: impl FnMut() -> Result<R>,
     ) -> Result<(u64, R)> {
         loop {
-            let (change, busy) = self.lock().report_change(object);
+            let (change, busy) = self
+                .lock()
+                .ok_or(status::SERVERFAULT)?
+                .report_change(object);
             let attributes = read()?;
-            if busy || self.lock().still_speaks_for(object, change) {
+            if busy || self.state(true, |state| state.still_speaks_for(object, change)) {
                 return Ok((change, attributes));
             }
         }
@@ -660,7 +702,10 @@ impl Core {
         seed: u64,
         mut read: impl FnMut() -> Result<R>,
     ) -> Result<(u64, R)> {
-        let (change, busy) = self.lock().report_change(object);
+        let (change, busy) = self
+            .lock()
+            .ok_or(status::SERVERFAULT)?
+            .report_change(object);
         if change == seed && !busy {
             return Ok((change, read()?));
         }
@@ -679,14 +724,17 @@ impl Core {
         entry: Entry<Server>,
     ) -> Result<()> {
         let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
-        let (result, outcome) = self.lock().found(handle, dir, token, name, entry);
+        let (result, outcome) = self
+            .lock()
+            .ok_or(status::SERVERFAULT)?
+            .found(handle, dir, token, name, entry);
         drop(outcome);
         result.map_err(wire)
     }
 
     /// Take before asking the file system for an object by its handle.
     pub(crate) fn stamp(&self) -> u64 {
-        self.lock().stamp()
+        self.state(0, |state| state.stamp())
     }
 
     /// [`State::admit_reopened`] of what the open helper gave.
@@ -697,7 +745,10 @@ impl Core {
         entry: Entry<Server>,
     ) -> Result<()> {
         let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
-        let (result, outcome) = self.lock().admit_reopened(handle, stamp, entry);
+        let (result, outcome) = self
+            .lock()
+            .ok_or(status::SERVERFAULT)?
+            .admit_reopened(handle, stamp, entry);
         drop(outcome);
         result.map_err(wire)
     }
@@ -705,24 +756,24 @@ impl Core {
     /// Admit the export's root, which is never given up.
     pub(crate) fn root(&self, entry: Entry<Server>) -> Result<()> {
         let who = glidenfs_kernels::admission::Principal::Peer(0);
-        let (result, outcome) = self.lock().root(&who, entry);
+        let (result, outcome) = self.lock().ok_or(status::SERVERFAULT)?.root(&who, entry);
         drop(outcome);
         result.map_err(wire)
     }
 
     /// The witnesses of writes no flush has covered, for shutdown.
     pub(crate) fn unflushed(&self) -> Vec<Arc<Descriptor>> {
-        self.lock().unflushed()
+        self.state(Vec::new(), |state| state.unflushed())
     }
 
     /// Whether a client holds the export ([`State::busy`]).
     pub(crate) fn busy(&self) -> bool {
-        self.lock().busy()
+        self.state(true, |state| state.busy())
     }
 
     /// A flush, an undo or a record write failed: nothing may report success.
     pub(crate) fn fenced(&self) -> bool {
-        self.lock().fenced()
+        self.state(true, |state| state.fenced())
     }
 
     /// What grace alone answers this request's client, for new state or a
@@ -730,15 +781,18 @@ impl Core {
     pub(crate) fn grace_refusal(&self, running: &Running, reclaim: bool) -> Option<Status> {
         let client = running.client()?;
         let now = self.now();
-        self.lock().grace_refusal(now, client, reclaim).map(wire)
+        self.state(Some(status::SERVERFAULT), |state| {
+            state.grace_refusal(now, client, reclaim).map(wire)
+        })
     }
 
     /// Whether the request's client holds the write open that made `file`
     /// read-only.
     pub(crate) fn wrote_read_only(&self, running: &Running, file: ObjectId) -> bool {
         running.client().is_some_and(|client| {
-            self.lock()
-                .open_for_write(client, file, |fd| fd.made_read_only())
+            self.state(false, |state| {
+                state.open_for_write(client, file, |fd| fd.made_read_only())
+            })
         })
     }
 
@@ -747,13 +801,18 @@ impl Core {
         let now = self.now();
         running
             .client()
-            .is_some_and(|client| self.lock().records_first(now, client))
+            .is_some_and(|client| self.state(false, |state| state.records_first(now, client)))
     }
 
     /// Whether no slot of `session` above `highest` runs; with `release`,
     /// give those slots' memory back (CB_RECALL_SLOT).
     pub(crate) fn recall_slots(&self, session: SessionId, highest: u32, release: bool) -> bool {
-        let (idle, replies) = self.lock().recall_slots(session, highest, release);
+        let Some((idle, replies)) = self
+            .lock()
+            .map(|mut state| state.recall_slots(session, highest, release))
+        else {
+            return false;
+        };
         drop(replies);
         idle
     }
@@ -761,12 +820,12 @@ impl Core {
     /// The client answered on a session's backchannel (§8.3).
     pub(crate) fn renew(&self, session: SessionId) {
         let now = self.now();
-        self.lock().renew_session(now, session);
+        self.state((), |state| state.renew_session(now, session));
     }
 
     /// A connection closed.
     pub(crate) fn closed(&self, conn: Conn) {
-        self.lock().closed(conn);
+        self.state((), |state| state.closed(conn));
     }
 }
 
@@ -807,8 +866,12 @@ impl Core {
     }
 
     /// State itself, for what `test-util` reads and sets.
+    #[allow(
+        clippy::expect_used,
+        reason = "a test of a fenced export does not read State"
+    )]
     pub(crate) fn state_for_test<R>(&self, read: impl FnOnce(&mut State<Server>) -> R) -> R {
-        read(&mut self.lock())
+        read(&mut self.lock().expect("state is whole"))
     }
 }
 
@@ -847,7 +910,9 @@ impl Host<Server> for Run<'_, '_, '_> {
         call: impl FnOnce(&mut State<Server>, u64) -> Outcome<Server>,
     ) -> Outcome<Server> {
         let now = self.core.now();
-        let mut state = self.core.lock();
+        let Some(mut state) = self.core.lock() else {
+            return Outcome::default();
+        };
         let mut outcome = call(&mut state, now);
         for session in outcome.ended.drain(..) {
             self.core.backchannels.close(session);
