@@ -126,10 +126,18 @@ with another command line or carrying another layout (`VERSION` in
 `server/takeover.rs`), and while a volume is opening or closing. The successor
 logs how long the old server had been stopped.
 
-Measured over 30 handovers in a row under load on 2 cores (release build,
-`pauses_of_handovers_under_load`), p50 / p95 / max: 1 / 2 / 2 ms with 1 volume,
-33 / 48 / 53 ms with 40, 629 / 802 / 984 ms with 1,000. A client's longest call
-was that pause.
+The pause is made of the successor taking the volumes up, so it makes their
+exports side by side, one thread a CPU, and has its descriptor table grown
+before it has a second thread (`descriptors::plan`): a shared table grows only
+once every CPU has passed a quiet state, which cost 115 ms of the pause at
+1,000 volumes. A successor also makes its event loop before it asks, and State
+sends only the forgotten buckets it ever wrote.
+
+Measured with 60 handovers in a row, a folder lent to a working mount and no
+failed call (`lent` phase `handed`, `GLIDENFS_HANDED_VOLUMES`, a release
+fixture build, c8i.4xlarge, 16 CPUs), p50 / p95 / max: 2 / 5 / 8 ms with 1
+volume, 37 / 42 / 47 ms with 1,000, the others idle. On 2 CPUs with 1,000:
+about 300 / 550 / 800 ms.
 
 ### A volume
 

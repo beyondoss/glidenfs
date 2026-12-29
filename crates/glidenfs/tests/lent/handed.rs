@@ -167,8 +167,8 @@ impl Drop for Served {
 }
 
 /// One round of changes, none of which ends the same if run twice or not at
-/// all.
-fn round(folder: &Path, i: u32) -> io::Result<()> {
+/// all. `synced`: every eighth round asks the server to sync.
+fn round(folder: &Path, i: u32, synced: bool) -> io::Result<()> {
     let under = folder.join(format!("r{i}"));
     fs::create_dir(&under)?;
     let made = under.join("f");
@@ -182,7 +182,7 @@ fn round(folder: &Path, i: u32) -> io::Result<()> {
     fs::hard_link(&made, under.join("other"))?;
     fs::rename(&made, under.join("g"))?;
     fs::remove_file(under.join("other"))?;
-    if i.is_multiple_of(8) {
+    if synced && i.is_multiple_of(8) {
         file.sync_all()?;
     }
     Ok(())
@@ -222,14 +222,15 @@ pub(crate) fn program(dir: &Path) -> io::Result<()> {
     fs::write(dir.join("lent"), "")?;
     let mut rounds = 0;
     while !dir.join("contend").exists() {
-        round(&folder, rounds)?;
+        round(&folder, rounds, true)?;
         rounds += 1;
         thread::sleep(Duration::from_millis(5));
     }
     // Still lent, by the server there is now, which asked nothing of it.
     let server = fs::read_to_string(dir.join("pid"))?;
     signal_server(&server, Signal::STOP)?;
-    let alone = round(&folder, rounds);
+    // A sync would wait for the stopped server.
+    let alone = round(&folder, rounds, false);
     signal_server(&server, Signal::CONT)?;
     alone?;
     rounds += 1;
@@ -241,7 +242,7 @@ pub(crate) fn program(dir: &Path) -> io::Result<()> {
     println!("LENT {rounds} rounds in a lent folder over {ALONE} handovers, none sent plainly");
     fs::write(dir.join("contending"), "")?;
     while !dir.join("handed").exists() {
-        round(&folder, rounds)?;
+        round(&folder, rounds, true)?;
         rounds += 1;
         if rounds % 20 == 0 {
             whole(&seen, rounds)?;
