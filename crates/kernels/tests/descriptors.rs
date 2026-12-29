@@ -12,7 +12,8 @@ fn every_plan_fits_the_limit_and_keeps_room_beside_the_open_files() {
     assert_eq!(plan(MINIMUM - 1), None);
     for limit in (MINIMUM..MINIMUM + 300).chain([1024, 4096, 65_536, 524_288, 1 << 30]) {
         let Some(p) = plan(limit) else {
-            panic!("{limit} refused");
+            assert!(limit < MINIMUM, "{limit} refused");
+            continue;
         };
         let held =
             STANDING + PER_CONNECTION * p.connections + p.writeback + p.transient + p.objects;

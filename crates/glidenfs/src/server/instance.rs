@@ -12,14 +12,7 @@ use crate::{
     volume::{Shares, Token, VolumeRoot},
 };
 use glidenfs_kernels::identity::Window;
-use std::{
-    ffi::OsString,
-    io,
-    os::fd::OwnedFd,
-    sync::Arc,
-    thread,
-    time::Duration,
-};
+use std::{ffi::OsString, io, os::fd::OwnedFd, sync::Arc, thread, time::Duration};
 
 /// How long a close waits between looks at what still holds the instance.
 const WAIT: Duration = Duration::from_millis(10);
@@ -61,7 +54,8 @@ impl Source {
                 window,
             } => {
                 let mut root = VolumeRoot::within(tree, private)?;
-                let owned: Owned = super::owned::Settings::parse(settings)?.owned(window.count())?;
+                let owned: Owned =
+                    super::owned::Settings::parse(settings)?.owned(window.count())?;
                 root.owned = Some(owned);
                 Ok(root)
             }

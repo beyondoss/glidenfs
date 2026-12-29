@@ -37,7 +37,10 @@ pub(super) fn bind(path: &Path) -> io::Result<Bound> {
     match UnixStream::connect(path) {
         Ok(_) => return Err(io::Error::other("a server already answers on it")),
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-            #[allow(clippy::disallowed_methods, reason = "the control socket, not a volume")]
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "the control socket, not a volume"
+            )]
             std::fs::remove_file(path)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -73,6 +76,7 @@ struct Client {
     commands: Commands,
     /// Descriptors that came and whose line is not yet whole.
     fds: Vec<OwnedFd>,
+    gone: bool,
 }
 
 pub(super) struct Control {
@@ -83,8 +87,7 @@ pub(super) struct Control {
 impl Control {
     /// What to wait on: the listener, then every client.
     pub(super) fn descriptors(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
-        std::iter::once(self.listener.as_fd())
-            .chain(self.clients.iter().map(|c| c.stream.as_fd()))
+        std::iter::once(self.listener.as_fd()).chain(self.clients.iter().map(|c| c.stream.as_fd()))
     }
 
     /// Take a waiting client, which is told `now`: what it missed.
@@ -99,6 +102,7 @@ impl Control {
                     stream,
                     commands: Commands::longest(LINE_MAX),
                     fds: Vec::new(),
+                    gone: false,
                 };
                 if now.iter().all(|said| tell(&mut client.stream, said)) {
                     self.clients.push(client);
@@ -125,12 +129,14 @@ impl Control {
         let mut lines = Vec::new();
         match client.read(&mut lines) {
             Ok(true) => {}
-            Ok(false) => drop(self.clients.remove(at)),
+            Ok(false) => client.gone = true,
             Err(e) => {
                 report(format_args!("control: {e}"));
-                drop(self.clients.remove(at));
+                client.gone = true;
             }
         }
+        // Keeps the order: an earlier client's number does not change.
+        self.clients.retain(|c| !c.gone);
         lines
     }
 }
@@ -147,7 +153,9 @@ impl Client {
             return Err(super::usage());
         }
         let Self {
-            commands, fds: held, ..
+            commands,
+            fds: held,
+            ..
         } = self;
         commands.feed(buffer.get(..count).unwrap_or_default(), |line| {
             lines.push((Line::parse(line)?, std::mem::take(held)));

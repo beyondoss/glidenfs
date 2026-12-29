@@ -337,6 +337,10 @@ fn accept_mounts<'a>(
     for mount in [tree, private] {
         let root = rustix::fs::fstat(mount)?;
         let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "asked of a mount no volume serves yet"
+        )]
         let above = rustix::fs::openat(mount, "..", flags, rustix::fs::Mode::empty())?;
         let above = rustix::fs::fstat(above)?;
         if (above.st_dev, above.st_ino) != (root.st_dev, root.st_ino) {
@@ -402,8 +406,8 @@ fn paired_peers_are_explicit_and_recovery_guest_only() {
 /// loopback fixture or ephemeral storage (D6).
 #[cfg(all(test, not(feature = "fixture")))]
 mod production {
-    use super::*;
     use super::access::{attested, tenant_path};
+    use super::*;
     use std::net::Ipv4Addr;
 
     fn root(name: &str) -> io::Result<std::path::PathBuf> {
@@ -491,4 +495,3 @@ mod production {
         Ok(())
     }
 }
-

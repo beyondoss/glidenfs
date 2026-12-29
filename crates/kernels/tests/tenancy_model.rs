@@ -9,7 +9,9 @@
 //! Histories are unbounded: the kernel only compares a time with the one an
 //! instance began at, so both are kept as "young" or "stable". Not covered:
 //! the threads, descriptors and control socket (crates/glidenfs/tests/control.rs).
-use glidenfs_kernels::tenancy::{Action, End, Event, Phase, REOPENS, STABLE_MS, Tenancy, new, step};
+use glidenfs_kernels::tenancy::{
+    Action, End, Event, Phase, REOPENS, STABLE_MS, Tenancy, new, step,
+};
 use stateright::{Checker, Model, Property};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -167,9 +169,10 @@ impl Model for Volume {
                 w.broken.is_none()
             }),
             Property::always("announced once", |_, w: &World| w.announced <= 1),
-            Property::always("a volume that keeps panicking is not opened again", |_, w: &World| {
-                !(w.young_trips > REOPENS + 1)
-            }),
+            Property::always(
+                "a volume that keeps panicking is not opened again",
+                |_, w: &World| w.young_trips <= REOPENS + 1,
+            ),
             Property::sometimes("stops clean", |_, w: &World| {
                 w.kernel.phase == Phase::Stopped { end: End::Clean } && w.announced == 1
             }),

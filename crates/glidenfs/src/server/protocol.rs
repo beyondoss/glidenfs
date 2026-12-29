@@ -79,9 +79,7 @@ impl Line {
     /// The line, without its newline.
     pub(crate) fn parse(line: &[u8]) -> io::Result<Self> {
         let text = std::str::from_utf8(line).map_err(io::Error::other)?;
-        let two = |rest: &str| {
-            name(&mut rest.split(' ')).filter(|_| rest.split(' ').count() == 2)
-        };
+        let two = |rest: &str| name(&mut rest.split(' ')).filter(|_| rest.split(' ').count() == 2);
         match text.split_once(' ') {
             Some(("STOP", rest)) => two(rest).map(Self::Stop),
             Some(("LISTEN", rest)) => two(rest).map(Self::Listen),

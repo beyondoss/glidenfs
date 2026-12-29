@@ -221,7 +221,13 @@ fn a_lost_or_broken_launcher_stops_nothing() -> Res<()> {
     assert!(answered(&mut null(folder.port)?, WAIT)?);
     server.hang_up();
     assert!(answered(&mut null(folder.port)?, WAIT)?);
-    assert!(server.child.try_wait().map_err(|e| e.to_string())?.is_none());
+    assert!(
+        server
+            .child
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .is_none()
+    );
     Ok(())
 }
 

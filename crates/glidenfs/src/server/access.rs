@@ -29,11 +29,12 @@ impl Peers {
     }
 
     fn addresses(self) -> &'static [Ipv4Addr] {
+        const SECOND_GUEST: [Ipv4Addr; 1] = [Ipv4Addr::new(10, 0, 2, 2)];
         const GUESTS: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 2, 2), Ipv4Addr::new(10, 0, 2, 3)];
         match self {
             Self::Single(Ipv4Addr::LOCALHOST) => &[Ipv4Addr::LOCALHOST],
             // The only other single peer [`Self::fixture`] makes.
-            Self::Single(_) => GUESTS.split_at(1).0,
+            Self::Single(_) => &SECOND_GUEST,
             Self::RestartGuests => &GUESTS,
         }
     }

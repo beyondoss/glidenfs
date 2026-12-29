@@ -286,7 +286,10 @@ impl Volumes {
     ) -> Result<(), (Refusal, io::Error)> {
         let invalid = |e| (Refusal::Invalid, e);
         if self.stopping {
-            return Err((Refusal::Stopping, io::Error::other("the server is stopping")));
+            return Err((
+                Refusal::Stopping,
+                io::Error::other("the server is stopping"),
+            ));
         }
         let Add {
             name,
@@ -296,11 +299,7 @@ impl Volumes {
             resume,
             folder,
         } = add;
-        if self
-            .entries
-            .values()
-            .any(|e| overlap(&e.spec.root, &root))
-        {
+        if self.entries.values().any(|e| overlap(&e.spec.root, &root)) {
             let e = crate::invalid("another export serves this folder");
             return Err((Refusal::Exists, e));
         }

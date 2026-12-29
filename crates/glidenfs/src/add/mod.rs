@@ -3,6 +3,8 @@
 //! two idmapped mounts, sends them to the running server with the `ADD` line
 //! and prints the answer. The server itself never holds `CAP_SYS_ADMIN`
 //! (onep/privilege.md, ARCHITECTURE.md).
+// It looks up the host's paths: it is root's own command, and serves no one.
+#![allow(clippy::disallowed_methods)]
 mod checks;
 mod ids;
 mod mounts;

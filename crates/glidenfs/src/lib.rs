@@ -30,13 +30,13 @@
 // The codec and status codes both ends share, under the names modules use.
 use glidenfs_wire::{status, xdr};
 
+mod add;
 // Lane ONE or LOOP rewrites it: the batch removes this.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::disallowed_macros,
     clippy::disallowed_methods
 )]
-mod add;
 mod admission;
 mod budget;
 mod buffers;

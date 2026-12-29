@@ -69,11 +69,7 @@ impl Launched {
     }
 
     /// The same with `env` added to the server's environment.
-    pub(crate) fn with_env(
-        flags: &[&str],
-        folders: &[&Folder],
-        env: &[(&str, &str)],
-    ) -> Res<Self> {
+    pub(crate) fn with_env(flags: &[&str], folders: &[&Folder], env: &[(&str, &str)]) -> Res<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         // Short: a socket's path has 107 bytes.
         let path = std::env::temp_dir().join(format!(

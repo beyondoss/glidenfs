@@ -107,7 +107,6 @@ impl Gate {
     }
 }
 
-
 /// What [`rpc::Loop::listen`] does with each connection of one volume.
 pub(super) fn accept(
     access: Access,

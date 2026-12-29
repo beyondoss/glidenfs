@@ -147,13 +147,8 @@ pub(super) fn open(
         // Under the lock: no other instance is writing them.
         crate::volume::discard_records(&root.private)?;
     }
-    let mut volume = crate::volume::Volume::attach(
-        locked,
-        &root.private,
-        1,
-        opening.flags.recovery,
-        shares,
-    )?;
+    let mut volume =
+        crate::volume::Volume::attach(locked, &root.private, 1, opening.flags.recovery, shares)?;
     // Before the recovery records, which are compared under the policy.
     if let Some(owned) = root.owned {
         volume.serve_as(owned);
