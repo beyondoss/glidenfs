@@ -7,7 +7,7 @@ kernel's own NFS client. Run as root on a disposable machine:
 It proves: one volume stopped under the load of another; kill -9 of the server,
 ADD again, every fsynced write there and the lock still held; SIGTERM stops all
 volumes side by side; and measures VOLUMES volumes in one process."""
-import faulthandler, fcntl, json, os, resource, select, signal, socket, subprocess, sys, threading, time, traceback
+import faulthandler, fcntl, json, os, queue, resource, select, signal, socket, subprocess, sys, threading, time, traceback
 
 BINARY = os.path.abspath(sys.argv[1])
 MANY = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] != "--write" else 1000
@@ -69,15 +69,21 @@ class Server:
         assert said == "READY", f"the server said {said!r}: {tail()}"
         self.control = socket.socket(socket.AF_UNIX)
         self.control.connect(SOCKET)
-        self.control.settimeout(120)
-        self.lines = self.control.makefile()
+        # Read as they come: the server drops a client that reads nothing.
+        self.lines = queue.Queue()
+        threading.Thread(target=self.hear, daemon=True).start()
+
+    def hear(self):
+        for line in self.control.makefile():
+            self.lines.put(line)
+        self.lines.put("")
 
     def tell(self, line):
         self.control.sendall(line.encode() + b"\n")
 
     def expect(self, *starts):
         while True:
-            line = self.lines.readline().strip()
+            line = self.lines.get(timeout=120).strip()
             assert line, f"the server closed: {tail()}"
             if line.startswith(starts):
                 return line
