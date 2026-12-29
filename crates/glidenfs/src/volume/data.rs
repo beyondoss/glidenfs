@@ -10,14 +10,17 @@ use std::sync::{Weak, atomic::AtomicUsize};
 pub(super) struct Slots {
     free: Arc<AtomicUsize>,
     limit: usize,
+    account: Arc<Account>,
     shared: Ranked<HashMap<(Key, u32), Weak<Descriptor>>>,
     refused: crate::report::Counter,
 }
 
-struct Slot(Arc<AtomicUsize>);
+/// One of the volume's slots and one of the machine's descriptors.
+struct Slot(Arc<AtomicUsize>, Arc<Account>);
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Relaxed);
+        self.1.give_data();
     }
 }
 
@@ -83,8 +86,9 @@ impl std::ops::Deref for Descriptor {
 }
 
 impl Slots {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize, account: Arc<Account>) -> Self {
         Self {
+            account,
             free: Arc::new(AtomicUsize::new(limit)),
             limit,
             shared: Ranked::new(Rank::Leaf, HashMap::new()),
@@ -118,11 +122,15 @@ impl Slots {
                     .bump("fd_budget_refused", &format_args!("{left} slots free"));
                 DELAY
             })?;
+        if !self.account.take_data() {
+            self.free.fetch_add(1, Ordering::Relaxed);
+            return Err(DELAY);
+        }
         let descriptor = Arc::new(Descriptor {
             file,
             made_read_only,
             approved: Ranked::new(Rank::Leaf, Approvals::default()),
-            _charge: Charge::Open(Slot(self.free.clone())),
+            _charge: Charge::Open(Slot(self.free.clone(), Arc::clone(&self.account))),
         });
         // Closed descriptors leave their entries: at most `limit` are live.
         if shared.len() >= self.limit {

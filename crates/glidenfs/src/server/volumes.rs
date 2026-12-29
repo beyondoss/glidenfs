@@ -9,15 +9,16 @@ use super::{
     setup::{self, Flags},
 };
 use crate::{
+    account::{Account, Machine},
     admission,
     export::Export,
-    pool::{Permit, Pool, Shape},
+    pool::Pool,
     report::report,
     rpc,
     volume::{Pools, Token},
 };
 use glidenfs_kernels::{
-    descriptors::{PER_VOLUME, Plan, admits},
+    descriptors::Plan,
     identity::Window,
     tenancy::{self, Action, End, Event, Phase, Tenancy},
 };
@@ -39,8 +40,8 @@ const REMEMBERED: usize = 4096;
 
 /// What a volume's threads tell the owner of [`Volumes`].
 pub(super) enum Done {
-    Opened(Name, io::Result<Box<Opened>>),
-    Closed(Name, Closed),
+    Opened(Name, u64, io::Result<Box<Opened>>),
+    Closed(Name, u64, Closed),
     /// The instance of this number panicked.
     Tripped(Name, u64),
     Beat(Name, u64, bool),
@@ -97,8 +98,10 @@ struct Entry {
     instance: u64,
     serving: Option<Serving>,
     identity: Option<[u8; 18]>,
-    /// The descriptors the volume holds from `ADD` to its end.
-    holds: Vec<Permit>,
+    /// What the volume holds of the machine from `ADD` to its end.
+    account: Arc<Account>,
+    /// When a stop asked for is overdue.
+    due: Option<Instant>,
 }
 
 pub(super) struct Volumes {
@@ -108,7 +111,9 @@ pub(super) struct Volumes {
     event_loop: Arc<rpc::Loop>,
     pools: Pools,
     connections: Arc<Pool>,
-    descriptors: Arc<Pool>,
+    machine: Arc<Machine>,
+    /// The handles, and data descriptors, one volume may pin.
+    table: usize,
     entries: HashMap<Name, Entry>,
     /// Listeners `LISTEN` left.
     waiting: HashMap<Name, TcpListener>,
@@ -133,6 +138,7 @@ impl Volumes {
         flags: Flags,
         window: Option<Window>,
         plan: &Plan,
+        memory: usize,
         event_loop: Arc<rpc::Loop>,
         mail: Mail,
     ) -> Self {
@@ -142,12 +148,8 @@ impl Volumes {
             event_loop,
             pools: Pools::new(plan),
             connections: Pool::new(admission::connections(plan.connections)),
-            descriptors: Pool::new(Shape {
-                name: "volumes_refused",
-                total: plan.objects,
-                ceiling: PER_VOLUME,
-                reserve: 0,
-            }),
+            machine: Machine::new(memory, plan.objects, memory / 2),
+            table: plan.table,
             entries: HashMap::new(),
             waiting: HashMap::new(),
             gone: VecDeque::new(),
@@ -174,16 +176,23 @@ impl Volumes {
         std::mem::take(&mut self.said)
     }
 
-    /// What a client that connects now has missed.
+    /// What a client that connects now has missed: what is served and held,
+    /// and what was given up. `SERVING` and not `READY`, which answers the
+    /// `ADD` a client is about to send.
     pub(super) fn now(&self) -> Vec<Said> {
-        self.entries
-            .iter()
-            .filter_map(|(&name, entry)| match entry.tenancy.phase {
-                Phase::Serving { .. } => entry.tenancy.told.map(|busy| Said::Held(name, busy)),
-                Phase::Down => Some(Said::Down(name)),
-                _ => None,
-            })
-            .collect()
+        let mut said = Vec::new();
+        for (&name, entry) in &self.entries {
+            let tenancy = entry.tenancy;
+            match tenancy.phase {
+                Phase::Serving { .. } | Phase::Opening | Phase::Reopening if tenancy.served => {
+                    said.push(Said::Serving(name));
+                    said.extend(tenancy.told.map(|busy| Said::Held(name, busy)));
+                }
+                Phase::Down => said.push(Said::Down(name)),
+                _ => {}
+            }
+        }
+        said
     }
 
     /// Whether every volume has ended after [`Self::stop_all`].
@@ -312,7 +321,10 @@ impl Volumes {
         };
         // The words are checked before anything is taken.
         setup::group(&self.flags, &spec.words(name)).map_err(invalid)?;
-        let holds = self.hold().map_err(|e| (Refusal::Full, e))?;
+        let account = Account::open(&self.machine, self.table).ok_or_else(|| {
+            let e = io::Error::other("no memory or descriptors left for one more volume");
+            (Refusal::Full, e)
+        })?;
         let listener = match listener {
             Some(listener) => listener,
             None => TcpListener::bind(name).map_err(|e| (Refusal::Listen, e))?,
@@ -329,7 +341,8 @@ impl Volumes {
                 instance: 0,
                 serving: None,
                 identity: None,
-                holds,
+                account,
+                due: None,
             },
         );
         self.open(name);
@@ -360,18 +373,6 @@ impl Volumes {
         }
     }
 
-    /// The descriptors one more volume keeps.
-    fn hold(&self) -> io::Result<Vec<Permit>> {
-        let full = || io::Error::other("no descriptors left for one more volume");
-        if !admits(self.descriptors.free(), 0) {
-            return Err(full());
-        }
-        let share = self.descriptors.share();
-        std::iter::repeat_with(|| share.acquire().ok_or_else(full))
-            .take(PER_VOLUME)
-            .collect()
-    }
-
     /// Start opening an instance of `name`.
     fn open(&mut self, name: Name) {
         self.instances = self.instances.saturating_add(1);
@@ -381,8 +382,9 @@ impl Volumes {
         entry.instance = self.instances;
         let spec = Arc::clone(&entry.spec);
         let flags = Arc::clone(&self.flags);
-        let shares = self.pools.share();
+        let shares = self.pools.share(Arc::clone(&entry.account));
         let mail = self.mail.clone();
+        let instance = entry.instance;
         let words = spec.words(name);
         let (restored, saved) = (entry.restored, entry.saved.take());
         let started = thread::Builder::new()
@@ -390,17 +392,20 @@ impl Volumes {
             .spawn(move || {
                 let _label = crate::report::labelled(Some(name.1));
                 let opened = instance::open(&flags, &spec, &words, shares, restored, saved);
-                mail.send(Done::Opened(name, opened.map(Box::new)));
+                mail.send(Done::Opened(name, instance, opened.map(Box::new)));
             });
         if let Err(e) = started {
-            self.mail.send(Done::Opened(name, Err(e)));
+            self.mail.send(Done::Opened(name, instance, Err(e)));
         }
     }
 
     pub(super) fn done(&mut self, done: Done) {
         match done {
-            Done::Opened(name, opened) => self.opened(name, opened),
-            Done::Closed(name, closed) => {
+            // A word of an instance a stop gave up on changes nothing.
+            Done::Opened(name, instance, opened) if self.current(name, instance) => {
+                self.opened(name, opened);
+            }
+            Done::Closed(name, instance, closed) if self.current(name, instance) => {
                 if let Some(entry) = self.entries.get_mut(&name) {
                     entry.left = closed.saved;
                 }
@@ -418,7 +423,7 @@ impl Volumes {
             Done::Beat(name, instance, busy) if self.current(name, instance) => {
                 self.step(name, Event::Beat { busy });
             }
-            Done::Tripped(..) | Done::Beat(..) => {}
+            Done::Opened(..) | Done::Closed(..) | Done::Tripped(..) | Done::Beat(..) => {}
         }
     }
 
@@ -514,6 +519,9 @@ impl Volumes {
         };
         let (next, action) = tenancy::step(entry.tenancy, event);
         entry.tenancy = next;
+        if (next.stop_asked || next.phase == Phase::Stopping) && entry.due.is_none() {
+            entry.due = Instant::now().checked_add(super::drain_deadline());
+        }
         match action {
             Action::Nothing => {}
             Action::Open => self.open(name),
@@ -539,16 +547,39 @@ impl Volumes {
         }
     }
 
+    /// Give up on each stop that has had its time: a volume whose disk does
+    /// not answer holds up no other, and not the process.
+    pub(super) fn expire(&mut self) {
+        let now = Instant::now();
+        let overdue: Vec<Name> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.due.is_some_and(|due| due <= now))
+            .map(|(&name, _)| name)
+            .collect();
+        for name in overdue {
+            report(format_args!(
+                "export {}: stop overdue: what it had not written may be lost",
+                name.1
+            ));
+            self.step(name, Event::Overdue);
+        }
+    }
+
     /// The instance that serves `name` goes.
     fn close(&mut self, name: Name) {
         if let Ok(mut watched) = crate::sync::lock_io(&self.watched) {
             watched.remove(&name);
         }
-        let serving = self.entries.get_mut(&name).and_then(|e| e.serving.take());
-        let Some(serving) = serving else {
+        let Some(entry) = self.entries.get_mut(&name) else {
+            return;
+        };
+        let instance = entry.instance;
+        let Some(serving) = entry.serving.take() else {
             // Never on the loop: nothing to drain.
             self.mail.send(Done::Closed(
                 name,
+                instance,
                 Closed {
                     drained: true,
                     saved: None,
@@ -558,6 +589,8 @@ impl Volumes {
         };
         let mail = self.mail.clone();
         let port = name.1;
+        #[cfg(feature = "fixture")]
+        let spec = Arc::clone(&entry.spec);
         // Kept here so that a thread that cannot start still closes it.
         let (give, take) = mpsc::sync_channel::<Serving>(1);
         let started = thread::Builder::new()
@@ -565,25 +598,24 @@ impl Volumes {
             .spawn(move || {
                 let _label = crate::report::labelled(Some(port));
                 if let Ok(serving) = take.recv() {
-                    mail.send(Done::Closed(name, instance::close(serving, port)));
+                    #[cfg(feature = "fixture")]
+                    super::fault::at_close(&spec.root);
+                    mail.send(Done::Closed(name, instance, instance::close(serving, port)));
                 }
             });
         match started {
             Ok(_) => drop(give.send(serving)),
             Err(e) => {
                 report(format_args!("export {port}: closing here: {e}"));
-                self.mail
-                    .send(Done::Closed(name, instance::close(serving, port)));
+                let closed = instance::close(serving, port);
+                self.mail.send(Done::Closed(name, instance, closed));
             }
         }
     }
 
     /// `name` has ended and nothing is held for it.
     fn finished(&mut self, name: Name, end: End) {
-        let saved = self.entries.remove(&name).and_then(|e| {
-            drop(e.holds);
-            e.left
-        });
+        let saved = self.entries.remove(&name).and_then(|e| e.left);
         self.unclean |= self.stopping && end != End::Clean;
         self.gone.retain(|(other, ..)| *other != name);
         if self.gone.len() >= REMEMBERED {

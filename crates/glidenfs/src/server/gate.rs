@@ -45,7 +45,7 @@ enum Entry {
     Serve(Admission),
     /// Answer its calls with the refusal (a NULL probe without a credential
     /// is answered as usual), then close.
-    Deny(PreAuthSlot),
+    Deny(PreAuthSlot, crate::pool::Permit),
     Close,
 }
 
@@ -72,10 +72,13 @@ impl Gate {
                 "unprivileged_source_ports_refused",
                 &format_args!("port {}", peer.port()),
             );
+            // It holds a descriptor, so it is one of the machine's
+            // connections too.
             return self
                 .denials
                 .acquire(peer.ip())
-                .map_or(Entry::Close, Entry::Deny);
+                .and_then(|slot| Some(Entry::Deny(slot, self.pool.acquire()?)))
+                .unwrap_or(Entry::Close);
         }
         self.take(peer, principal, connections)
             .map_or(Entry::Close, Entry::Serve)
@@ -134,11 +137,11 @@ pub(super) fn accept(
                 rpc::configure(&socket)
                     .and_then(|()| served.add(socket, principal, Box::new((source, permit))))
             }
-            Entry::Deny(slot) => {
+            Entry::Deny(slot, permit) => {
                 let socket = Arc::new(Socket::new(stream, true));
                 socket
                     .configure(rpc::stream::socket::PRE_AUTH)
-                    .and_then(|()| served.deny(socket, Box::new(slot)))
+                    .and_then(|()| served.deny(socket, Box::new((slot, permit))))
             }
             Entry::Close => return,
         };

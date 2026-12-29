@@ -4,7 +4,8 @@
 //! instance is open and whether it has been drained. The server does to the
 //! world only what an [`Action`] says. The environment may at any time: let an
 //! opening succeed or fail, let a close drain or not, stop the volume, panic a
-//! request, tick its clients, and let time pass.
+//! request, tick its clients, and let time pass, past a stop's deadline too:
+//! the server then drops the instance and ignores what it says later.
 //!
 //! Histories are unbounded: the kernel only compares a time with the one an
 //! instance began at, so both are kept as "young" or "stable". Not covered:
@@ -46,6 +47,8 @@ enum Step {
     Closed(bool),
     Beat(bool),
     Age,
+    /// A stop asked for has had its time.
+    Overdue,
 }
 
 /// The instant an instance began at.
@@ -75,6 +78,9 @@ impl Model for Volume {
             return;
         }
         steps.push(Step::Stop);
+        if w.stop_asked {
+            steps.push(Step::Overdue);
+        }
         match w.instance {
             Instance::Opening => steps.extend([Step::Opened, Step::OpenFailed]),
             Instance::Open => steps.extend([
@@ -108,6 +114,7 @@ impl Model for Volume {
             Step::Tripped => Event::Tripped { now },
             Step::Closed(drained) => Event::Closed { drained },
             Step::Beat(busy) => Event::Beat { busy },
+            Step::Overdue => Event::Overdue,
         };
         let (kernel, action) = step(w.kernel, event);
         n.kernel = kernel;
@@ -131,6 +138,12 @@ impl Model for Volume {
                 } else {
                     (w.young_trips + 1).min(REOPENS + 2)
                 };
+            }
+            Step::Overdue => {
+                n.instance = Instance::None;
+                if action == (Action::Finished { end: End::Clean }) {
+                    n.broken = Some("said clean of a stop that was overdue");
+                }
             }
             _ => {}
         }
@@ -191,7 +204,8 @@ impl Model for Volume {
 }
 
 /// From every reachable state with a stop asked for, the server answering what
-/// it was told reaches `Stopped`, whatever it answers.
+/// it was told reaches `Stopped`, whatever it answers, and so does the deadline
+/// when it answers nothing.
 #[test]
 fn the_model_holds_and_every_stop_ends() {
     let checker = Volume.checker().spawn_bfs().join();
@@ -204,6 +218,11 @@ fn the_model_holds_and_every_stop_ends() {
         }
         if w.stop_asked {
             assert!(stops(w, 3), "a stop that never ends: {w:?}");
+            let late = Volume.next_state(&w, Step::Overdue);
+            assert!(
+                late.is_none_or(|n| matches!(n.kernel.phase, Phase::Stopped { .. })),
+                "a stop that only its disk can end: {w:?}"
+            );
         }
         let mut steps = Vec::new();
         Volume.actions(&w, &mut steps);

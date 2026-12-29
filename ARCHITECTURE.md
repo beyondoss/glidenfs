@@ -19,7 +19,7 @@ restart.
 ### Starting it
 
 ```text
-glidenfs --control SOCKET --ids BASE[:COUNT] [--recovery] --attested [--owners]
+glidenfs --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners]
 ```
 
 The server starts as root and, before anyone can connect, gives up all it does
@@ -105,9 +105,10 @@ cover the rows.
 | A request of a volume panics | That volume closes and opens again from disk; clients reclaim in a grace period. The others are untouched. |
 | It keeps panicking | Given up after 5 reopenings in a row (an instance that served 30 s starts a new count): the listener closes and `DOWN A P` is said. `STOP`, then `ADD`, starts it again. |
 | A volume cannot be opened at `ADD` | `REFUSED ADD A P invalid` (stderr says why); nothing is held. |
-| A volume's file system hangs | Its requests and its stop wait for it. The control socket and the other volumes keep serving. There is no timeout that kills: `STOPPED` is not said until the close finishes. |
+| A volume's file system hangs | Its requests wait for it. The control socket and the other volumes keep serving. A stop waits 60 s for the drain and the save, then answers `STOPPED A P unclean failed`, never `clean`. The thread stuck on the disk keeps the volume's locks and what it holds of the machine until the disk answers or the process ends, so that folder is not served twice. |
 | The server dies | Every volume stops at once. The launcher starts a new server and adds each volume again; clients reclaim. |
-| SIGTERM or SIGINT | Every volume stops, side by side; each says its `STOPPED` line, then the process exits, with an error if any was not clean. |
+| SIGTERM or SIGINT | Every volume stops, side by side; each says its `STOPPED` line within the same 60 s, then the process exits, with an error if any was not clean. It waits at most another 60 s for the event loop's threads. |
+| The launcher goes away | Nothing stops. The next to connect is told what is served (`SERVING`, then `IDLE` or `BUSY`) and what was given up (`DOWN`); a repeated `ADD` answers `READY` and serves nothing twice. |
 
 A reopening is a server restart to that volume's clients: they reclaim in the
 grace period, and a request that ran but lost its reply can run again (see
@@ -139,7 +140,8 @@ request.
 One command a line; every client is told every line. A client that stops
 reading is dropped, so a launcher reads as lines come. A volume is named
 `ADDRESS PORT`, as two may share a port. A new client is first told the state
-of every volume.
+of every volume: `SERVING A P` and its `IDLE` or `BUSY`, or `DOWN A P`. A volume
+still opening or stopping is told when it gets there.
 
 | Line | Meaning |
 | --- | --- |
@@ -150,9 +152,10 @@ of every volume.
 | `STOP A P` (in) | End this volume alone. |
 | `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make a volume busy. |
 | `READY A P` (out) | It serves; once, not per reopening. |
+| `SERVING A P` (out) | To a client that connects: the volume serves. Not `READY`, which answers the `ADD` that client may be about to send. |
 | `DOWN A P` (out) | Given up. |
 | `STOPPED A P clean [TOKEN]` (out) | `TOKEN`: the clients, opens and locks were saved too ([below](#a-restart-nobody-waits-for)). No connection is left, the server holds no descriptor of the folder (it may be unmounted), and the filesystem was synced after the last request. |
-| `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `failed` (its drain ended in an error), `crashed` (it was being reopened and none drained since), `down` (given up), `unknown` (not served here). |
+| `STOPPED A P unclean REASON` (out) | No data is promised, and after an overdue stop the folder may still be held: `failed` (its drain ended in an error or did not end in time), `crashed` (it was being reopened and none drained since), `down` (given up), `unknown` (not served here). |
 
 A repeated `ADD` with the same words repeats `READY`, and `DOWN` for a volume
 that was given up. A repeated `STOP` is ignored while the volume drains and
@@ -695,13 +698,29 @@ witnesses and 64 MiB of sessions; connections, witnesses and
 an RPC reply, so a mount that meets it waits; it is counted as
 `connections_refused`. Accept errors pause that listener for 100 ms.
 
-**Memory has no limit of its own.** The server makes no cgroup: whatever cgroup
-the launcher starts it in bounds all volumes together, and running out kills
-all of them. Measured for one volume: 360 MiB with 20,000 lock owners and
-130,939 opens, 430 MiB with 1,087 connections as well. Nothing bounds the sum
-over volumes: sessions are capped a volume, not a process. The ids owners'
-logs keep for what they made add at most 96 MiB (see *The server's side of
-giving back*).
+**What bounds the sum over volumes.** The server makes no cgroup: whatever
+cgroup the launcher starts it in bounds all volumes together. Under it the
+server keeps three pools of its own, so that one volume cannot take what
+another needs (`glidenfs/src/account.rs`; the decision is
+`glidenfs_kernels::budget::lease`, Verus):
+
+| Pool | Size | A volume's floor | What draws on it |
+| --- | --- | --- | --- |
+| State memory | `--memory MIB`, else a quarter of the machine's | 512 KiB, and 1 MiB for its record of removed names | clients, sessions and their replay bytes, stateids, ranges, handles |
+| Descriptors | what the descriptor plan leaves for objects | 11 for itself, 16 handles and 8 more, 4 data | pins, opens' data descriptors, owners' files |
+| Buffers | half of `--memory` | 2 MiB | request and reply buffers |
+
+A volume takes its floors at `ADD`, or is refused (`REFUSED ADD A P full`).
+Above them it draws on what is free, all or nothing, and gives it back. With
+nothing left State makes nothing new and answers NFS4ERR_DELAY; CLOSE, LOCKU,
+DESTROY_SESSION and expiry go on. Refusals are counted
+(`process_memory_refused`, `process_descriptors_refused`,
+`process_buffers_refused`). The pools bound what they count and no more: small
+buffers are never refused, one operation can add up to 256 KiB past what was
+drawn, a LOCKU that splits a range is not gated, and a State resumed at a
+restart is taken as it is. The ids owners' logs keep for what they made add at
+most 96 MiB a volume and are not pooled (see *The server's side of giving
+back*). The server turns transparent huge pages off for itself.
 
 A write that is not synced starts its 8 MiB window's writeback once it reaches
 the window's end. Without that a fast writer fills the server's memory with dirty
@@ -841,7 +860,8 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   connections. Its connections stop being read at 64 MiB lent; one with nothing outstanding
   still gets a small request, so no connection is starved. Large buffers are
   never lent past the 64 MiB. Returned buffers the pool keeps add at most
-  another 64 MiB.
+  another 16 MiB. All volumes together draw on the buffer pool above 2 MiB
+  each.
 * **A waiting connection holds no buffer.** A connection takes its two only once a
   record is arriving, so silent connections cost the others nothing, however
   many an export holds.
@@ -859,8 +879,7 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   controller message, not a signal.
 * **Threads** are the loop's: one that waits, one for each request that is running,
   and one timer, none for a connection or an idle volume.
-* **Memory.** Each volume lends at most 64 MiB of request buffers. See above for
-  what bounds the sum.
+* **Memory.** See *What bounds the sum over volumes* above.
 * **Descriptors.** See [Descriptors](#descriptors).
   A connection holds its socket and nothing else.
 
@@ -1120,8 +1139,9 @@ fairness guarantee.
 
 The server registers SIGTERM and SIGINT with signal-hook. On either it stops
 every volume side by side and exits once all have closed, with an error if any
-did not drain cleanly. Nothing is killed: a volume whose file system hangs
-keeps the process, so the unit that runs it sets `TimeoutStopSec`. Failure to
+did not drain cleanly. A volume whose disk does not answer is given up after
+60 s, but a thread the kernel holds in uninterruptible sleep keeps the process,
+so the unit that runs it still sets `TimeoutStopSec`. Failure to
 write or flush READY stops startup and requests listener shutdown. Diagnostics
 are best effort. A stderr write error must not unwind a worker holding a
 filesystem lock. A blocked output stream can still delay progress.
@@ -1148,11 +1168,17 @@ storage owner's responsibility.
 ## What an idle volume costs
 
 A volume is 11 descriptors and its `Export`; it has no thread and no process of
-its own. 1,000 volumes added to one server: 4 threads, 19.6 MiB resident
-(about 18 KiB a volume, start included), 11,015 descriptors, added one by one
-in 25 s including a `glidenfs add` each, and stopped by SIGTERM in 1.2 s, all
-clean ([`proof.py`](verify/one/proof.py), 2 CPUs). The ext4 mount, its loop
-device, the kernel's objects and the storage under it are not in the figure.
+its own. The server turns transparent huge pages off for itself: with them,
+1,000 idle volumes held 121,380 KiB of which 102,400 KiB were huge pages; with
+them off, 1,000 volumes added one by one to one server on a c8i.4xlarge (16
+CPUs, Linux 6.12) left it at 4 threads, 20,168 KiB resident and 11,014
+descriptors, added in 109.1 s including a `glidenfs add` each, and SIGTERM
+stopped them in 0.44 s ([`proof.py`](verify/one/proof.py)). The same script
+before that change gave 134,008 KiB and 104.5 s on the same machine type.
+Adding one takes about 0.1 s, most of
+it the ext4 remount in `glidenfs add` and the server's fsyncs, so it follows
+the disk and the number of CPUs. The ext4 mount, its loop device, the kernel's
+objects and the storage under it are not in the figures.
 
 ## Filehandles
 
@@ -1232,12 +1258,13 @@ everything below, held at once, fits the limit.
 | Running requests (lookups, reopens, directory handles, staged files) | set aside | 12,672: six for each of 1,088 readers and 1,024 workers |
 | Resident objects, one pinned descriptor each | | 131,073 |
 | OPEN data descriptors (the data slots) | as many as resident objects | 131,073 |
-| Owners' files, with `--owners` (**not set aside**) | 128 an owner: 64 written and not yet synced (`touched::HELD`), 64 kept (`KEPT`) | 8,192 one client, 131,072 an export |
+| Owners' files, with `--owners` | from the volume's data descriptors: 64 an owner written and not yet synced (`touched::HELD`), 64 kept (`KEPT`) | 8,192 one client, 131,072 an export |
 
-The last row is not in the kernel's plan, so its proof does not cover it. Only
-an owner with a grant holds such files, one client has at most 64 grants and so
-owners with one, and an export 1,024. A limit that does not have them on top of
-the rest can run out: the change that opens the file is then not run.
+The last row draws on the data descriptors. Without one, a file found for an
+owner is not kept, and an owner's written files are written out first, so that
+it holds one, which nothing is charged for. Only an owner with a grant holds
+such files, one client has at most 64 grants and so owners with one, and an
+export 1,024.
 
 The limit is the process's, so all volumes share it. A volume that does not
 fit is refused at `ADD` (`full`). Above the minimum, connections,

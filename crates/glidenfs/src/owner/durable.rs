@@ -216,15 +216,16 @@ impl Ownership {
         at: u64,
         open: impl FnOnce() -> Result<File>,
     ) -> Result<Arc<File>> {
-        let full = {
+        let (full, holds) = {
             let mut table = lock(&self.table)?;
             let touched = table.touched.entry(owner).or_default();
             if let Some(file) = touched.again(id, at) {
                 return Ok(file);
             }
-            touched.full()
+            (touched.full(), touched.any())
         };
-        if full {
+        let mut charge = self.charge();
+        if full || (charge.is_none() && holds) {
             // This owner's changes run one at a time: none of these is being
             // written.
             let written = self
@@ -237,13 +238,15 @@ impl Ownership {
             if let Some(touched) = lock(&self.table)?.touched.get_mut(&owner) {
                 touched.written(at.saturating_sub(1));
             }
+            charge = charge.or_else(|| self.charge());
         }
         let file = Arc::new(open()?);
-        lock(&self.table)?
-            .touched
-            .entry(owner)
-            .or_default()
-            .hold(id, Arc::clone(&file), at);
+        lock(&self.table)?.touched.entry(owner).or_default().hold(
+            id,
+            Arc::clone(&file),
+            at,
+            charge.flatten(),
+        );
         Ok(file)
     }
 

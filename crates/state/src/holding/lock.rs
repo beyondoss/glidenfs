@@ -317,18 +317,24 @@ impl<T: Types> State<T> {
             return Next::fail(Status::ServerFault);
         }
         let weight = Holding::<T>::weight_of(&target.owner);
-        let states =
-            !new || self.tally.locks < self.limits.lock_states && self.states.fits(&who, 1, weight);
-        let ranges = change.fits(self, &who);
+        let grows = self.growth.memory;
+        let states = !new
+            || grows
+                && self.tally.locks < self.limits.lock_states
+                && self.states.fits(&who, 1, weight);
+        // Only a LOCK asks: an unlock that cuts a range in two is never refused
+        // for the machine's sake.
+        let ranges = change.fits(self, &who) && (grows || change.add.len() <= change.remove.len());
         if !states || !ranges {
             let (room, table) = if states {
                 (Room::Ranges, Table::Ranges)
             } else {
                 (Room::States, Table::LockStates)
             };
+            let status = self.full(Status::ServerFault);
             return self.make_room(ctx, key, room).unwrap_or_else(|| {
                 ctx.out.full = Some(table);
-                Next::fail(Status::ServerFault)
+                Next::fail(status)
             });
         }
         let stateid = match target.state {

@@ -256,7 +256,8 @@ fn a_killed_server_adds_its_volume_again_and_loses_nothing_committed() -> Res<()
 }
 
 // A launcher that goes away, or says a line that is no command, loses its
-// connection and nothing else: the volumes serve on for whoever connects next.
+// connection and nothing else: the volumes serve on. Whoever connects next is
+// told what is served, and nothing is served twice.
 #[test]
 fn a_lost_or_broken_launcher_stops_nothing() -> Res<()> {
     let _turn = Turn::real_lease();
@@ -276,6 +277,53 @@ fn a_lost_or_broken_launcher_stops_nothing() -> Res<()> {
             .map_err(|e| e.to_string())?
             .is_none()
     );
+    server.reconnect()?;
+    let port = folder.port;
+    server.expect(&format!("SERVING {LO} {port}"))?;
+    server.hears("IDLE", folder)?;
+    // The same ADD is the volume there is; another one for its port or for
+    // its folder is refused.
+    server.serve(folder, "")?;
+    let root = folder.root.display();
+    server.tell(&format!("ADD {LO} {port} {root} {LO},127.0.0.2 direct"))?;
+    server.expect(&format!("REFUSED ADD {LO} {port} exists"))?;
+    let free = std::net::TcpListener::bind((LO, 0))
+        .and_then(|l| l.local_addr())
+        .map_err(|e| e.to_string())?
+        .port();
+    server.tell(&format!("ADD {LO} {free} {root} {LO} direct"))?;
+    server.expect(&format!("REFUSED ADD {LO} {free} exists"))?;
+    assert_eq!(server.stop(folder)?, "clean");
+    Ok(())
+}
+
+// A disk that does not answer holds one volume's stop for the drain deadline
+// and no longer: the stop is answered unclean, never clean, its neighbour
+// stops clean, and the process leaves at SIGTERM, saying that it was not
+// clean.
+#[test]
+fn a_stuck_volume_holds_up_neither_its_neighbour_nor_the_process() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("launcher-stuck", 3)?;
+    let [stuck, other, last] = &folders[..] else {
+        return fail("three folders");
+    };
+    let mut server = Launched::with_env(
+        &["--recovery"],
+        &[stuck, other, last],
+        &[("GLIDENFS_DRAIN_MS", "2000")],
+    )?;
+    server.ready(&[stuck, other, last])?;
+    fault(&stuck.root, "stuck")?;
+    fault(&last.root, "stuck")?;
+    let asked = Instant::now();
+    server.tell(&format!("STOP {LO} {}", stuck.port))?;
+    assert_eq!(server.stop(other)?, "clean");
+    server.expect(&format!("STOPPED {LO} {} unclean failed", stuck.port))?;
+    assert!(asked.elapsed() >= Duration::from_secs(2), "given up early");
+    server.terminate()?;
+    server.expect(&format!("STOPPED {LO} {} unclean failed", last.port))?;
+    assert!(!server.exit()?.success(), "an unclean exit that says clean");
     Ok(())
 }
 

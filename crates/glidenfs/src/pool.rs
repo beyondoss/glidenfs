@@ -62,6 +62,7 @@ impl Pool {
     }
 
     /// Units nobody holds now.
+    #[cfg(test)]
     pub(crate) fn free(&self) -> usize {
         self.free.lock().map_or(0, |free| *free)
     }

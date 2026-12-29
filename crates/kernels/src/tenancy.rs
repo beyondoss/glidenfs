@@ -10,7 +10,9 @@
 //!   or none ever served;
 //! * one that keeps panicking is given up after [`REOPENS`] reopenings in a row;
 //! * a stop ends: every step of the server that answers an action of a volume
-//!   asked to stop brings it closer to [`Phase::Stopped`].
+//!   asked to stop brings it closer to [`Phase::Stopped`];
+//! * and it ends without them: a stop that is overdue (its disk does not
+//!   answer) is reported [`End::Failed`], never [`End::Clean`].
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 use vstd::prelude::*;
@@ -82,6 +84,8 @@ pub enum Event {
     Closed { drained: bool },
     /// Whether a client holds the volume.
     Beat { busy: bool },
+    /// The stop asked for has had all the time it gets.
+    Overdue,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -125,7 +129,7 @@ pub open spec fn wf(t: Tenancy) -> bool {
     &&& t.trips <= REOPENS + 1
     &&& (t.phase is Opening || t.phase is Serving || t.phase is Reopening ==> t.trips <= REOPENS)
     &&& (t.phase is Serving ==> t.served && !t.stop_asked)
-    &&& (t.phase is Stopped ==> !t.stop_asked)
+    &&& (t.phase is Stopped || t.phase is Down ==> !t.stop_asked)
 }
 
 /// Steps left until a volume asked to stop has stopped.
@@ -187,6 +191,11 @@ pub fn step(t: Tenancy, event: Event) -> (r: (Tenancy, Action))
         // And the step that ends it says so.
         t.stop_asked && answers(t.phase, event) && rank(r.0) == 0
             ==> r.1 is Finished || r.1 is Refuse,
+        // Liveness: a volume that is to stop has stopped once its time is up,
+        // whatever the server's other threads do, and never clean.
+        (t.stop_asked || t.phase is Stopping) && event is Overdue
+            ==> r.0.phase is Stopped && r.1 == (Action::Finished { end: End::Failed }),
+        !(t.stop_asked || t.phase is Stopping) && event is Overdue ==> r.0 == t,
 {
     let mut n = t;
     let action = match (t.phase, event) {
@@ -276,6 +285,26 @@ pub fn step(t: Tenancy, event: Event) -> (r: (Tenancy, Action))
                 n.phase = Phase::Down;
                 Action::GiveUp
             }
+        },
+        (Phase::Opening, Event::Overdue) if t.stop_asked => {
+            n.phase = Phase::Stopped { end: End::Failed };
+            n.stop_asked = false;
+            Action::Finished { end: End::Failed }
+        },
+        (Phase::Reopening, Event::Overdue) if t.stop_asked => {
+            n.phase = Phase::Stopped { end: End::Failed };
+            n.stop_asked = false;
+            Action::Finished { end: End::Failed }
+        },
+        (Phase::Failing, Event::Overdue) if t.stop_asked => {
+            n.phase = Phase::Stopped { end: End::Failed };
+            n.stop_asked = false;
+            Action::Finished { end: End::Failed }
+        },
+        (Phase::Stopping, Event::Overdue) => {
+            n.phase = Phase::Stopped { end: End::Failed };
+            n.stop_asked = false;
+            Action::Finished { end: End::Failed }
         },
         (Phase::Down, Event::Stop) => {
             n.phase = Phase::Stopped { end: End::Down };

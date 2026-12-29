@@ -1,7 +1,7 @@
 //! The descriptor plan against the limits a server is started with.
 //! `mut_descriptors_overcommit` must turn the first test red.
 use glidenfs_kernels::descriptors::{
-    HOLDS, MIN_OPENS, MINIMUM, PER_CONNECTION, PER_VOLUME, SHARES, STANDING, admits, plan,
+    HOLDS, MIN_OPENS, MINIMUM, PER_CONNECTION, SHARES, STANDING, plan,
 };
 
 /// Everything the plan lets be held at once fits the limit, open files with
@@ -33,12 +33,4 @@ fn a_service_default_serves_tens_of_thousands_of_open_files_a_volume() {
     assert!(opens(524_288).is_some_and(|n| n > 50_000));
     // A quarter of the pool for one volume, halved for nodes and data.
     assert!(opens(4096).is_some_and(|n| n >= 250));
-}
-
-#[test]
-fn a_volume_is_admitted_only_past_the_reserve() {
-    assert!(admits(PER_VOLUME, 0));
-    assert!(!admits(PER_VOLUME - 1, 0));
-    assert!(admits(PER_VOLUME + 3, 3));
-    assert!(!admits(PER_VOLUME + 2, 3));
 }

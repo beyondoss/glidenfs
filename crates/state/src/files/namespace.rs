@@ -203,7 +203,7 @@ impl<T: Types> State<T> {
             .client_of(key)
             .zip(file)
             .is_some_and(|(client, file)| self.open_of(client, owner, file).is_some());
-        if !upgrade && self.tally.opens >= self.limits.opens {
+        if !upgrade && (!self.growth.memory || self.tally.opens >= self.limits.opens) {
             return false;
         }
         let payer = self.payer(key);
@@ -221,9 +221,10 @@ impl<T: Types> State<T> {
     /// resource limit on the server has been exceeded"), which a program
     /// reads as a limit it met.
     fn states_full(&mut self, ctx: &mut Ctx<T>, key: Key) -> Next<T> {
+        let status = self.full(Status::Quota);
         self.make_room(ctx, key, Room::States).unwrap_or_else(|| {
             ctx.out.full = Some(Table::Opens);
-            Next::fail(Status::Quota)
+            Next::fail(status)
         })
     }
 

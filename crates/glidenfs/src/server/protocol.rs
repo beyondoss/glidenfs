@@ -122,6 +122,8 @@ pub(crate) enum Refusal {
 /// One line the server says.
 pub(crate) enum Said {
     Ready(Name),
+    /// To a client that connects: the volume is served.
+    Serving(Name),
     Down(Name),
     Held(Name, bool),
     Refused(Name, Refusal),
@@ -135,6 +137,7 @@ impl fmt::Display for Said {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Ready((a, p)) => write!(f, "READY {a} {p}"),
+            Self::Serving((a, p)) => write!(f, "SERVING {a} {p}"),
             Self::Down((a, p)) => write!(f, "DOWN {a} {p}"),
             Self::Held((a, p), busy) => {
                 let word = if busy { "BUSY" } else { "IDLE" };

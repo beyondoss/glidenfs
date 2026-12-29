@@ -55,7 +55,7 @@ impl AsSession for [u8; 16] {
 
 /// An export of `volume`, alone in its process.
 pub(crate) fn export(volume: Volume) -> Result<Export> {
-    export_with_replay(volume, Export::replay_bytes(1))
+    export_with_replay(volume, crate::export::REPLAY_BYTES)
 }
 
 /// An export whose sessions may hold `bytes`.
@@ -67,7 +67,7 @@ pub(crate) fn export_with_replay(volume: Volume, bytes: usize) -> Result<Export>
 pub(crate) fn export_with_limits(volume: Volume, set: impl FnOnce(&mut Limits)) -> Result<Export> {
     let mut export = export(volume)?;
     let mut limits = export.volume.limits();
-    limits.sessions.bytes = Export::replay_bytes(1);
+    limits.sessions.bytes = crate::export::REPLAY_BYTES;
     limits.lease = crate::lease::lease_units();
     set(&mut limits);
     export.core = crate::core::Core::new(limits, None, &[], export.volume.change_seed(), [0; 32])?;
@@ -263,7 +263,7 @@ impl Export {
             |epoch| Ok(epoch.unwrap_or(0)),
         )?;
         let mut limits = self.volume.limits();
-        limits.sessions.bytes = Export::replay_bytes(1);
+        limits.sessions.bytes = crate::export::REPLAY_BYTES;
         limits.lease = crate::lease::lease_units();
         self.core = crate::core::Core::new(
             limits,

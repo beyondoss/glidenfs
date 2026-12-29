@@ -5,29 +5,45 @@
 //! commits in order: the mark's commit carries every earlier name, mode and
 //! size, and its cache flush the data already written. The mark must lie on
 //! the file system of the export.
-use crate::core::ObjectId;
+use crate::{account::Data, core::ObjectId};
 use std::{collections::HashMap, fs::File, io, sync::Arc};
 
 /// The most files held open for one owner. A write to one more writes these
-/// out first.
+/// out first, and so does one the volume has no descriptor for: an owner then
+/// holds one file, which nothing was charged for.
 pub(crate) const HELD: usize = 64;
 
 /// Each file, opened before its first write so that a failed write-out is
 /// reported to it, and the position of its last write.
 #[derive(Default)]
-pub(super) struct Touched(HashMap<ObjectId, (Arc<File>, u64)>);
+pub(super) struct Touched(HashMap<ObjectId, Held>);
+
+struct Held {
+    file: Arc<File>,
+    at: u64,
+    _charge: Option<Data>,
+}
 
 impl Touched {
     /// Change `at` writes to `id`: the file, if it is held already.
     pub(super) fn again(&mut self, id: ObjectId, at: u64) -> Option<Arc<File>> {
         self.0.get_mut(&id).map(|held| {
-            held.1 = at;
-            Arc::clone(&held.0)
+            held.at = at;
+            Arc::clone(&held.file)
         })
     }
 
-    pub(super) fn hold(&mut self, id: ObjectId, file: Arc<File>, at: u64) {
-        self.0.insert(id, (file, at));
+    pub(super) fn hold(&mut self, id: ObjectId, file: Arc<File>, at: u64, charge: Option<Data>) {
+        let held = Held {
+            file,
+            at,
+            _charge: charge,
+        };
+        self.0.insert(id, held);
+    }
+
+    pub(super) fn any(&self) -> bool {
+        !self.0.is_empty()
     }
 
     pub(super) fn full(&self) -> bool {
@@ -35,13 +51,13 @@ impl Touched {
     }
 
     pub(super) fn files(&self) -> Vec<Arc<File>> {
-        self.0.values().map(|(file, _)| Arc::clone(file)).collect()
+        self.0.values().map(|held| Arc::clone(&held.file)).collect()
     }
 
     /// Everything up to `upto` is written out: a file written again since
     /// stays.
     pub(super) fn written(&mut self, upto: u64) {
-        self.0.retain(|_, (_, at)| *at > upto);
+        self.0.retain(|_, held| held.at > upto);
     }
 }
 
@@ -62,8 +78,8 @@ mod tests {
     fn a_file_written_during_a_sync_is_kept() -> io::Result<()> {
         let id = |byte| ObjectId::new(&[byte]).unwrap_or_else(|| unreachable!());
         let mut touched = Touched::default();
-        touched.hold(id(1), Arc::new(File::open("/dev/null")?), 4);
-        touched.hold(id(2), Arc::new(File::open("/dev/null")?), 5);
+        touched.hold(id(1), Arc::new(File::open("/dev/null")?), 4, None);
+        touched.hold(id(2), Arc::new(File::open("/dev/null")?), 5, None);
         assert!(touched.again(id(1), 7).is_some());
         touched.written(5);
         assert!(touched.again(id(1), 8).is_some());

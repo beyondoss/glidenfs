@@ -8,6 +8,7 @@
 //! What may be locked under the state lock: ARCHITECTURE.md, "Lock order".
 
 use crate::{
+    account::Account,
     digest::Digest,
     fence::Fence,
     report::report,
@@ -157,6 +158,8 @@ pub(crate) struct Core {
     places_refused: crate::report::Counter,
     locks_refused: crate::report::Counter,
     ranges_refused: crate::report::Counter,
+    /// What the volume holds of the machine, which says what State may add.
+    account: OnceLock<Arc<Account>>,
 }
 
 /// What [`Core::admit`] says.
@@ -267,6 +270,7 @@ impl Core {
             places_refused: crate::report::Counter::new(),
             locks_refused: crate::report::Counter::new(),
             ranges_refused: crate::report::Counter::new(),
+            account: OnceLock::new(),
         })
     }
 
@@ -354,6 +358,22 @@ impl Core {
     /// wasted on a holder that was preempted to about what the sleep it put
     /// off would have cost.
     fn lock(&self) -> Option<Held<MutexGuard<'_, State<Server>>>> {
+        let mut state = self.lock_state()?;
+        // Before every step: what it may add is what the machine lends now.
+        if let Some(account) = self.account.get() {
+            let growth = account.growth(state.footprint(), state.handles());
+            state.set_growth(growth);
+        }
+        Some(state)
+    }
+
+    /// Draw what State keeps from `account`. Once, before the first request.
+    pub(crate) fn charge_to(&self, account: Arc<Account>) {
+        // A second account would mean a second instance on one Core.
+        let _ = self.account.set(account);
+    }
+
+    fn lock_state(&self) -> Option<Held<MutexGuard<'_, State<Server>>>> {
         for _ in 0..LOCK_TRIES {
             // Poisoned is for the blocking path below to report.
             if let Ok(state) = self.state.try_lock() {

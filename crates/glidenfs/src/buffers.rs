@@ -1,6 +1,7 @@
 //! One export's request and reply buffers, lent out and returned on drop, in
 //! two sizes: small ones for everything, large ones only for a transfer that
 //! does not fit a small one. A leaf.
+use crate::account::Account;
 use crate::sync::{Rank, Ranked};
 use crate::{
     limits::{
@@ -22,12 +23,16 @@ pub(crate) const LARGE_BUFFERS: usize = EXPORT_LARGE_BYTES / LARGE_BUFFER;
 
 pub(crate) struct Buffers {
     pool: Ranked<Pool>,
+    /// What bounds these beside the export's own cap; none in a fixture of one
+    /// export.
+    account: Option<Arc<Account>>,
 }
 
 impl Default for Buffers {
     fn default() -> Self {
         Self {
             pool: Ranked::new(Rank::Shared, Pool::default()),
+            account: None,
         }
     }
 }
@@ -54,6 +59,10 @@ impl Lent {
 }
 
 impl Pool {
+    fn held_bytes(&self) -> usize {
+        self.lent.bytes().saturating_add(self.free_bytes())
+    }
+
     fn free_bytes(&self) -> usize {
         Lent {
             small: self.small.len(),
@@ -76,15 +85,36 @@ pub(crate) struct Buffer {
     home: Arc<Buffers>,
 }
 
+/// Buffers an export keeps for the next request, at most: what it lends
+/// beyond this goes back to the machine when it returns.
+const SPARE_BYTES: usize = 16 << 20;
+
 impl Buffers {
+    /// Those of a volume that holds `account`.
+    pub(crate) fn charged(account: Arc<Account>) -> Self {
+        Self {
+            account: Some(account),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the machine has room for `bytes` of this export's buffers,
+    /// and with less than it had, the rest back. Asked with no lock held.
+    fn room(&self, bytes: usize) -> bool {
+        self.account.as_ref().is_none_or(|a| a.buffers(bytes))
+    }
+
     /// A small buffer. Readers stop at the byte limit
     /// ([`Buffers::exhausted`]), so this never refuses.
     pub(crate) fn take(self: &Arc<Self>) -> Buffer {
         // A poisoned pool is reported by `lock`; a new buffer serves as well.
-        let spare = lock(&self.pool).ok().and_then(|mut pool| {
+        let (spare, held) = lock(&self.pool).ok().map_or((None, 0), |mut pool| {
             pool.lent.small = pool.lent.small.saturating_add(1);
-            pool.small.pop()
+            (pool.small.pop(), pool.held_bytes())
         });
+        // Never refused: each connection is owed one, and the connections are
+        // counted.
+        self.room(held);
         Buffer {
             bytes: Output(spare.unwrap_or_else(|| Vec::with_capacity(BUFFER))),
             large: None,
@@ -97,6 +127,10 @@ impl Buffers {
     /// [`CONNECTION_LARGE_BUFFERS`] of them; it takes more only while that
     /// many stay free, for a connection that has none.
     fn take_large(&self, share: &Share) -> Option<Vec<u8>> {
+        let held = lock(&self.pool).ok()?.held_bytes();
+        if !self.room(held.saturating_add(LARGE_BUFFER)) {
+            return None;
+        }
         let mut pool = lock(&self.pool).ok()?;
         let borrowing = share.0.load(Ordering::Relaxed) >= CONNECTION_LARGE_BUFFERS;
         let kept = if borrowing {
@@ -120,9 +154,13 @@ impl Buffers {
         lock(&self.pool).map_or(0, |pool| pool.lent.bytes())
     }
 
-    /// Whether the export has lent its byte limit: its readers stop reading.
+    /// Whether the export has lent its byte limit, or all the machine lends
+    /// it: its readers stop reading.
     pub(crate) fn exhausted(&self) -> bool {
-        lock(&self.pool).is_ok_and(|pool| pool.lent.bytes() >= EXPORT_BUFFER_BYTES)
+        let Ok((lent, held)) = lock(&self.pool).map(|p| (p.lent.bytes(), p.held_bytes())) else {
+            return false;
+        };
+        lent >= EXPORT_BUFFER_BYTES || !self.room(held.saturating_add(BUFFER))
     }
 
     /// Take a buffer back, keeping it if it kept its size and the pool is not
@@ -140,15 +178,17 @@ impl Buffers {
             BUFFER
         };
         // One that grew past its size is freed: nothing larger is ever kept.
-        if bytes.capacity() > size || pool.free_bytes().saturating_add(size) > EXPORT_BUFFER_BYTES {
-            return;
+        if bytes.capacity() <= size && pool.free_bytes().saturating_add(size) <= SPARE_BYTES {
+            bytes.clear();
+            if large.is_some() {
+                pool.large.push(bytes);
+            } else {
+                pool.small.push(bytes);
+            }
         }
-        bytes.clear();
-        if large.is_some() {
-            pool.large.push(bytes);
-        } else {
-            pool.small.push(bytes);
-        }
+        let held = pool.held_bytes();
+        drop(pool);
+        self.room(held);
     }
 }
 

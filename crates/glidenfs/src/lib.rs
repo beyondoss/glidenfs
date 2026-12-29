@@ -30,6 +30,7 @@
 // The codec and status codes both ends share, under the names modules use.
 use glidenfs_wire::{status, xdr};
 
+mod account;
 mod add;
 mod admission;
 mod budget;

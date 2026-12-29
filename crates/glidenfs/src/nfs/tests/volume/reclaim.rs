@@ -403,7 +403,7 @@ pub(super) fn started(disk: &Ext4, change: impl FnOnce(&mut Policy)) -> Result<F
         security: b"scope",
         members: &members,
     };
-    let export = Export::new(volume, Export::replay_bytes(1), start)?;
+    let export = Export::new(volume, crate::export::REPLAY_BYTES, start)?;
     // No root of its own: what it serves outlives it, for the next start.
     Ok(Fixture {
         root: PathBuf::new(),

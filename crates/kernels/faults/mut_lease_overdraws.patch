@@ -1,0 +1,13 @@
+verus: refused
+tests: a_volume_within_its_floor_is_never_refused_and_none_overdraws
+--- a/crates/kernels/src/budget.rs
++++ b/crates/kernels/src/budget.rs
+@@ -76,7 +76,7 @@
+         (want <= held && floor <= held && held <= ceiling) ==> now <= held && now >= want,
+ {
+     let asked = if want <= floor { floor } else if want <= ceiling { want } else { ceiling };
+-    if asked <= held || asked - held <= free { asked } else { held }
++    asked
+ }
+ 
+ /// The fore slots every session is left room for (§18.36.3 lets the server

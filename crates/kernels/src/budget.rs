@@ -48,6 +48,37 @@ pub proof fn a_returned_unit_serves_a_holder_of_nothing(ceiling: nat, free: nat,
 {
 }
 
+/// What a volume holds of a machine pool after it asks for `want`, holding
+/// `held`, with `free` units of the pool unheld. A volume's `floor` is
+/// reserved for it from `ADD` (its first lease), and above the floor it draws
+/// on what is free. All or nothing: what the pool cannot give leaves it where
+/// it was.
+pub open spec fn target(want: nat, floor: nat, ceiling: nat) -> nat {
+    if want <= floor { floor } else if want <= ceiling { want } else { ceiling }
+}
+
+pub fn lease(held: usize, want: usize, floor: usize, ceiling: usize, free: usize) -> (now: usize)
+    requires floor <= ceiling,
+    ensures
+        // Never more than the pool has left.
+        now <= held || now - held <= free,
+        // Never past the ceiling.
+        now <= held || now <= ceiling,
+        // Granted, or left as it was: what is in use is never taken.
+        now == target(want as nat, floor as nat, ceiling as nat) || now == held,
+        // Liveness: what the pool can give is given.
+        target(want as nat, floor as nat, ceiling as nat) <= held + free
+            ==> now == target(want as nat, floor as nat, ceiling as nat),
+        // Liveness: a volume that has its floor is never refused within it,
+        // whatever every other volume holds.
+        (held >= floor && want <= floor) ==> now == floor,
+        // Giving back never fails.
+        (want <= held && floor <= held && held <= ceiling) ==> now <= held && now >= want,
+{
+    let asked = if want <= floor { floor } else if want <= ceiling { want } else { ceiling };
+    if asked <= held || asked - held <= free { asked } else { held }
+}
+
 /// The fore slots every session is left room for (§18.36.3 lets the server
 /// grant fewer than asked, never more).
 pub const ASSURED_SLOTS: u32 = 16;

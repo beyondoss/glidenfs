@@ -103,3 +103,6 @@ owner_check_not_looked
 owner_removed_not_skipped
 bare_handle_by_inode_alone
 bare_handle_private_opened
+mut_growth_ignores_the_pool
+mut_overdue_stop_waits
+mut_new_launcher_not_told

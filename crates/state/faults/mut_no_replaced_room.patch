@@ -2,10 +2,10 @@ model: reboot-full
 unreached: reaches: reboot replaced the old client
 --- a/crates/state/src/session/create.rs
 +++ b/crates/state/src/session/create.rs
-@@ -202,7 +202,9 @@
-         // A restarted client's new session takes the room of the old one's.
+@@ -258,7 +258,9 @@
          // They go before the record is written, not after: the write can only
          // succeed or leave the disk unknown, and that fences the export.
+         let mut freed = false;
 -        if let Some(old) = replaces {
 +        if let Some(old) = replaces
 +            && false

@@ -1,0 +1,16 @@
+verus: refused
+tests: the_model_holds_and_every_stop_ends
+--- a/crates/kernels/src/tenancy.rs
++++ b/crates/kernels/src/tenancy.rs
+@@ -293,9 +293,9 @@
+             Action::Finished { end: End::Failed }
+         },
+         (Phase::Stopping, Event::Overdue) => {
+-            n.phase = Phase::Stopped { end: End::Failed };
++            n.phase = Phase::Stopped { end: End::Clean };
+             n.stop_asked = false;
+-            Action::Finished { end: End::Failed }
++            Action::Finished { end: End::Clean }
+         },
+         (Phase::Down, Event::Stop) => {
+             n.phase = Phase::Stopped { end: End::Down };

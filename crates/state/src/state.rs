@@ -100,12 +100,37 @@ impl Limits {
     }
 }
 
+/// Memory one entry of a table takes beside the bytes it is charged: its
+/// places in the tables and their indexes, rounded up.
+const ENTRY_BYTES: usize = 1024;
+
+/// What the server's machine pools let an export take more of now. Without
+/// room nothing new is made, and what only gives back (CLOSE, LOCKU,
+/// DESTROY_SESSION, expiry) goes on as ever.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Growth {
+    /// Client records, sessions, stateids, ranges and handles.
+    pub memory: bool,
+    /// Handles, each of which pins a descriptor.
+    pub handles: bool,
+}
+
+impl Default for Growth {
+    fn default() -> Self {
+        Self {
+            memory: true,
+            handles: true,
+        }
+    }
+}
+
 /// All shared protocol state of one export. Every field is private to the
 /// crate. Each public method is one atomic step: it takes data, runs nothing,
 /// and says what the caller has to do.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct State<T: Types> {
     pub(crate) limits: Limits,
+    pub(crate) growth: Growth,
     pub(crate) clients: Bounded<ClientId, Client<T>>,
     pub(crate) sessions: Bounded<SessionId, Session<T>>,
     pub(crate) requests: Bounded<Key, Request<T>>,
@@ -190,6 +215,7 @@ impl<T: Types> State<T> {
             .saturating_add(limits.bare);
         Self {
             limits,
+            growth: Growth::default(),
             clients: Bounded::new(limits.clients),
             sessions: Bounded::new(limits.sessions),
             requests: Bounded::new(Limit {
@@ -214,6 +240,34 @@ impl<T: Types> State<T> {
             #[cfg(test)]
             spun: false,
         }
+    }
+
+    /// The bytes the tables hold, as the server's memory pool counts them.
+    pub fn footprint(&self) -> usize {
+        let entries = self
+            .clients
+            .len()
+            .saturating_add(self.sessions.len())
+            .saturating_add(self.states.len())
+            .saturating_add(self.ranges.len())
+            .saturating_add(self.nodes.len());
+        self.clients
+            .bytes()
+            .saturating_add(self.sessions.bytes())
+            .saturating_add(self.states.bytes())
+            .saturating_add(self.ranges.bytes())
+            .saturating_add(self.nodes.bytes())
+            .saturating_add(entries.saturating_mul(ENTRY_BYTES))
+    }
+
+    /// Resident handles, each with a descriptor.
+    pub fn handles(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// What the next steps may add.
+    pub fn set_growth(&mut self, growth: Growth) {
+        self.growth = growth;
     }
 
     /// Run one step, then move everything it woke.

@@ -3,7 +3,7 @@
 //! folder until a name in the folder is moved or taken away, or the grant
 //! ends: nobody else can change the folder meanwhile, and both drop it.
 use super::Ownership;
-use crate::{core::ObjectId, sync::lock, volume::data::Descriptor, xdr::Result};
+use crate::{account::Data, core::ObjectId, sync::lock, volume::data::Descriptor, xdr::Result};
 use glidenfs_kernels::ownership::{GrantId, OwnerId, server::Grant};
 use std::{collections::HashMap, sync::Arc};
 
@@ -12,7 +12,7 @@ const KEPT: usize = 64;
 
 struct Of {
     grant: GrantId,
-    pins: HashMap<ObjectId, Arc<Descriptor>>,
+    pins: HashMap<ObjectId, (Arc<Descriptor>, Option<Data>)>,
 }
 
 #[derive(Default)]
@@ -28,7 +28,13 @@ impl Kept {
         });
     }
 
-    fn keep(&mut self, owner: OwnerId, grant: GrantId, id: ObjectId, pin: Arc<Descriptor>) {
+    fn keep(
+        &mut self,
+        owner: OwnerId,
+        grant: GrantId,
+        id: ObjectId,
+        pin: (Arc<Descriptor>, Option<Data>),
+    ) {
         let of = self.0.entry(owner).or_insert_with(|| Of {
             grant,
             pins: HashMap::new(),
@@ -52,10 +58,11 @@ impl Ownership {
     ) -> Result<Option<Arc<Descriptor>>> {
         let table = lock(&self.table)?;
         let of = table.kept.0.get(&owner).filter(|of| of.grant == grant);
-        Ok(of.and_then(|of| of.pins.get(&id).map(Arc::clone)))
+        Ok(of.and_then(|of| of.pins.get(&id).map(|(pin, _)| Arc::clone(pin))))
     }
 
-    /// Keep `pin`, found under `grant`, if the grant still stands.
+    /// Keep `pin`, found under `grant`, if the grant still stands and the
+    /// volume has a descriptor for it: what is not kept is looked up again.
     pub(crate) fn keep(
         &self,
         owner: OwnerId,
@@ -63,6 +70,9 @@ impl Ownership {
         id: ObjectId,
         pin: &Arc<Descriptor>,
     ) -> Result<()> {
+        let Some(charge) = self.charge() else {
+            return Ok(());
+        };
         let mut table = lock(&self.table)?;
         let stands = table
             .server
@@ -70,7 +80,7 @@ impl Ownership {
             .iter()
             .any(|g| g.number == grant && g.owner == owner);
         if stands {
-            table.kept.keep(owner, grant, id, Arc::clone(pin));
+            table.kept.keep(owner, grant, id, (Arc::clone(pin), charge));
         }
         Ok(())
     }

@@ -276,20 +276,28 @@ impl<T: Types> State<T> {
         who: &Principal,
     ) -> Result<(), Status> {
         let bytes = size_of::<Node<T>>();
-        if self.nodes.charge(who, bytes).is_ok() {
+        let grows = self.growth.memory && self.growth.handles;
+        if grows && self.nodes.charge(who, bytes).is_ok() {
             return Ok(());
         }
         // One that cannot go moves behind the rest, so the next search does
         // not pass it again.
+        let mut freed = false;
         for _ in 0..self.idle.len() {
             let Some((_, &oldest)) = self.idle.first_key_value() else {
                 break;
             };
             if self.evictable(oldest) {
                 self.drop_node(out, oldest);
+                freed = true;
                 break;
             }
             self.touch(oldest);
+        }
+        // Without room to grow, one takes only the place another left, and
+        // the retry that DELAY asks for ends when the machine has room.
+        if !grows && !freed {
+            return Err(Status::Delay);
         }
         let full = Status::ServerFault;
         match self.nodes.charge(who, bytes) {

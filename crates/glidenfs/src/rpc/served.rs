@@ -74,9 +74,10 @@ impl Volume {
         export: Arc<Export>,
         fenced: Box<dyn Fn() + Send + Sync>,
     ) -> Arc<Self> {
+        let account = Arc::clone(export.volume.account());
         let volume = Arc::new(Self {
             export,
-            buffers: Arc::default(),
+            buffers: Arc::new(Buffers::charged(account)),
             event_loop,
             gate: Ranked::new(
                 Rank::Leaf,

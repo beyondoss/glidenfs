@@ -186,9 +186,10 @@ impl Loop {
         Ok(listening)
     }
 
-    /// End every thread once it has finished what it took. Close the volumes
-    /// first: what is still open is dropped as it is.
-    pub(crate) fn shutdown(&self) {
+    /// End every thread once it has finished what it took, waiting at most
+    /// `limit`. Close the volumes first: what is still open is dropped as it
+    /// is, unless a thread is still at work on it.
+    pub(crate) fn shutdown(&self, limit: Duration) {
         self.quit.store(true, Ordering::Release);
         // Fails only on a full counter, which already wakes.
         rustix::io::write(&self.quit_now, &1u64.to_ne_bytes()).ok();
@@ -201,9 +202,17 @@ impl Loop {
         {
             crate::report::joined("timer", timer.join()).ok();
         }
+        let by = after(Instant::now(), limit);
         let mut held = lock_io(&self.live).ok();
         while let Some(live) = held.take().filter(|live| **live != 0) {
-            held = live.wait_timeout(&self.ended, TICK).map(|woken| woken.0);
+            let left = by.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                report(format_args!("event loop: {} threads did not end", *live));
+                return;
+            }
+            held = live
+                .wait_timeout(&self.ended, left.min(TICK))
+                .map(|woken| woken.0);
         }
         if let Ok(mut entries) = lock_io(&self.entries) {
             let dropped = std::mem::take(&mut *entries);
