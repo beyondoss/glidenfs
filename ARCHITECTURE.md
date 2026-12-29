@@ -19,7 +19,7 @@ restart.
 ### Starting it
 
 ```text
-glidenfs --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners]
+glidenfs [--handoff-from SOCKET.handoff] --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners]
 ```
 
 The server starts as root and, before anyone can connect, gives up all it does
@@ -53,6 +53,43 @@ table: the server sees only that its root's owner is inside the window.
 A fixture build (never released) runs without `--ids`, unconfined, and also
 takes `ADD ... direct` and `ADDRESS PORT ROOT GRANT` groups on its command line:
 the tests use it without root.
+
+### Handing over to a new server
+
+A new binary takes over from the running one, and no client can tell: it is the
+same instance going on, so there is no grace period, no `NFS4ERR_BADSESSION`
+and nothing resent. Start it with the running server's command line and
+`--handoff-from SOCKET.handoff` in front, where `SOCKET` is the control socket
+(mode 0600, root or the server's own user). It confines itself as at any start.
+
+What moves, by `SCM_RIGHTS` and one memfd: the listeners, the control socket
+and its clients, each volume's two mounts and the descriptor that holds its
+tree lock (the lock is never let go), every connection with the part of a
+record it had read and the replies not yet sent, every descriptor State holds
+(with what it has been told of writeback errors), and State itself: clients,
+sessions, slots with their cached replies, opens, locks, the callback paths,
+the write verifier and the clock. Lease time does not pass while the server is
+stopped.
+
+Exactly one server serves at any moment.
+[`handover`](crates/kernels/src/handover.rs) decides it, and its
+[model](crates/kernels/tests/handover.rs) crashes either side at every step:
+
+1. The old server stops every connection between two records and waits for
+   what runs. If it does not end within 5 s, the handover is abandoned.
+2. It sends what it holds. The successor takes it up with nothing read,
+   accepted or ticked, and says it is ready.
+3. The old server says the commit and exits at once, running no destructor.
+   Only then does the successor serve. If the old server dies once the
+   successor holds everything, the successor sees its process end and serves.
+
+Any failure before the commit leaves the old server serving with everything,
+and it says `handover ABORTED` with the reason. It refuses a successor started
+with another command line or carrying another layout (`VERSION` in
+`server/takeover.rs`), while a volume is opening or closing, during a grace
+period, and with `--owners`: folders lent to owners are not handed over yet, so
+such a server is upgraded by a restart. The successor logs how long the old
+server had been stopped.
 
 ### A volume
 

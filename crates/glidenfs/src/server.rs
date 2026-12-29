@@ -12,6 +12,7 @@ mod instance;
 pub(crate) mod owned;
 pub(crate) mod protocol;
 mod setup;
+mod takeover;
 mod volumes;
 
 use crate::rpc;
@@ -111,6 +112,11 @@ pub(crate) fn expire_leases(export: Option<&crate::export::Export>) {
 /// side by side. `args` is `--control SOCKET --ids BASE[:COUNT] [--memory
 /// MIB]` and the server's flags. `READY` on stdout says that the socket takes commands.
 pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
+    // `--handoff-from SOCKET`: take over from the server that serves there.
+    let (from, args) = match args {
+        [flag, socket, rest @ ..] if flag == "--handoff-from" => (Some(socket), rest),
+        _ => (None, args),
+    };
     let [control, socket, rest @ ..] = args else {
         return Err(usage());
     };
@@ -142,15 +148,40 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     rustix::thread::disable_transparent_huge_pages(true)?;
     // In this order: the socket's path and the limit are the host's, the root
     // and the capabilities go, and only then can anyone connect.
-    let bound = control::bind(Path::new(socket))?;
+    let successor = from
+        .map(|from| takeover::connect(Path::new(from), args))
+        .transpose()?;
+    let bound = match successor {
+        Some(_) => None,
+        None => {
+            let bound = control::bind(Path::new(socket))?;
+            Some((bound, takeover::door(Path::new(socket), args)?))
+        }
+    };
     let signalled = termination()?;
     let plan = crate::descriptors::plan()?;
     if let Some(window) = window {
         confine::isolate()?;
         confine::confine(window)?;
     }
-    let control = bound.listen()?;
-    let serving = Serving::new(flags, window, &plan, memory)?;
+    let (control, serving) = match (bound, successor) {
+        (Some((bound, door)), _) => {
+            let control = bound.listen()?;
+            let mut serving = Serving::new(flags, window, &plan, memory)?;
+            serving.door = Some(door);
+            (control, serving)
+        }
+        (None, Some(successor)) => {
+            let offered = successor.ask()?;
+            let mut serving = Serving::new(flags, window, &plan, memory)?;
+            // Nothing is read, accepted or ticked before the commit.
+            serving.event_loop.pause();
+            let control = takeover::take(&mut serving, offered, args);
+            serving.event_loop.resume();
+            (control, serving)
+        }
+        (None, None) => return Err(usage()),
+    };
     say(format_args!("READY"))?;
     serving.run(stop, Some(control), Some(signalled))
 }
@@ -186,6 +217,8 @@ struct Serving {
     done: mpsc::Receiver<Done>,
     woken: PipeReader,
     event_loop: Arc<rpc::Loop>,
+    /// Where a successor asks for everything.
+    door: Option<takeover::Door>,
     /// A fixture's server: it says `READY` when every volume serves, and ends
     /// when one cannot.
     #[cfg(any(test, feature = "fixture"))]
@@ -213,6 +246,7 @@ impl Serving {
             done,
             woken,
             event_loop,
+            door: None,
             #[cfg(any(test, feature = "fixture"))]
             fixture: false,
         })
@@ -283,9 +317,16 @@ impl Serving {
         control: Option<&mut control::Control>,
         signalled: Option<&OwnedFd>,
     ) -> io::Result<()> {
+        // The door is polled after the other descriptors of its own.
+        let door = self
+            .door
+            .as_ref()
+            .map(|_| usize::from(signalled.is_some()).saturating_add(1));
+        let asked;
         let ready: Vec<control::Source> = {
             let own = std::iter::once(self.woken.as_fd())
                 .chain(signalled.map(AsFd::as_fd))
+                .chain(self.door.as_ref().map(takeover::Door::descriptor))
                 .map(|fd| (None, fd, PollFlags::IN));
             let theirs = control
                 .iter()
@@ -300,6 +341,9 @@ impl Serving {
                 Err(rustix::io::Errno::INTR) => return Ok(()),
                 Err(e) => return Err(e.into()),
             }
+            asked = door
+                .and_then(|at| fds.get(at))
+                .is_some_and(|fd| !fd.revents().is_empty());
             // Room to write alone is taken by the flush at the top of the loop.
             let to_read = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
             sources
@@ -327,6 +371,9 @@ impl Serving {
                 }
                 control::Source::Listener => control.accept(&self.volumes.now()),
             }
+        }
+        if asked {
+            takeover::give(self, control);
         }
         Ok(())
     }

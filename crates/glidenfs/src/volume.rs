@@ -117,7 +117,9 @@ mod shared;
 mod state_gaps;
 mod stateid;
 mod storage;
+mod takeover;
 pub(crate) use storage::{HOST, require_durable};
+pub(crate) use takeover::{CarriedDescriptor, CarriedShared, CarriedVolume};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -321,7 +323,7 @@ impl Volume {
             Some(root) if persistent => Some(File::open(root)?),
             _ => None,
         };
-        Self::from_root(File::open(path)?, private, exports, Shares::solo())
+        Self::from_root(File::open(path)?, private, exports, Shares::solo(), None)
     }
     /// `private` is the directory of the server's own files; without one the
     /// export keeps no recovery state.
@@ -330,6 +332,7 @@ impl Volume {
         private: Option<File>,
         exports: usize,
         shares: Shares,
+        inherited: Option<&CarriedVolume>,
     ) -> io::Result<Self> {
         let metadata = file.metadata()?;
         let max_file_size = attrs::max_file_size(&file)?;
@@ -343,13 +346,24 @@ impl Volume {
         let (root_id, identity_key) = match &recovery {
             Some(index) => (index.root, index.key),
             None => {
-                let identity_key = random()?;
+                let identity_key = match inherited {
+                    Some(from) => from.identity_key,
+                    None => random()?,
+                };
                 // Fails before READY if the file system has no handles.
                 (object::of(&identity_key, &file)?, identity_key)
             }
         };
         let pseudo = object::pseudo(&identity_key)?;
-        let (verifier, change_seed) = instance_epoch(recovery.as_ref())?;
+        // A successor is the same instance: it reserves no epoch and draws
+        // nothing a client can see.
+        let (verifier, change_seed, boot, epoch) = match inherited {
+            Some(from) => (from.verifier, from.change_seed, from.boot, from.epoch),
+            None => {
+                let (verifier, change_seed) = instance_epoch(recovery.as_ref())?;
+                (verifier, change_seed, random()?, 0)
+            }
+        };
         let root = Root {
             id: root_id,
             key,
@@ -371,8 +385,8 @@ impl Volume {
             account: shares.account,
             records: None,
             pseudo,
-            boot: random()?,
-            epoch: 0,
+            boot,
+            epoch,
             outside: crate::report::Counter::new(),
             bare_stale: crate::report::Counter::new(),
             errors: errors::Unexpected::default(),

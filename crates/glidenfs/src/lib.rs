@@ -75,7 +75,9 @@ pub fn run(
         Some((first, rest)) if first == "add" => add::run(rest),
         // A fixture's server also takes its volumes on the command line.
         #[cfg(feature = "fixture")]
-        Some((first, _)) if first != "--control" => serve_until(args, stop),
+        Some((first, _)) if first != "--control" && first != "--handoff-from" => {
+            serve_until(args, stop)
+        }
         _ => server::run(args, stop),
     }
 }

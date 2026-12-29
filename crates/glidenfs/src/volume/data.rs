@@ -11,12 +11,12 @@ pub(super) struct Slots {
     free: Arc<AtomicUsize>,
     limit: usize,
     account: Arc<Account>,
-    shared: Ranked<HashMap<(Key, u32), Weak<Descriptor>>>,
+    pub(super) shared: Ranked<HashMap<(Key, u32), Weak<Descriptor>>>,
     refused: crate::report::Counter,
 }
 
 /// One of the volume's slots and one of the machine's descriptors.
-struct Slot(Arc<AtomicUsize>, Arc<Account>);
+pub(super) struct Slot(Arc<AtomicUsize>, Arc<Account>);
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Relaxed);
@@ -25,7 +25,7 @@ impl Drop for Slot {
 }
 
 /// What a descriptor is charged to. A pin is bounded by State's handle table.
-enum Charge {
+pub(super) enum Charge {
     Pin,
     Open(#[allow(dead_code, reason = "held for its Drop")] Slot),
     Witness(#[allow(dead_code, reason = "held for its Drop")] crate::pool::Permit),
@@ -73,6 +73,24 @@ impl Descriptor {
 }
 
 impl Descriptor {
+    pub(super) fn charge(&self) -> &Charge {
+        &self._charge
+    }
+
+    pub(super) fn adopted(
+        file: File,
+        made_read_only: bool,
+        approvals: Approvals,
+        charge: Charge,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            file,
+            made_read_only,
+            approved: Ranked::new(Rank::Leaf, approvals),
+            _charge: charge,
+        })
+    }
+
     pub(crate) fn made_read_only(&self) -> bool {
         self.made_read_only
     }
@@ -96,6 +114,25 @@ impl Slots {
         }
     }
 
+    /// One slot and one of the machine's descriptors, for an open.
+    pub(super) fn charge(&self) -> Result<Charge> {
+        self.free
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .map_err(|left| {
+                self.refused
+                    .bump("fd_budget_refused", &format_args!("{left} slots free"));
+                DELAY
+            })?;
+        if !self.account.take_data() {
+            self.free.fetch_add(1, Ordering::Relaxed);
+            return Err(DELAY);
+        }
+        Ok(Charge::Open(Slot(
+            self.free.clone(),
+            Arc::clone(&self.account),
+        )))
+    }
+
     /// The descriptor of `key` with `access` that an open holds, or `file`
     /// charged to a free slot. Even a shared one is asked for with a fresh,
     /// authorized open of that access.
@@ -115,23 +152,8 @@ impl Slots {
         if let Some(held) = shared.get(&(key, access)).and_then(Weak::upgrade) {
             return Ok(held);
         }
-        self.free
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .map_err(|left| {
-                self.refused
-                    .bump("fd_budget_refused", &format_args!("{left} slots free"));
-                DELAY
-            })?;
-        if !self.account.take_data() {
-            self.free.fetch_add(1, Ordering::Relaxed);
-            return Err(DELAY);
-        }
-        let descriptor = Arc::new(Descriptor {
-            file,
-            made_read_only,
-            approved: Ranked::new(Rank::Leaf, Approvals::default()),
-            _charge: Charge::Open(Slot(self.free.clone(), Arc::clone(&self.account))),
-        });
+        let descriptor =
+            Descriptor::adopted(file, made_read_only, Approvals::default(), self.charge()?);
         // Closed descriptors leave their entries: at most `limit` are live.
         if shared.len() >= self.limit {
             shared.retain(|_, held| held.strong_count() > 0);

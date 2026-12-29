@@ -26,6 +26,7 @@ pub(super) enum Step {
     Done,
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum State {
     /// Reading a fragment's mark, `have` bytes of it here.
     Mark { bytes: [u8; 4], have: usize },
@@ -35,6 +36,7 @@ enum State {
     Body { at: usize, last: bool },
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct Assembler {
     state: State,
     fragments: usize,
@@ -58,6 +60,11 @@ impl Assembler {
                 MAX_RECORD
             },
         }
+    }
+
+    /// Whether a record of `length` bytes was being read into a large buffer.
+    pub(super) fn wants_large_buffer(&self, length: usize) -> bool {
+        length > SMALL_RECORD
     }
 
     /// Where the next bytes of the stream go. Empty only when the record is

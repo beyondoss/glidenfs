@@ -50,6 +50,27 @@ pub(crate) fn test_principal() -> Principal {
     Principal::Peer(0)
 }
 
+/// One connection's associations, as the next instance takes them up.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CarriedBindings {
+    conn: u64,
+    fore: Vec<SessionId>,
+    back: callback::CarriedLinks,
+}
+
+/// The connection names given out; the next instance goes on from here.
+static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+
+/// The next connection name.
+pub(crate) fn next_conn() -> u64 {
+    NEXT_CONN.load(Ordering::Relaxed)
+}
+
+/// Give out no name below `next`.
+pub(crate) fn name_conns_from(next: u64) {
+    NEXT_CONN.fetch_max(next, Ordering::Relaxed);
+}
+
 /// What one connection is associated with.
 #[cfg_attr(not(test), derive(Default))]
 pub(crate) struct Bindings {
@@ -86,9 +107,8 @@ impl Default for Bindings {
 
 impl Bindings {
     pub(crate) fn conn(&mut self) -> Conn {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         if self.conn == 0 {
-            self.conn = NEXT.fetch_add(1, Ordering::Relaxed);
+            self.conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
         }
         Conn(self.conn)
     }
@@ -96,6 +116,30 @@ impl Bindings {
     /// The connection's name, if it ever had one.
     pub(crate) fn named(&self) -> Option<Conn> {
         (self.conn != 0).then_some(Conn(self.conn))
+    }
+
+    /// An owner's connection carries what no successor takes up yet.
+    pub(crate) fn carry(&self) -> std::io::Result<CarriedBindings> {
+        if self.owner.is_some() || self.owner_calls {
+            return Err(std::io::Error::other(
+                "an owner of a lent folder is connected",
+            ));
+        }
+        Ok(CarriedBindings {
+            conn: self.conn,
+            fore: self.fore.clone(),
+            back: self.back.carry(),
+        })
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        carried: CarriedBindings,
+        export: &Export,
+    ) -> std::io::Result<()> {
+        self.conn = carried.conn;
+        self.fore = carried.fore;
+        self.back.restore(carried.back, &export.core.backchannels)
     }
 
     pub(crate) fn attach(&mut self, session: SessionId) {

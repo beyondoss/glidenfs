@@ -5,9 +5,9 @@ use super::{
     access::{Access, attested, tenant_path},
     usage,
 };
-use crate::export::{Export, Start};
-use crate::volume::{Token, VolumeRoot};
-use std::{ffi::OsString, io, net::Ipv4Addr, path::Path, sync::Arc};
+use crate::export::{CarriedExport, Export, Start};
+use crate::volume::{CarriedDescriptor, Token, Volume, VolumeRoot};
+use std::{ffi::OsString, io, net::Ipv4Addr, os::fd::OwnedFd, path::Path, sync::Arc};
 
 /// One `ADDRESS PORT VOLUME_ROOT GRANT` group that has passed every check the
 /// words alone allow.
@@ -130,6 +130,47 @@ impl Flags {
         };
         Ok((flags, args))
     }
+}
+
+/// An export whose instance goes on in this process, from what its
+/// predecessor carried: `tree` holds the volume's lock already.
+pub(super) fn adopt(
+    flags: &Flags,
+    root: VolumeRoot,
+    tree: OwnedFd,
+    shares: crate::volume::Shares,
+    carried: CarriedExport,
+    descriptors: Vec<(OwnedFd, CarriedDescriptor)>,
+) -> io::Result<(Arc<Export>, Option<[u8; 18]>)> {
+    let mut volume =
+        Volume::adopt_instance(tree, &root.private, flags.recovery, shares, &carried.volume)?;
+    if let Some(owned) = root.owned {
+        volume.serve_as(owned);
+    }
+    let security = "None";
+    let owner = if flags.recovery {
+        Some(volume.adopt_records(security.as_bytes())?)
+    } else {
+        None
+    };
+    let records = volume.take_records();
+    let descriptors = descriptors
+        .into_iter()
+        .map(|(file, held)| volume.adopt_descriptor(file, held))
+        .collect::<io::Result<Vec<_>>>()?;
+    volume
+        .adopt_shared(&carried.shared, &descriptors)
+        .map_err(|status| io::Error::other(format!("shared descriptors: {}", status.0)))?;
+    let kept = owner.unwrap_or(carried.owner);
+    let export = Export::adopted(
+        volume,
+        records,
+        kept,
+        security.as_bytes(),
+        carried,
+        &descriptors,
+    )?;
+    Ok((Arc::new(export), owner))
 }
 
 /// What one instance of a volume is opened with.

@@ -36,6 +36,15 @@ impl Writeback {
     }
 
     /// A place for one more witness; none makes the write stable.
+    pub(in crate::volume) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// A flush failed before this process: nothing is committed after it.
+    pub(in crate::volume) fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
     pub(in crate::volume) fn permit(&self) -> Option<Permit> {
         self.share.acquire()
     }

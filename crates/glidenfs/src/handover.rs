@@ -1,5 +1,6 @@
 //! Descriptors passed over a Unix socket (`SCM_RIGHTS`): `glidenfs add` sends a
-//! volume's mounts to the server, and a launcher its listener.
+//! volume's mounts to the server, a launcher its listener, and a server
+//! everything it holds to its successor.
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -10,8 +11,8 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
-/// The most descriptors one message carries: the two mounts of an `ADD`.
-pub(crate) const MOST: usize = 2;
+/// The most descriptors one message carries: the kernel takes 253.
+pub(crate) const MOST: usize = 250;
 
 /// One message: `payload` with `fds`.
 pub(crate) fn send(socket: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {

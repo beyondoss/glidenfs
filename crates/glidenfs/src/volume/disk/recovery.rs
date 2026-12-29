@@ -82,7 +82,7 @@ impl Volume {
             snapshot::provision(private)?;
             resume::provision(private)?;
             let private = Some(private.try_clone()?);
-            return held(Self::from_root(tree, private, exports, shares));
+            return held(Self::from_root(tree, private, exports, shares, None));
         }
         // Ephemeral storage (random identity, nothing persisted) is a test
         // fixture. A production build has no way to construct it.
@@ -92,7 +92,7 @@ impl Volume {
             "ephemeral storage needs a fixture build; use recovery mode",
         ));
         #[cfg(feature = "fixture")]
-        held(Self::from_root(tree, None, exports, shares))
+        held(Self::from_root(tree, None, exports, shares, None))
     }
 
     /// Read the export's client records. `security` names the RPC flavors it
@@ -102,6 +102,16 @@ impl Volume {
     pub(crate) fn configure_recovery(&mut self, security: &[u8]) -> io::Result<[u8; 18]> {
         // Before anyone is served: a resent create finds nothing of its own.
         self.clear_staged();
+        self.load_records(security, None)
+    }
+
+    /// [`Self::configure_recovery`] without what a start does: with `epoch`,
+    /// the records are this instance's own, and the epoch file is not asked.
+    pub(in crate::volume) fn load_records(
+        &mut self,
+        security: &[u8],
+        epoch: Option<u64>,
+    ) -> io::Result<[u8; 18]> {
         let terms = resume::digest(&self.identity, security);
         let index = self.recovery.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let owner = derive(&index.key, b"glidenfs/owner/v1");
@@ -117,7 +127,10 @@ impl Volume {
         };
         let mut counted = 0;
         let records = records::Records::load(private, keys, |stamp| {
-            counted = epoch::bind(private, &index.key, &index.root, stamp)?;
+            counted = match epoch {
+                Some(epoch) => epoch,
+                None => epoch::bind(private, &index.key, &index.root, stamp)?,
+            };
             Ok(counted)
         })?;
         self.epoch = counted;

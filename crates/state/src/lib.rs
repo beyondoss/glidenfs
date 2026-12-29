@@ -30,6 +30,7 @@ extern crate alloc;
 extern crate std;
 
 mod bounded;
+mod carry;
 mod drive;
 mod files;
 mod holding;
@@ -54,6 +55,7 @@ mod types;
 pub use glidenfs_kernels::STAGED_PREFIX;
 
 pub use bounded::{Bounded, Full, Limit, Weigh};
+pub use carry::Carried;
 pub use drive::{Host, drive};
 pub use files::View;
 pub use image::{ClientImage, CreateImage, HeldImage, Image, Opened, Resumed, StateImage};

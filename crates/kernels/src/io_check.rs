@@ -135,6 +135,13 @@ impl Approvals {
         Approvals(Vec::new())
     }
 
+    /// The approvals held, oldest first: what a successor process is given.
+    pub fn list(&self) -> (r: &Vec<Approval>)
+        ensures r@ == self.held(),
+    {
+        &self.0
+    }
+
     /// [`io_check`] against every approval held: with none that still holds,
     /// only the owner is allowed without asking.
     pub fn check(&self, caller: &Credentials, access: Access, file: File) -> (check: Check)

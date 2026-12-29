@@ -22,7 +22,7 @@ pub(crate) enum Owner {
 pub struct Ticket(pub(crate) Owner);
 
 /// What kind of object a handle names.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ObjectKind {
     /// A regular file.
     File,

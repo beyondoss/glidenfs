@@ -21,8 +21,10 @@ use crate::{
     buffers::Buffer,
     limits::RECORD_DEADLINE,
     report::report,
+    session::CarriedBindings,
     sync::{Rank, Ranked, lock_io},
 };
+use glidenfs_kernels::admission::Principal;
 use rustix::event::epoll::EventFlags;
 use std::{
     any::Any,
@@ -139,6 +141,33 @@ pub(super) struct Conn {
     member: Member,
 }
 
+/// A record that had arrived in part.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CarriedPartial {
+    bytes: Vec<u8>,
+    assembler: Assembler,
+    wants_large: bool,
+}
+
+/// One connection between two records, as the next instance takes it up.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CarriedConn {
+    /// The attested peer.
+    peer: Option<u32>,
+    bindings: CarriedBindings,
+    /// Read from the socket and not yet part of a record.
+    unread: Vec<u8>,
+    partial: Option<CarriedPartial>,
+    held: Option<Vec<u8>>,
+    replies: stream::CarriedStream,
+}
+
+impl CarriedConn {
+    pub(crate) fn peer(&self) -> Option<Principal> {
+        self.peer.map(Principal::Peer)
+    }
+}
+
 /// What the loop does with a connection after its turn.
 enum Next {
     /// Wake it for more requests (`read`), and by `by` at the latest.
@@ -193,10 +222,7 @@ impl Conn {
         }))
     }
 
-    pub(super) fn attach(
-        &mut self,
-        principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
-    ) {
+    pub(super) fn attach(&mut self, principal: Option<Arc<Principal>>) {
         if let Ok(mut slot) = self.slot.lock()
             && let Some(state) = slot.state.as_mut()
         {
@@ -206,6 +232,98 @@ impl Conn {
 
     pub(super) fn socket(&self) -> &Socket {
         &self.socket
+    }
+
+    pub(super) fn shared_socket(&self) -> Arc<Socket> {
+        Arc::clone(&self.socket)
+    }
+
+    pub(super) fn of(&self, volume: &Arc<Volume>) -> bool {
+        Arc::ptr_eq(&self.member.volume, volume)
+    }
+
+    /// `None` for one a successor does not take: ending, or refused.
+    pub(super) fn carry(&self) -> io::Result<Option<CarriedConn>> {
+        let replies = self.replies.carry()?;
+        let slot = lock_io(&self.slot)?;
+        let Some(state) = slot.state.as_ref() else {
+            return Err(io::Error::other("a connection is not at rest"));
+        };
+        if state.ending.is_some() || state.role.denied || self.replies.failure().is_err() {
+            return Ok(None);
+        }
+        let peer = state.role.principal.as_deref().map(|p| match *p {
+            Principal::Peer(address) => address,
+        });
+        Ok(Some(CarriedConn {
+            peer,
+            bindings: state.role.bindings.carry()?,
+            unread: state
+                .inbox
+                .as_ref()
+                .map(|i| i.unread().to_vec())
+                .unwrap_or_default(),
+            partial: state.partial.as_ref().map(|p| CarriedPartial {
+                bytes: p.record.0.clone(),
+                assembler: p.assembler,
+                wants_large: p.wants_large,
+            }),
+            held: state.held.as_ref().map(|r| r.0.clone()),
+            replies,
+        }))
+    }
+
+    /// Put back what [`Conn::carry`] took, before the connection is armed.
+    pub(super) fn restore(&mut self, carried: CarriedConn) -> io::Result<()> {
+        let CarriedConn {
+            peer,
+            bindings,
+            unread,
+            partial,
+            held,
+            replies,
+        } = carried;
+        let buffers = Arc::clone(&self.member.volume.buffers);
+        let export = Arc::clone(&self.member.volume.export);
+        self.replies.restore(replies, &buffers)?;
+        let share = Arc::clone(self.replies.share());
+        // A record keeps the size of buffer it had.
+        let buffer = |bytes: &[u8], large: bool| -> io::Result<Buffer> {
+            let mut record = buffers.take();
+            if (large || bytes.len() > crate::limits::SMALL_RECORD) && !record.enlarge(&share) {
+                return Err(io::Error::other("no large buffer for a carried record"));
+            }
+            record.0.clear();
+            record.0.extend_from_slice(bytes);
+            Ok(record)
+        };
+        let mut slot = lock_io(&self.slot)?;
+        let Some(state) = slot.state.as_mut() else {
+            return Err(io::Error::other("a new connection has no state"));
+        };
+        state.role.principal = peer.map(|a| Arc::new(Principal::Peer(a)));
+        state.role.bindings.restore(bindings, &export)?;
+        if !unread.is_empty() {
+            let mut inbox = Inbox::new();
+            let to = inbox.bytes.get_mut(..unread.len());
+            let to = to.ok_or_else(|| io::Error::other("more unread than an inbox holds"))?;
+            #[allow(clippy::disallowed_methods, reason = "both are that long")]
+            to.copy_from_slice(&unread);
+            inbox.end = unread.len();
+            state.inbox = Some(inbox);
+        }
+        state.partial = partial
+            .map(|p| -> io::Result<Partial> {
+                Ok(Partial {
+                    record: buffer(&p.bytes, p.assembler.wants_large_buffer(p.bytes.len()))?,
+                    assembler: p.assembler,
+                    by: after(Instant::now(), RECORD_DEADLINE),
+                    wants_large: p.wants_large,
+                })
+            })
+            .transpose()?;
+        state.held = held.map(|bytes| buffer(&bytes, false)).transpose()?;
+        Ok(())
     }
 
     /// The connection was woken: by its socket (`writable`: it has room), or
@@ -445,6 +563,10 @@ impl Conn {
             if volume.closing() {
                 self.end(state, Ok(()));
                 continue;
+            }
+            // A record boundary: a successor takes it from here.
+            if volume.event_loop.paused() {
+                return self.wait(state, false);
             }
             let record = if let Some(record) = state.held.take() {
                 record

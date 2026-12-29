@@ -12,6 +12,5 @@ pub(crate) use client::Client;
 pub(crate) use record::Busy;
 pub(crate) use request::{Next, Request, Stage};
 pub(crate) use sequence::Session;
-#[cfg(test)]
-pub(crate) use sequence::Slot;
 pub use sequence::{Admission, Admitted, Arrival, Sequence, SessionView};
+pub(crate) use sequence::{Record, Slot};
