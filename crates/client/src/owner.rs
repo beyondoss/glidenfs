@@ -92,6 +92,8 @@ pub(crate) struct State {
     changes: u64,
     /// How many are in [`Owner::wait`]: nobody is signalled when none is.
     waiting: usize,
+    /// Rung at every change, under this lock: see [`Owner::on_change`].
+    bell: Option<Box<dyn Fn() + Send>>,
     /// Counts the events that may end a wait.
     ends: u64,
     serving: Serving,
@@ -148,6 +150,7 @@ impl Owner {
             by_id: BTreeMap::new(),
             swept: Position(0),
             waiting: 0,
+            bell: None,
             changes: 0,
             ends: 0,
             serving: Serving::default(),
@@ -360,6 +363,12 @@ impl Owner {
         lock(&self.state)
     }
 
+    /// Have `bell` rung at every change [`Owner::wait`] would wake for, in
+    /// place of an earlier one. It must not block or take the state.
+    pub(crate) fn on_change(&self, bell: impl Fn() + Send + 'static) {
+        self.state().bell = Some(Box::new(bell));
+    }
+
     /// Tell whoever waits in [`Owner::wait`] that something may be due.
     pub(crate) fn stir(&self, state: &mut State) {
         state.changes += 1;
@@ -367,6 +376,9 @@ impl Owner {
         // and lets go of it only as it sleeps, so none is missed.
         if state.waiting > 0 {
             self.changed.notify_all();
+        }
+        if let Some(bell) = &state.bell {
+            bell();
         }
     }
 
@@ -417,7 +429,8 @@ impl Owner {
         self.state().owned.due(clock)
     }
 
-    /// The count [`Owner::wait`] waits to move.
+    /// How many changes there have been, as [`Owner::wait`] counts them.
+    #[cfg(test)]
     pub(crate) fn changes(&self) -> u64 {
         self.state().changes
     }

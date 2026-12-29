@@ -5,7 +5,7 @@
 //! process still holds: the buffers must be a shared mapping.
 //!
 //! ```text
-//! header page(s) | a slot per reader, WAITING more | spare | parked entries
+//! header page(s) | a slot per running request, WAITING more | spare | parked entries
 //! ```
 //!
 //! # A request that waits is never refused
@@ -13,19 +13,25 @@
 //! The kernel limits only its background requests (writeback, readahead,
 //! RELEASE) with `max_background`; a `write`, an `O_DIRECT` write and a lock
 //! wait are one per blocked thread, with no limit. So a request that must wait
-//! and does not fit a parked entry stays where the kernel put it, and the
-//! [`Pool`] makes another buffer ready for the reader: nothing is copied, and
-//! what is in use is what the waiting programs asked to write. The slot region
-//! is sparse: an unused buffer has no memory. There are [`WAITING`] of them
-//! beyond the readers', one for every thread of a guest with the default
-//! `pid_max`. Past that, or with no memory to lock one, a reader stops reading
-//! until a wait ends. Nothing is refused, and it cannot deadlock: what a large
-//! request (WRITE, SYMLINK) waits for is ended by the server and by this
-//! client's own threads, never by a request still in the kernel's queue.
+//! and does not fit a parked entry stays where the kernel put it, and the next
+//! is read into another buffer: nothing is copied, and what is in use is what
+//! the waiting programs asked to write. The slot region is sparse: an unused
+//! buffer has no memory. There are [`WAITING`] of them beyond the running
+//! requests', one for every thread of a guest with the default `pid_max`. Past
+//! that, or with no memory to lock one, the mount is not read until a wait
+//! ends. Nothing is refused, and it cannot deadlock: what a large request
+//! (WRITE, SYMLINK) waits for is ended by the server and by this client's own
+//! threads, never by a request still in the kernel's queue.
 //!
-//! Only what the kernel copies into or out of is locked: a copy that meets a
-//! missing page while SIGKILL is pending fails the program's call with EIO.
-//! The parked area is only ever copied by this process.
+//! # What is locked
+//!
+//! Only what the kernel copies into or out of, and only while there is work: a
+//! copy that meets a missing page while SIGKILL is pending fails the program's
+//! call with EIO. A buffer is locked before the kernel reads into it, kept so
+//! while requests keep coming, and given back once it has gone unused
+//! ([`Pool::sweep`]): a mount with nothing to do has nothing locked. A request
+//! outlives the process whether locked or not, its pages being the file's. The
+//! parked area is only ever copied by this process.
 //!
 //! What makes the references sound: each buffer is a disjoint range of one
 //! mapping that is never unmapped, a [`Slot`] is the only handle to its range
@@ -43,12 +49,13 @@ use rustix::{
     mm::{Advice, MapFlags, ProtFlags},
 };
 use std::{
+    collections::HashSet,
     fs::File,
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     ptr::NonNull,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
 };
@@ -272,51 +279,59 @@ unsafe impl Send for Slot {}
 
 /// The file, mapped.
 pub(super) struct Memory {
-    /// Ready to be read into, one for each reader.
-    pub(super) free: Vec<Slot>,
+    /// To be read into.
+    pub(super) slots: Pool,
+    /// For requests that wait and are small.
+    pub(super) parked: Pool,
     /// Holding what a dead server did not answer.
     pub(super) held: Vec<Slot>,
-    /// Without memory, the lowest last, for when requests wait in place.
-    pub(super) reserve: Vec<Slot>,
-    pub(super) parked: Vec<Slot>,
+    /// Parked by a dead server.
+    pub(super) waited: Vec<Slot>,
     /// For answering a request that left its slot.
     pub(super) spare: Slot,
 }
 
-/// The slots by what a new server does with them.
-struct Sorted {
-    free: Vec<Slot>,
-    held: Vec<Slot>,
-    reserve: Vec<Slot>,
+/// Where the buffers of the mapping are.
+#[derive(Clone, Copy)]
+struct Places {
+    base: NonNull<u8>,
+    layout: Layout,
+    /// The word at [`REACHED`].
+    count: &'static AtomicU64,
 }
 
-impl Sorted {
-    /// `slots` with where each is, in order: `readers` of the free ones are
-    /// made ready, and what holds a request is made ready to be answered.
-    fn of(
-        file: &OwnedFd,
-        readers: usize,
-        slots: impl Iterator<Item = (usize, Slot)>,
-    ) -> io::Result<Self> {
-        let used = reached(file)?;
-        let (mut free, mut held, mut reserve) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, (at, mut slot)) in slots.enumerate() {
-            if i < used && request_at(file, at)?.is_some() {
-                slot.hold()?;
-                held.push(slot);
-            } else if free.len() < readers {
-                slot.ready()?;
-                free.push(slot);
-            } else {
-                reserve.push(slot);
-            }
+// SAFETY: an address in a mapping that is never removed; what is made from it
+// are `Slot`s, each handed out once.
+unsafe impl Send for Places {}
+
+impl Places {
+    fn buffer(self, index: usize, offset: usize, len: usize) -> Slot {
+        Slot {
+            // SAFETY: the callers' offsets are inside the mapping.
+            at: unsafe { self.base.add(offset) },
+            len,
+            // SAFETY: inside the header, which only holds atomics there; the
+            // mapping is never removed.
+            notes: unsafe { self.base.add(NOTES).cast::<Notes>().add(index).as_ref() },
+            loose: false,
+            reach: None,
+            pool: None,
         }
-        reserve.reverse();
-        Ok(Self {
-            free,
-            held,
-            reserve,
-        })
+    }
+
+    /// Loose until made ready.
+    fn slot(self, index: usize) -> Slot {
+        Slot {
+            loose: true,
+            reach: Some((self.count, index as u64 + 1)),
+            ..self.buffer(index, self.layout.slot_at(index), self.layout.slot)
+        }
+    }
+
+    /// Never locked.
+    fn entry(self, index: usize) -> Slot {
+        let at = self.layout.parked_at(index);
+        self.buffer(self.layout.slots + index, at, PARKED_SIZE)
     }
 }
 
@@ -344,44 +359,59 @@ pub(super) fn map(file: &OwnedFd, config: Config) -> io::Result<Memory> {
         )
     }?;
     let base = NonNull::new(base.cast::<u8>()).ok_or(io::ErrorKind::Other)?;
-    let buffer = |index: usize, offset: usize, len: usize| Slot {
-        // SAFETY: the callers' offsets are inside the mapping.
-        at: unsafe { base.add(offset) },
-        len,
-        // SAFETY: inside the header, which only holds atomics there; the
-        // mapping is never removed.
-        notes: unsafe { base.add(NOTES).cast::<Notes>().add(index).as_ref() },
-        loose: false,
-        reach: None,
-        pool: None,
-    };
     // SAFETY: an aligned word of the header that only holds this atomic; the
     // mapping is never removed.
     let count = unsafe { base.add(REACHED).cast::<AtomicU64>().as_ref() };
-    // A slot is loose until made ready; a parked entry is never locked.
-    let slot = |i: usize| Slot {
-        loose: true,
-        reach: Some((count, i as u64 + 1)),
-        ..buffer(i, layout.slot_at(i), layout.slot)
+    let places = Places {
+        base,
+        layout,
+        count,
     };
-    let entry = |i: usize| buffer(layout.slots + i, layout.parked_at(i), PARKED_SIZE);
-    let slots = (0..layout.slots).map(|i| (layout.slot_at(i), slot(i)));
-    let Sorted {
-        free,
-        held,
-        reserve,
-    } = Sorted::of(file, config.slots, slots)?;
+    let used = reached(file)?.min(layout.slots);
+    let (mut held, mut unused) = (Vec::new(), Vec::new());
+    for index in 0..used {
+        let mut slot = places.slot(index);
+        if request_at(file, layout.slot_at(index))?.is_some() {
+            slot.hold()?;
+            held.push(slot);
+        } else {
+            // What a dead server left of it goes.
+            slot.rest();
+            unused.push(slot);
+        }
+    }
+    let (mut waited, mut taken) = (Vec::new(), HashSet::new());
+    for index in 0..PARKED {
+        if request_at(file, layout.parked_at(index))?.is_some() {
+            waited.push(places.entry(index));
+            taken.insert(index);
+        }
+    }
     // Never holds a request, so its notes are nobody's.
     let mut spare = Slot {
         reach: None,
-        ..slot(layout.slots)
+        ..places.slot(layout.slots)
     };
-    spare.ready()?;
+    spare.rest();
+    let slots = Cold {
+        places,
+        parked: false,
+        returned: unused,
+        unmade: used..layout.slots,
+        taken: HashSet::new(),
+    };
+    let parked = Cold {
+        places,
+        parked: true,
+        returned: Vec::new(),
+        unmade: 0..PARKED,
+        taken,
+    };
     Ok(Memory {
-        free,
+        slots: Pool::new(slots),
+        parked: Pool::new(parked),
         held,
-        reserve,
-        parked: (0..PARKED).map(entry).collect(),
+        waited,
         spare,
     })
 }
@@ -437,8 +467,13 @@ impl Slot {
     }
 
     /// Ready for the kernel to copy a request into.
-    fn ready(&mut self) -> io::Result<()> {
+    pub(super) fn ready(&mut self) -> io::Result<()> {
         self.lock(self.len)
+    }
+
+    /// Give back the memory of a buffer that holds nothing.
+    pub(super) fn rest(&mut self) {
+        self.give_back(0);
     }
 
     /// Ready to be answered: only what the held request is in.
@@ -538,58 +573,53 @@ impl Slot {
     }
 }
 
-/// The buffers of one kind: enough of them ready that every reader has one,
-/// however many hold a request that waits.
+/// The buffers of one kind that are not in use.
 pub(super) struct Pool {
     free: Mutex<Free>,
-    returned: Condvar,
 }
 
-/// The buffers not in use, and the counts that say how many should be ready.
 struct Free {
-    ready: Vec<Slot>,
-    /// Without memory.
-    reserve: Vec<Slot>,
-    /// Buffers not in the reserve: ready, being read into, or holding.
-    active: usize,
-    /// Of those, the ones holding a request that waits in place.
-    aside: usize,
-    /// Active buffers wanted besides the ones set aside.
-    keep: usize,
-    /// Readers waiting for one.
-    waiting: usize,
+    /// With their pages, for the slots locked; the last used on top.
+    warm: Vec<Slot>,
+    cold: Cold,
+    /// The fewest `warm` has had since the last sweep: what nothing needed.
+    low: usize,
 }
 
-impl Free {
-    fn wanted(&self) -> usize {
-        self.keep.saturating_add(self.aside)
+/// Buffers with no memory, made as they are first wanted.
+struct Cold {
+    places: Places,
+    /// Entries of the parked area, which are never locked.
+    parked: bool,
+    returned: Vec<Slot>,
+    unmade: std::ops::Range<usize>,
+    /// Not to be made: a dead server's requests are in them.
+    taken: HashSet<usize>,
+}
+
+impl Cold {
+    fn pop(&mut self) -> Option<Slot> {
+        if let Some(slot) = self.returned.pop() {
+            return Some(slot);
+        }
+        let taken = &self.taken;
+        let index = self.unmade.find(|i| !taken.contains(i))?;
+        Some(if self.parked {
+            self.places.entry(index)
+        } else {
+            self.places.slot(index)
+        })
     }
 }
 
 impl Pool {
-    /// `held` more buffers hold requests of a dead server: they come back
-    /// through [`Slot::free`].
-    pub(super) fn new(ready: Vec<Slot>, reserve: Vec<Slot>, held: usize) -> Self {
-        let keep = ready.len();
-        Self::of(ready, reserve, keep + held, keep)
-    }
-
-    /// A pool that keeps every buffer it has, as the parked entries are.
-    pub(super) fn fixed(ready: Vec<Slot>) -> Self {
-        Self::of(ready, Vec::new(), 0, usize::MAX)
-    }
-
-    fn of(ready: Vec<Slot>, reserve: Vec<Slot>, active: usize, keep: usize) -> Self {
+    fn new(cold: Cold) -> Self {
         Self {
             free: Mutex::new(Free {
-                ready,
-                reserve,
-                active,
-                aside: 0,
-                keep,
-                waiting: 0,
+                warm: Vec::new(),
+                cold,
+                low: 0,
             }),
-            returned: Condvar::new(),
         }
     }
 
@@ -597,97 +627,55 @@ impl Pool {
         lock(&self.free)
     }
 
-    /// Wait for a free buffer.
-    pub(super) fn take(self: &Arc<Self>) -> Slot {
-        let mut free = self.free();
-        loop {
-            if let Some(slot) = free.ready.pop() {
-                return slot.returning_to(self);
+    /// A free buffer, ready: a slot's pages are locked. `None`: all are in
+    /// use.
+    pub(super) fn take(self: &Arc<Self>) -> io::Result<Option<Slot>> {
+        let (slot, parked) = {
+            let mut free = self.free();
+            if let Some(slot) = free.warm.pop() {
+                free.low = free.low.min(free.warm.len());
+                return Ok(Some(slot.returning_to(self)));
             }
-            free.waiting += 1;
-            free = self
-                .returned
-                .wait(free)
-                .unwrap_or_else(PoisonError::into_inner);
-            free.waiting -= 1;
-        }
-    }
-
-    pub(super) fn try_take(self: &Arc<Self>) -> Option<Slot> {
-        let slot = self.free().ready.pop()?;
-        Some(slot.returning_to(self))
-    }
-
-    /// One buffer now holds a request that waits. [`Pool::refill`] follows.
-    pub(super) fn set_aside(&self) {
-        self.free().aside += 1;
-    }
-
-    /// Have a buffer ready in place of one set aside.
-    pub(super) fn refill(&self) {
-        let mut free = self.free();
-        if free.active >= free.wanted() {
-            return;
-        }
-        let Some(mut slot) = free.reserve.pop() else {
-            drop(free);
-            log(format_args!(
-                "over {WAITING} requests wait in place; reading waits"
-            ));
-            return;
+            (free.cold.pop(), free.cold.parked)
         };
-        free.active += 1;
+        let Some(mut slot) = slot else {
+            return Ok(None);
+        };
         // Not under the lock: it faults a megabyte in.
-        drop(free);
-        match slot.ready() {
-            Ok(()) => self.offer(slot),
-            Err(e) => {
-                log(format_args!(
-                    "no memory to read another request with, reading waits: {e}"
-                ));
-                self.retire(slot);
-            }
+        if !parked && let Err(e) = slot.ready() {
+            self.cool(slot);
+            return Err(e);
         }
+        Ok(Some(slot.returning_to(self)))
     }
 
-    /// A request that waited in place no longer does.
-    pub(super) fn resumed(&self) {
-        self.free().aside -= 1;
+    fn put(&self, slot: Slot) {
+        let mut free = self.free();
+        // Answered after it gave memory back.
+        if slot.loose && !free.cold.parked {
+            drop(free);
+            return self.cool(slot);
+        }
+        free.warm.push(slot);
     }
 
-    fn put(&self, mut slot: Slot) {
-        let surplus = {
-            let free = self.free();
-            free.active > free.wanted()
+    fn cool(&self, mut slot: Slot) {
+        slot.rest();
+        self.free().cold.returned.push(slot);
+    }
+
+    /// Give back the memory of what nothing has needed since the last call.
+    /// True: some buffers still have theirs.
+    pub(super) fn sweep(&self) -> bool {
+        let (unused, left) = {
+            let mut free = self.free();
+            let spare = free.low.min(free.warm.len());
+            let unused: Vec<Slot> = free.warm.drain(..spare).collect();
+            free.low = free.warm.len();
+            (unused, !free.warm.is_empty())
         };
-        if surplus {
-            return self.retire(slot);
-        }
-        if slot.loose
-            && let Err(e) = slot.ready()
-        {
-            // Usable all the same: the kernel's copy faults the pages in.
-            log(format_args!("a buffer stays unlocked: {e}"));
-        }
-        self.offer(slot);
-    }
-
-    fn retire(&self, mut slot: Slot) {
-        slot.give_back(0);
-        let mut free = self.free();
-        free.active -= 1;
-        free.reserve.push(slot);
-    }
-
-    fn offer(&self, slot: Slot) {
-        let mut free = self.free();
-        free.ready.push(slot);
-        // A signal is a system call, made for every request if not asked.
-        let waited = free.waiting > 0;
-        drop(free);
-        if waited {
-            self.returned.notify_one();
-        }
+        unused.into_iter().for_each(|slot| self.cool(slot));
+        left
     }
 }
 

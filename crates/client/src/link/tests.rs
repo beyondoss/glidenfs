@@ -177,6 +177,7 @@ impl Dial for Wire {
         let (read, closer) = (mine.try_clone()?, mine.try_clone()?);
         Ok(Pipe {
             read: Box::new(read),
+            ready: mine.try_clone()?.into(),
             write: Box::new(mine),
             close: Box::new(move || drop(closer.shutdown(Shutdown::Both))),
         })
@@ -834,7 +835,7 @@ impl Sandbox {
 
     fn start(&mut self) {
         let (link, wire) = (self.link.clone(), self.wire.clone());
-        self.running = Some(std::thread::spawn(move || link.run(&*wire)));
+        self.running = Some(std::thread::spawn(move || link.run(wire)));
     }
 
     fn ask(&mut self, folder: u8) -> io::Result<()> {

@@ -14,7 +14,7 @@ use std::{
     os::fd::{AsFd, OwnedFd},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     thread,
     time::Duration,
@@ -45,37 +45,29 @@ pub(super) struct Shared {
     pub(super) slots: Arc<Pool>,
     pub(super) parked: Arc<Pool>,
     /// For answering a request that left its slot.
-    pub(super) spare: Mutex<Slot>,
+    pub(super) spare: Mutex<Spare>,
     pub(super) room: Mutex<Room>,
-    /// One for each reader.
-    pub(super) intakes: Box<[Intake]>,
 }
 
-/// Odd from before a reader asks the kernel for a request until
-/// [`Filesystem::taken`](super::Filesystem::taken) has had it. Only its reader
-/// writes it, and each has a cache line pair to itself: readers share nothing.
-#[derive(Default)]
-#[repr(align(128))]
-pub(super) struct Intake(AtomicU64);
+/// The one buffer for answers that have no room of their own, locked only
+/// while it is in use now and then.
+pub(super) struct Spare {
+    slot: Slot,
+    used: bool,
+}
 
-impl Intake {
-    pub(super) fn begin(&self) {
-        // Before the read: the kernel's queue lock orders this ahead of
-        // whatever a later request's reader does.
-        self.0.fetch_add(1, Ordering::SeqCst);
+impl Spare {
+    pub(super) fn new(slot: Slot) -> Self {
+        Self { slot, used: false }
     }
 
-    pub(super) fn end(&self) {
-        self.0.fetch_add(1, Ordering::Release);
-    }
-
-    /// Returns once the read under way now, if any, has ended. Reads do not
-    /// block, so this is short.
-    fn pass(&self) {
-        let seen = self.0.load(Ordering::SeqCst);
-        while seen & 1 != 0 && self.0.load(Ordering::Acquire) == seen {
-            thread::yield_now();
+    /// Give its memory back if nothing used it since the last call. True: it
+    /// still has it.
+    pub(super) fn sweep(&mut self) -> bool {
+        if !std::mem::take(&mut self.used) && !self.slot.loose() {
+            self.slot.rest();
         }
+        !self.slot.loose()
     }
 }
 
@@ -93,7 +85,13 @@ impl Shared {
         let mut out = slot.after_request();
         if loose || out.len() < abi::OUT_HEADER + data.len() {
             spare = lock(&self.spare);
-            out = spare.whole();
+            spare.used = true;
+            if spare.slot.loose()
+                && let Err(e) = spare.slot.ready()
+            {
+                log(format_args!("the spare stays unlocked: {e}"));
+            }
+            out = spare.slot.whole();
         }
         if let Err(e) = abi::reply(device, out, unique, error, data) {
             // The kernel still waits for this request, so answer it with what
@@ -201,12 +199,7 @@ impl Shared {
     /// Take a waiting request out of the room.
     fn unpark(&self, room: &mut Room, unique: u64) -> Option<Slot> {
         match room.live.remove(&unique)? {
-            Live::Waiting(slot) => {
-                if slot.is_from(&self.slots) {
-                    self.slots.resumed();
-                }
-                Some(slot)
-            }
+            Live::Waiting(slot) => Some(slot),
             running @ Live::Running(_) => {
                 room.live.insert(unique, running);
                 None
@@ -215,10 +208,8 @@ impl Shared {
     }
 
     /// Put the request in `slot` to wait: in a parked entry if it is small and
-    /// one is free, else where it is, with another buffer made ready for the
-    /// readers. `Err`: its caller has given up.
+    /// one is free, else where it is. `Err`: its caller has given up.
     fn park(self: &Arc<Self>, slot: Slot, unique: u64) -> Result<(), Slot> {
-        let mut in_place = false;
         let mut room = self.room();
         let signalled = slot.notes().interrupted.load(Ordering::Relaxed);
         let bound = slot.notes().bound.load(Ordering::Relaxed);
@@ -235,8 +226,6 @@ impl Shared {
                 // A request parked before is where it may stay.
                 if slot.is_from(&self.slots) {
                     slot.trim();
-                    self.slots.set_aside();
-                    in_place = true;
                 }
                 slot
             }
@@ -250,11 +239,6 @@ impl Shared {
         if signalled != 0 {
             self.watch(&mut room);
         }
-        drop(room);
-        // Not under the room's lock: it faults a megabyte in.
-        if in_place {
-            self.slots.refill();
-        }
         Ok(())
     }
 
@@ -266,7 +250,8 @@ impl Shared {
         if !small || !slot.is_from(&self.slots) {
             return None;
         }
-        let mut entry = self.parked.try_take()?;
+        // A parked entry is never locked, so taking one does not fail.
+        let mut entry = self.parked.take().ok().flatten()?;
         if entry.copy_from(slot) {
             Some(entry)
         } else {
@@ -295,14 +280,6 @@ pub struct Request {
 }
 
 impl Request {
-    /// Returns once [`Filesystem::taken`](super::Filesystem::taken) has had
-    /// every request the kernel handed out before this one. The kernel hands
-    /// them out in the order it queued them, but to any reader, and one reader
-    /// may run this request while another is still to say what it read.
-    pub fn earlier_taken(&self) {
-        self.shared.intakes.iter().for_each(Intake::pass);
-    }
-
     pub(super) fn new(slot: Slot, shared: Arc<Shared>, header: Header, recovered: bool) -> Self {
         shared
             .room()

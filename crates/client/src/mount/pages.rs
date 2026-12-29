@@ -12,6 +12,7 @@ use crate::{
     log,
     nfs::{self, Client},
     owner::Owner,
+    pool::{self, End, Lane},
     sync::lock,
     syncer,
 };
@@ -19,17 +20,14 @@ use glidenfs_kernels::ownership::{GrantId, NodeId, holder::Event};
 use std::{
     collections::HashSet,
     io,
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, Sender},
-    },
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
 
 /// Enough that a file whose pages are slow to go does not hold up the locks of
 /// every other.
-const THREADS: usize = 4;
+const AT_ONCE: usize = 4;
 
 /// Between tries at a writeback that could not be started.
 const RETRY: Duration = Duration::from_secs(1);
@@ -66,7 +64,9 @@ fn write_out(device: &Device, node: NodeId) -> io::Result<()> {
 
 /// The way to have it done.
 pub(super) struct Pages {
-    send: Sender<Forget>,
+    lane: Arc<Lane>,
+    notifier: Arc<Notifier>,
+    later: Later,
     /// The mount's, for its `syncfs`.
     device: Arc<Device>,
     /// The calls whose file's writes could not be waited for.
@@ -81,53 +81,19 @@ impl Pages {
         device: &Arc<Device>,
         notifier: &Arc<Notifier>,
         later: &Later,
+        end: &Arc<End>,
     ) -> io::Result<Self> {
-        let (send, due) = mpsc::channel::<Forget>();
-        let due = Arc::new(Mutex::new(due));
-        let unsynced = Arc::new(Mutex::new(HashSet::new()));
-        for _ in 0..THREADS {
-            let (due, notifier, later) = (Arc::clone(&due), Arc::clone(notifier), later.clone());
-            let (device, unsynced) = (Arc::clone(device), Arc::clone(&unsynced));
-            thread::Builder::new().spawn(move || {
-                loop {
-                    let next = lock(&due).recv();
-                    let Ok(Forget {
-                        node,
-                        grown,
-                        then,
-                        drop_pages,
-                        waiting,
-                    }) = next
-                    else {
-                        break;
-                    };
-                    if then == Forgotten::Written
-                        && let Err(e) = write_out(&device, node)
-                    {
-                        log(format_args!("writes of {} are not waited for: {e}", node.0));
-                        lock(&unsynced).insert(waiting.unique());
-                    } else if drop_pages {
-                        let told = notifier.inode(node.0).and_then(|()| match grown {
-                            Some(last) => notifier.store(node.0, last.at, &[last.byte]),
-                            None => Ok(()),
-                        });
-                        if let Err(e) = told {
-                            log(format_args!("the kernel kept pages of {}: {e}", node.0));
-                        }
-                    }
-                    later.wake(waiting);
-                }
-            })?;
-        }
         Ok(Self {
-            send,
+            lane: Lane::new(AT_ONCE, end)?,
+            notifier: Arc::clone(notifier),
+            later: later.clone(),
             device: Arc::clone(device),
-            unsynced,
+            unsynced: Arc::default(),
             held_back: Arc::default(),
         })
     }
 
-    /// Wait for every write of the mount on a thread of its own, then say the
+    /// Wait for every write of the mount on a thread of the pool, then say the
     /// recalled grant `number` is drained. It does not go back until they are
     /// answered, however long; they are answered here meanwhile. One wait for
     /// a grant at a time.
@@ -142,7 +108,10 @@ impl Pages {
         }
         let (device, held_back) = (Arc::clone(&self.device), Arc::clone(&self.held_back));
         let (owner, client) = (Arc::clone(owner), Arc::clone(client));
-        let started = thread::Builder::new().spawn(move || {
+        let pool = pool::pool().inspect_err(|_| {
+            lock(&self.held_back).remove(&number);
+        })?;
+        pool.run(move || {
             let waits = || {
                 log(format_args!(
                     "lent: recall_waits_total={}: grant {} is not given back: writes are still out",
@@ -173,19 +142,35 @@ impl Pages {
             }
             lock(&held_back).remove(&number);
         });
-        match started {
-            Ok(_thread) => Ok(()),
-            Err(e) => {
-                lock(&self.held_back).remove(&number);
-                Err(e)
-            }
-        }
+        Ok(())
     }
 
     pub(super) fn forget(&self, forget: Forget) {
-        // A dropped `Waiting` answers its program EIO.
-        if self.send.send(forget).is_err() {
-            log(format_args!("no thread forgets pages"));
-        }
+        let (device, notifier) = (Arc::clone(&self.device), Arc::clone(&self.notifier));
+        let (later, unsynced) = (self.later.clone(), Arc::clone(&self.unsynced));
+        self.lane.run(move || {
+            let Forget {
+                node,
+                grown,
+                then,
+                drop_pages,
+                waiting,
+            } = forget;
+            if then == Forgotten::Written
+                && let Err(e) = write_out(&device, node)
+            {
+                log(format_args!("writes of {} are not waited for: {e}", node.0));
+                lock(&unsynced).insert(waiting.unique());
+            } else if drop_pages {
+                let told = notifier.inode(node.0).and_then(|()| match grown {
+                    Some(last) => notifier.store(node.0, last.at, &[last.byte]),
+                    None => Ok(()),
+                });
+                if let Err(e) = told {
+                    log(format_args!("the kernel kept pages of {}: {e}", node.0));
+                }
+            }
+            later.wake(waiting);
+        });
     }
 }

@@ -112,6 +112,19 @@ pub(crate) fn provision(root: &std::path::Path) -> Result<()> {
 }
 
 impl Server {
+    /// Stop the process where it is, or let it go on: its connections stay
+    /// open and nothing answers on them.
+    #[allow(dead_code, reason = "only `mounts.rs` freezes a server")]
+    pub(crate) fn freeze(&self, frozen: bool) -> Result<()> {
+        let signal = if frozen { "-STOP" } else { "-CONT" };
+        let done = Command::new("kill")
+            .args([signal, &self.child.id().to_string()])
+            .status()?;
+        done.success()
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("kill failed"))
+    }
+
     #[allow(dead_code, reason = "the mount test lends")]
     pub(crate) fn new(name: &str) -> Result<Self> {
         Self::serving(name, false, None)

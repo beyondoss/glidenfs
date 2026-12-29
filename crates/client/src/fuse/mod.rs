@@ -10,7 +10,7 @@
 //! [`Request::recovered`]; answering one the dead process had answered already
 //! is harmless (the kernel says ENOENT).
 //!
-//! A request that must wait for something leaves the readers free
+//! A request that must wait for something leaves its thread
 //! ([`Request::wait`]), so waiting programs never stop the request that would
 //! free them from being read, and none is refused for want of a place. Where
 //! it waits, and what is locked and why, is in `slots.rs`; `vm.compact_unevictable_allowed=0` keeps compaction from moving
@@ -40,12 +40,13 @@ pub use notify::Notifier;
 pub use refuse::refuse;
 pub use request::{Request, Waiting};
 pub use server::serve;
+pub(crate) use server::start;
 pub(crate) use signals::ends_wait;
 
 /// What a process and its successor must agree on.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// The threads that read requests, each with a buffer ready.
+    /// The most requests of the mount that run at once.
     pub slots: usize,
     /// The largest WRITE and READ, at most 1 MiB.
     pub max_write: u32,
@@ -61,8 +62,8 @@ pub trait Filesystem: Send + Sync + 'static {
     /// here.
     fn handle(&self, request: Request);
 
-    /// The reader that read `header` says so before anything runs it, and
-    /// before [`Request::earlier_taken`] returns in any later request.
+    /// The thread that read `header` says so before anything runs it, and
+    /// before any later request is read.
     fn taken(&self, _header: Header) {}
 
     /// The transport has answered `unique` itself, which [`Filesystem::handle`]

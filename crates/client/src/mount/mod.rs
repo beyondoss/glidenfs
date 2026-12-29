@@ -13,8 +13,8 @@ mod waits;
 mod worker;
 
 pub use crate::platform::{Platform, Snapshots, VMCLOCK};
-pub(crate) use worker::spec_at;
-pub use worker::{BOOT_ID, FUSE, Failed, Settings, attach, platform, work};
+pub use worker::{BOOT_ID, FUSE, Failed, Settings, attach, platform};
+pub(crate) use worker::{spec_at, work};
 
 use caller::Caller;
 
@@ -23,6 +23,7 @@ use crate::{
     log,
     nfs::{self, Client, Cred, OpenId, Unique},
     owner::Owner,
+    pool::{End, Lane},
     probe::{self, Point},
     ring,
     sync::lock,
@@ -193,12 +194,13 @@ pub struct Mount {
 impl Mount {
     /// Serve `owner`'s nodes from `client`'s export. [`Mount::find_root`] says
     /// which folder of it, before the first request.
-    pub fn new(
+    pub(crate) fn new(
         client: Arc<Client>,
         owner: Arc<Owner>,
         mount: ring::Mount,
         notifier: Notifier,
         device: &Arc<Device>,
+        end: &Arc<End>,
     ) -> io::Result<Arc<Self>> {
         client.follow_losses(owner.losses());
         owner.follow(Arc::clone(&client));
@@ -250,16 +252,20 @@ impl Mount {
         let notifier = Arc::new(notifier);
         let notices = mount.owner.notices();
         let listings = Arc::clone(&notifier);
-        thread::Builder::new().spawn(move || {
-            loop {
-                let node = notices.next();
-                if let Err(e) = listings.inode(node.0) {
-                    log(format_args!("the kernel kept a listing of {}: {e}", node.0));
+        // Weak: the notices keep the bell.
+        let (lane, waiting) = (Lane::new(1, end)?, Arc::downgrade(&notices));
+        notices.ring(move || {
+            let (waiting, listings) = (waiting.clone(), Arc::clone(&listings));
+            lane.run(move || {
+                while let Some(node) = waiting.upgrade().and_then(|notices| notices.take()) {
+                    if let Err(e) = listings.inode(node.0) {
+                        log(format_args!("the kernel kept a listing of {}: {e}", node.0));
+                    }
                 }
-            }
-        })?;
+            });
+        });
         let weak: Weak<Self> = Arc::downgrade(&mount);
-        let later = later::Later::start(move |waiting| {
+        let later = later::Later::start(end, move |waiting| {
             let Some(mount) = weak.upgrade() else {
                 return;
             };
@@ -270,7 +276,7 @@ impl Mount {
                 None => mount.answered(header),
             }
         })?;
-        let pages = pages::Pages::start(device, &notifier, &later)?;
+        let pages = pages::Pages::start(device, &notifier, &later, end)?;
         let twice = || io::Error::other("started twice");
         mount.later.set(later).map_err(|_| twice())?;
         mount.pages.set(pages).map_err(|_| twice())?;
@@ -458,7 +464,6 @@ impl Mount {
     /// Asked before the lock is looked for, never after: a RELEASE may end and
     /// be answered in between, and what was found would then be believed.
     fn closing(&self, asked: &Asked<'_, '_>) -> bool {
-        asked.request.earlier_taken();
         let releases = lock(&self.releases);
         let mut earlier = releases.range(..asked.unique);
         earlier.any(|(_, node)| *node == asked.node)

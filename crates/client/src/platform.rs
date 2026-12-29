@@ -6,9 +6,15 @@
 //!
 //! This module is `unsafe` for its two shared mappings of one page each.
 #![allow(unsafe_code, reason = "two shared mappings, of one page each")]
+use crate::{
+    pool::{End, Lane},
+    sync::lock,
+};
 use rustix::{
+    io::Errno,
     mm::{MapFlags, ProtFlags, mmap, munmap},
     thread::futex::{self, Flags, Timespec},
+    time::ClockId,
 };
 use std::{
     ffi::c_void,
@@ -21,6 +27,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU32, AtomicU64, Ordering, fence},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -269,27 +276,128 @@ impl Platform {
         self.page.word(WORD).load(Ordering::Acquire) == SLEEP
     }
 
-    /// Do what is said with `act`, for ever.
-    pub(crate) fn hear(&self, mut act: impl FnMut(Word) -> bool) {
+    /// Do what is said with `act`, on a thread of the pool, for as long as
+    /// `alive` says the mount is there.
+    pub(crate) fn listen(
+        &self,
+        end: &Arc<End>,
+        alive: impl Fn() -> bool + Send + 'static,
+        act: impl Fn(Word) -> bool + Send + Sync + 'static,
+    ) -> io::Result<()> {
         let page = &self.page;
-        loop {
-            let said = page.word(SAID).load(Ordering::Acquire);
-            if said == page.word(DONE).load(Ordering::Acquire) {
-                sleep_on(page.word(SAID), said, None);
-                continue;
+        Group::join(Ear {
+            said: page.word(DONE).load(Ordering::Acquire),
+            page: Arc::clone(page),
+            lane: Lane::new(1, end)?,
+            alive: Box::new(alive),
+            act: Arc::new(act),
+        })
+    }
+}
+
+/// Do the one thing said as number `said`, and say how it went.
+fn answer(page: &Map, said: u32, act: &dyn Fn(Word) -> bool) {
+    let word = match page.word(WORD).load(Ordering::Acquire) {
+        SLEEP => {
+            let patience = page.word(PATIENCE).load(Ordering::Acquire);
+            Word::Sleep(Duration::from_millis(patience.into()))
+        }
+        word => Word::Woke {
+            copy: word != WOKE_SAME,
+        },
+    };
+    page.word(OK).store(u32::from(act(word)), Ordering::Release);
+    page.word(DONE).store(said, Ordering::Release);
+    wake(page.word(DONE));
+}
+
+/// One mount's page, listened to.
+struct Ear {
+    page: Arc<Map>,
+    /// The last thing said that was handed on.
+    said: u32,
+    lane: Arc<Lane>,
+    alive: Box<dyn Fn() -> bool + Send>,
+    act: Arc<dyn Fn(Word) -> bool + Send + Sync>,
+}
+
+/// The pages one thread waits on: `futex_waitv` takes 128 words, and one of
+/// them says that a page was added.
+const EARS: usize = 127;
+
+#[derive(Default)]
+struct Group {
+    added: AtomicU32,
+    ears: Mutex<Vec<Ear>>,
+}
+
+impl Group {
+    /// Have some thread listen to `ear`: a new one for every [`EARS`] mounts.
+    fn join(ear: Ear) -> io::Result<()> {
+        static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
+        let mut groups = lock(&GROUPS);
+        let room = groups.iter().find(|group| {
+            let mut ears = lock(&group.ears);
+            ears.retain(|ear| (ear.alive)());
+            ears.len() < EARS
+        });
+        let group = match room {
+            Some(group) => {
+                lock(&group.ears).push(ear);
+                Arc::clone(group)
             }
-            let word = match page.word(WORD).load(Ordering::Acquire) {
-                SLEEP => {
-                    let patience = page.word(PATIENCE).load(Ordering::Acquire);
-                    Word::Sleep(Duration::from_millis(patience.into()))
+            None => {
+                let group = Arc::new(Group::default());
+                lock(&group.ears).push(ear);
+                let listening = Arc::clone(&group);
+                thread::Builder::new().spawn(move || listening.listen())?;
+                groups.push(Arc::clone(&group));
+                group
+            }
+        };
+        group.added.fetch_add(1, Ordering::Release);
+        wake(&group.added);
+        Ok(())
+    }
+
+    fn listen(&self) {
+        loop {
+            let added = self.added.load(Ordering::Acquire);
+            // Held over the wait, so that no page is unmapped under it.
+            let mut pages = Vec::new();
+            {
+                let mut ears = lock(&self.ears);
+                ears.retain(|ear| (ear.alive)());
+                for ear in ears.iter_mut() {
+                    let said = ear.page.word(SAID).load(Ordering::Acquire);
+                    if said != ear.said {
+                        ear.said = said;
+                        let (page, act) = (Arc::clone(&ear.page), Arc::clone(&ear.act));
+                        ear.lane.run(move || answer(&page, said, &*act));
+                    }
+                    pages.push((Arc::clone(&ear.page), said));
                 }
-                word => Word::Woke {
-                    copy: word != WOKE_SAME,
-                },
-            };
-            page.word(OK).store(u32::from(act(word)), Ordering::Release);
-            page.word(DONE).store(said, Ordering::Release);
-            wake(page.word(DONE));
+            }
+            let words = std::iter::once((&self.added, added))
+                .chain(pages.iter().map(|(page, said)| (page.word(SAID), *said)));
+            let waits: Vec<futex::Wait> = words.map(|(word, seen)| waiter(word, seen)).collect();
+            let woken = futex::waitv(&waits, futex::WaitvFlags::empty(), None, ClockId::Monotonic);
+            match woken {
+                Ok(_) | Err(Errno::AGAIN | Errno::INTR) => {}
+                Err(e) => {
+                    crate::log(format_args!("the platform is not heard: {e}"));
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
         }
     }
+}
+
+/// `word` as one of the words to wait on while it is `seen`.
+fn waiter(word: &AtomicU32, seen: u32) -> futex::Wait {
+    let mut wait = futex::Wait::new();
+    wait.val = seen.into();
+    wait.uaddr = futex::WaitPtr::new(word.as_ptr().cast());
+    wait.flags = futex::WaitFlags::SIZE_U32;
+    wait
 }

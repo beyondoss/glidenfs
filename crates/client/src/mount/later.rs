@@ -1,24 +1,26 @@
-//! Calls that wait hold no reader, no slot and no worker: they are parked in
-//! the transport, and this takes them up again, when an event of the server
-//! says so or after a pause.
+//! Calls that wait hold no thread and no slot: they are parked in the
+//! transport, and this takes them up again, when an event of the server says so
+//! or after a pause.
 use super::rule::LetGo;
-use crate::{fuse, log, sync::lock};
+use crate::{
+    fuse,
+    pool::{self, End, Lane, Pool},
+    sync::lock,
+};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap},
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, RecvTimeoutError, Sender},
     },
-    thread,
     time::{Duration, Instant},
 };
 
-/// Threads that make the calls taken up again. A call here never waits for
-/// another of them.
-const WORKERS: usize = 4;
+/// Calls of one mount taken up again that are made at once. A call here never
+/// waits for another of them.
+const AT_ONCE: usize = 4;
 
 /// The calls whose time has not come. PROCEED brings every one of them to now,
 /// and one put off by an answer that a PROCEED overtook as well.
@@ -43,15 +45,6 @@ impl<T> Queue<T> {
         self.held.insert(self.seen, item);
     }
 
-    /// How long until the next one is due.
-    fn pause(&self, now: Instant) -> Duration {
-        self.order
-            .peek()
-            .map_or(Duration::from_secs(3600), |Reverse((at, _))| {
-                at.saturating_duration_since(now)
-            })
-    }
-
     fn due(&mut self, now: Instant) -> Option<T> {
         let Reverse((at, number)) = self.order.peek().copied()?;
         if at > now {
@@ -67,108 +60,88 @@ impl<T> Queue<T> {
     }
 }
 
-enum Message {
-    At {
-        at: Instant,
-        /// The PROCEEDs heard before the answer that put it off.
-        told: Option<u64>,
-        waiting: fuse::Waiting,
-    },
-    Proceed,
-}
-
 /// The way to have a parked call made again.
 #[derive(Clone)]
-pub(super) struct Later {
-    parked: Sender<Message>,
-    proceeds: Arc<AtomicU64>,
+pub(super) struct Later(Arc<Parked>);
+
+struct Parked {
+    queue: Mutex<Queue<fuse::Waiting>>,
+    proceeds: AtomicU64,
+    lane: Arc<Lane>,
+    run: Box<dyn Fn(fuse::Waiting) + Send + Sync>,
+    pool: &'static Pool,
+}
+
+impl Parked {
+    fn take_up(self: &Arc<Self>, waiting: fuse::Waiting) {
+        let parked = Arc::clone(self);
+        self.lane.run(move || (parked.run)(waiting));
+    }
+
+    fn due(self: &Arc<Self>) {
+        loop {
+            let due = lock(&self.queue).due(Instant::now());
+            let Some(waiting) = due else { return };
+            self.take_up(waiting);
+        }
+    }
 }
 
 impl Later {
-    /// Start the threads; `run` gets each call whose time has come.
-    pub(super) fn start(run: impl Fn(fuse::Waiting) + Send + Sync + 'static) -> io::Result<Self> {
-        let (parked, due) = mpsc::channel::<Message>();
-        let (ready, taken) = mpsc::channel::<fuse::Waiting>();
-        let taken = Arc::new(Mutex::new(taken));
-        let run = Arc::new(run);
-        for _ in 0..WORKERS {
-            let (taken, run) = (Arc::clone(&taken), Arc::clone(&run));
-            thread::Builder::new().spawn(move || {
-                loop {
-                    let next = lock(&taken).recv();
-                    let Ok(waiting) = next else { break };
-                    run(waiting);
-                }
-            })?;
-        }
-        let proceeds = Arc::new(AtomicU64::new(0));
-        let heard = Arc::clone(&proceeds);
-        thread::Builder::new().spawn(move || {
-            let mut queue = Queue::new();
-            let take_up = |waiting| {
-                if ready.send(waiting).is_err() {
-                    log(format_args!("no worker takes up parked calls"));
-                }
-            };
-            loop {
-                match due.recv_timeout(queue.pause(Instant::now())) {
-                    Ok(Message::At { at, told, waiting }) => {
-                        // Counted before it is said: one not seen here is
-                        // still to come down the channel, behind this.
-                        if told.is_some_and(|told| told != heard.load(Ordering::Acquire)) {
-                            take_up(waiting);
-                        } else {
-                            queue.push(at, waiting);
-                        }
-                    }
-                    Ok(Message::Proceed) => queue.all().for_each(take_up),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-                while let Some(waiting) = queue.due(Instant::now()) {
-                    take_up(waiting);
-                }
-            }
-        })?;
-        Ok(Self { parked, proceeds })
+    /// `run` gets each call whose time has come.
+    pub(super) fn start(
+        end: &Arc<End>,
+        run: impl Fn(fuse::Waiting) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Ok(Self(Arc::new(Parked {
+            queue: Mutex::new(Queue::new()),
+            proceeds: AtomicU64::new(0),
+            lane: Lane::new(AT_ONCE, end)?,
+            run: Box::new(run),
+            pool: pool::pool()?,
+        })))
     }
 
     /// The PROCEEDs heard so far, to be said to [`Later::after`].
     pub(super) fn told(&self) -> u64 {
-        self.proceeds.load(Ordering::Acquire)
+        self.0.proceeds.load(Ordering::Acquire)
     }
 
     /// The server says to ask again what it told to wait.
     pub(super) fn proceed(&self) {
-        self.proceeds.fetch_add(1, Ordering::Release);
-        self.send(Message::Proceed);
+        let all: Vec<_> = {
+            let mut queue = lock(&self.0.queue);
+            self.0.proceeds.fetch_add(1, Ordering::Release);
+            queue.all().collect()
+        };
+        all.into_iter().for_each(|waiting| self.0.take_up(waiting));
     }
 
     /// Make `waiting` again now: what it waited for has come.
     pub(super) fn wake(&self, waiting: fuse::Waiting) {
-        self.send(Message::At {
-            at: Instant::now(),
-            told: None,
-            waiting,
-        });
+        self.0.take_up(waiting);
     }
 
     /// Make `waiting`, put off by the server, again after `pause`, or when the
     /// server says to. `told` is what [`Later::told`] said before the call
     /// was made.
     pub(super) fn after(&self, pause: Duration, told: u64, waiting: fuse::Waiting, _: LetGo) {
-        self.send(Message::At {
-            at: Instant::now() + pause,
-            told: Some(told),
-            waiting,
-        });
-    }
-
-    fn send(&self, message: Message) {
-        // A dropped `Waiting` answers its program EIO.
-        if self.parked.send(message).is_err() {
-            log(format_args!("a parked call could not be kept"));
+        {
+            // Under the queue's lock, so that a PROCEED is either counted
+            // here or finds the call queued.
+            let mut queue = lock(&self.0.queue);
+            if told == self.told() {
+                queue.push(Instant::now() + pause, waiting);
+                let parked: Weak<Parked> = Arc::downgrade(&self.0);
+                self.0.pool.after(pause, move || {
+                    if let Some(parked) = parked.upgrade() {
+                        parked.due();
+                    }
+                });
+                return;
+            }
         }
+        self.0.take_up(waiting);
     }
 }
 
@@ -184,6 +157,6 @@ mod tests {
         queue.push(now + Duration::from_secs(2), 2);
         assert_eq!(queue.due(now), None);
         assert_eq!(queue.all().collect::<Vec<_>>(), [1, 2]);
-        assert_eq!(queue.pause(now), Duration::from_secs(3600));
+        assert_eq!(queue.due(now + Duration::from_secs(3)), None);
     }
 }

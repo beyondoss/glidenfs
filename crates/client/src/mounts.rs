@@ -10,6 +10,7 @@ use crate::{
     log, mount,
     mount::{FUSE, Failed, Settings, Snapshots},
     nfs::Route,
+    pool::{self, End},
     service::{self, Store},
     sync::lock,
 };
@@ -29,8 +30,7 @@ use std::{
     },
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
-    thread,
+    sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
     time::Duration,
 };
 
@@ -181,7 +181,30 @@ struct Live {
     id: String,
     /// The name its descriptors are kept under.
     name: String,
-    thread: thread::JoinHandle<()>,
+    done: Arc<Done>,
+}
+
+/// Set once a mount is served no more.
+#[derive(Default)]
+struct Done(Mutex<bool>, Condvar);
+
+impl Done {
+    fn set(&self) {
+        *lock(&self.0) = true;
+        self.1.notify_all();
+    }
+
+    fn is_set(&self) -> bool {
+        *lock(&self.0)
+    }
+
+    fn wait(&self) {
+        let held = lock(&self.0);
+        let _held = self
+            .1
+            .wait_while(held, |done| !*done)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 /// The mounts of this process.
@@ -194,33 +217,36 @@ pub struct Mounts {
     ended: (UnixStream, UnixStream),
 }
 
-/// How a mount's thread runs it until it is over. `first` hears whether it
+/// Have a mount served. `over` hears when it is not. `first` hears whether it
 /// came to serve, and then a failure to start ends it; a mount taken up again
 /// has no `first`, and waits for its server.
 fn run(
     device: &Arc<Device>,
     settings: &Settings,
     mut first: Option<mpsc::Sender<io::Result<()>>>,
-) -> io::Result<()> {
+    over: &Arc<End>,
+) {
     loop {
         let added = first.clone();
-        let served = mount::work(device, settings, || {
+        let serving = || {
             if let Some(added) = &added {
                 // Nobody waits for one already given up.
                 let _ = added.send(Ok(()));
             }
-        });
-        match served {
-            Ok(()) => return Ok(()),
-            Err(Failed::Serving(e)) => return Err(e),
+        };
+        match mount::work(device, settings, serving, over) {
+            Ok(()) => return,
+            Err(Failed::Serving(e)) => return over.raise(Err(e)),
             Err(Failed::Starting(e)) => {
                 if let Some(first) = first.take() {
                     let _ = first.send(Err(io::Error::new(e.kind(), e.to_string())));
-                    return Err(e);
+                    return over.raise(Err(e));
                 }
                 log(format_args!("what is asked of the mount gets EIO: {e}"));
-                if !fuse::refuse(device, FUSE, RETRY)? {
-                    return Ok(());
+                match fuse::refuse(device, FUSE, RETRY) {
+                    Ok(true) => {}
+                    Ok(false) => return over.raise(Ok(())),
+                    Err(e) => return over.raise(Err(e)),
                 }
             }
         }
@@ -232,6 +258,7 @@ impl Mounts {
     pub fn new(store: Store) -> io::Result<Self> {
         let ended = UnixStream::pair()?;
         ended.0.set_nonblocking(true)?;
+        more_descriptors();
         if !store.keeps() {
             log(format_args!(
                 "no descriptor store: the mounts end when this process does"
@@ -390,7 +417,7 @@ impl Mounts {
         }
     }
 
-    /// Serve `device` on a thread of its own.
+    /// Serve `device` on the pool's threads.
     fn start(
         &self,
         device: Arc<Device>,
@@ -399,21 +426,17 @@ impl Mounts {
         name: String,
         first: Option<mpsc::Sender<io::Result<()>>>,
     ) -> io::Result<()> {
-        let mut over = self.ended.1.try_clone()?;
+        let mut ended = self.ended.1.try_clone()?;
         let (serving, settings, target) = (
             Arc::clone(&device),
             spec.settings.clone(),
             spec.target.clone(),
         );
         let ours = id.clone();
-        let thread = thread::Builder::new().spawn(move || {
-            let ran = catch_unwind(AssertUnwindSafe(|| run(&serving, &settings, first)));
-            let why = match ran {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(_) => Some("it panicked".to_owned()),
-            };
-            if let Some(why) = why {
+        let done = Arc::new(Done::default());
+        let finished = Arc::clone(&done);
+        let over = End::new(move |why: io::Result<()>| {
+            if let Err(why) = why {
                 log(format_args!(
                     "mount_ended_total: {} is aborted: {why}",
                     target.display()
@@ -425,17 +448,27 @@ impl Mounts {
             if fuse::device_at(&target).is_ok_and(|id| id.is_some_and(|id| id == ours)) {
                 abort(&target);
             }
-            if let Err(e) = over.write_all(&[0]) {
+            finished.set();
+            if let Err(e) = ended.write_all(&[0]) {
                 log(format_args!("a mount's end is not heard: {e}"));
             }
-        })?;
+        });
+        let (serving, settings) = (Arc::clone(&device), settings);
+        pool::pool()?.run(move || {
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                run(&serving, &settings, first, &over);
+            }));
+            if ran.is_err() {
+                over.raise(Err(io::Error::other("it panicked")));
+            }
+        });
         let target = spec.target.clone();
         let live = Live {
             spec,
             device,
             id,
             name,
-            thread,
+            done,
         };
         lock(&self.live).insert(target, live);
         Ok(())
@@ -448,7 +481,7 @@ impl Mounts {
             return Ok(());
         };
         if fuse::device_at(target)?.as_deref() == Some(live.id.as_str()) {
-            // The thread may have ended and unmounted it meanwhile.
+            // It may have ended and been unmounted meanwhile.
             if let Err(e) = fuse::detach(target)
                 && fuse::device_at(target)?.is_some_and(|id| id == live.id)
             {
@@ -474,9 +507,7 @@ impl Mounts {
 
     fn over(&self, live: Live) {
         self.release(&live);
-        if live.thread.join().is_err() {
-            log(format_args!("a mount's thread did not end well"));
-        }
+        live.done.wait();
         self.forget(&live.name);
     }
 
@@ -523,13 +554,24 @@ impl Mounts {
             }
             let ended: Vec<PathBuf> = live
                 .iter()
-                .filter(|(_, mount)| mount.thread.is_finished())
+                .filter(|(_, mount)| mount.done.is_set())
                 .map(|(target, _)| target.clone())
                 .collect();
             ended.iter().filter_map(|t| live.remove(t)).collect()
         };
         done.into_iter().for_each(|mount| self.over(mount));
         Ok(())
+    }
+}
+
+/// Each mount holds a dozen descriptors, and the usual soft limit is 1,024:
+/// take what the hard limit allows.
+fn more_descriptors() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = limit.maximum;
+    if let Err(e) = setrlimit(Resource::Nofile, limit) {
+        log(format_args!("the descriptor limit stays: {e}"));
     }
 }
 

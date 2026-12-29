@@ -25,6 +25,7 @@ pub mod nfs;
 pub mod notices;
 pub mod owner;
 pub mod platform;
+mod pool;
 pub mod privileges;
 pub mod probe;
 pub mod ring;

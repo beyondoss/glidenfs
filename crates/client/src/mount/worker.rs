@@ -10,6 +10,7 @@ use crate::{
     nfs::{self, Client, Route},
     owner::Owner,
     platform::{Counter, Platform, Snapshots, VmClock},
+    pool::End,
     ring::{self, Ring},
     tree::Tree,
 };
@@ -22,7 +23,7 @@ use std::{
     io,
     os::{fd::BorrowedFd, unix::fs::FileExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -150,26 +151,38 @@ pub enum Failed {
     Serving(io::Error),
 }
 
-/// Serve the mount of `device` until it is unmounted or something fails.
-/// `serving` is called once what a program asks is answered.
-pub fn work(
+/// Have the mount of `device` served until it is unmounted or something
+/// fails, which `over` then hears. `serving` is called once what a program asks
+/// is about to be answered.
+pub(crate) fn work(
     device: &Arc<Device>,
     settings: &Settings,
     serving: impl FnOnce(),
+    over: &Arc<End>,
 ) -> Result<(), Failed> {
-    let mount = start(device, settings)?;
+    let leaving = Arc::new(OnceLock::<Arc<Mount>>::new());
+    let (left, over) = (Arc::clone(&leaving), Arc::clone(over));
+    let end = End::new(move |why: io::Result<()>| {
+        if why.is_ok()
+            && let Some(mount) = left.get()
+        {
+            mount.leave();
+        }
+        over.raise(why);
+    });
+    let mount = start(device, settings, &end)?;
+    // Set here only.
+    let _ = leaving.set(Arc::clone(&mount));
     serving();
-    fuse::serve(device, FUSE, Arc::clone(&mount)).map_err(Failed::Serving)?;
-    mount.leave();
-    Ok(())
+    fuse::start(device, FUSE, mount, &end).map_err(Failed::Serving)
 }
 
 /// The mount as a process takes it up: its session, its log and its folder.
-fn start(device: &Arc<Device>, settings: &Settings) -> Result<Arc<Mount>, Failed> {
+fn start(device: &Arc<Device>, settings: &Settings, end: &Arc<End>) -> Result<Arc<Mount>, Failed> {
     let (client, owned, borrows, owner) = connect(device, settings).map_err(Failed::Starting)?;
-    // What fails from here on has threads of its own behind it, and is not
-    // tried again.
-    finish(device, settings, client, owned, borrows, owner).map_err(Failed::Serving)
+    // What fails from here on has work of its own behind it, and is not tried
+    // again.
+    finish(device, settings, client, owned, borrows, owner, end).map_err(Failed::Serving)
 }
 
 /// The session with the server, and what is kept read back.
@@ -232,15 +245,16 @@ fn finish(
     owner_state: Arc<Owner>,
     borrows: bool,
     owner: OwnerId,
+    end: &Arc<End>,
 ) -> io::Result<Arc<Mount>> {
     let name = Kept::open(medium(device)?, GEOMETRY)?.mount()?;
     let platform = platform(device.descriptors().1)?;
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
     let notifier = fuse::Notifier::new(device)?;
-    let mount = Mount::new(client, owner_state, name, notifier, device)?;
+    let mount = Mount::new(client, owner_state, name, notifier, device, end)?;
     mount.hears(platform, borrows, settings.ring.clone());
     mount.lend(settings.route, owner)?;
-    mount.listen()?;
+    mount.listen(end)?;
     mount.find_root(&folder)?;
     keep_lease(&mount)?;
     Ok(mount)

@@ -42,6 +42,9 @@ const COUNT: &str = "GNFS_MOUNTS_COUNT";
 const WRITER: &str = "GNFS_MOUNTS_WRITER";
 const TAKE: &str = "GNFS_MOUNTS_TAKE";
 const KILLS: u32 = 20;
+/// Mounts of one server: each has two connections, and a server takes 32 from
+/// one address (`CONNECTIONS_PER_SOURCE`).
+const PER_SERVER: usize = 16;
 const PATIENCE: Duration = Duration::from_secs(60);
 
 fn check(what: impl FnOnce() -> String, held: bool) -> io::Result<()> {
@@ -59,11 +62,15 @@ fn target(dir: &Path, mount: usize) -> PathBuf {
 /// The product's process over `COUNT` mounts.
 fn client() -> io::Result<()> {
     let dir = PathBuf::from(variable(DIR)?);
-    let server: SocketAddr = variable(SERVER)?.parse().map_err(io::Error::other)?;
+    let servers = variable(SERVER)?
+        .split(',')
+        .map(|server| server.parse().map_err(io::Error::other))
+        .collect::<io::Result<Vec<SocketAddr>>>()?;
     let count: usize = variable(COUNT)?.parse().map_err(io::Error::other)?;
     fs::write(dir.join("pid.new"), std::process::id().to_string())?;
     fs::rename(dir.join("pid.new"), dir.join("pid"))?;
-    mounts::serve((0..count).map(|n| spec(&dir, server, n)).collect())
+    let specs = (0..count).zip(servers.iter().flat_map(|s| [*s; PER_SERVER]));
+    mounts::serve(specs.map(|(n, server)| spec(&dir, server, n)).collect())
 }
 
 fn spec(dir: &Path, server: SocketAddr, n: usize) -> mounts::Spec {
@@ -126,7 +133,7 @@ fn again(role: &str, dir: &Path) -> io::Result<Command> {
     Ok(command)
 }
 
-fn client_command(dir: &Path, server: SocketAddr, count: usize) -> io::Result<Command> {
+fn client_command(dir: &Path, server: impl ToString, count: usize) -> io::Result<Command> {
     let mut command = again("client", dir)?;
     command
         .env(SERVER, server.to_string())
@@ -307,14 +314,82 @@ fn upgraded(dir: &Path, server: &Server) -> io::Result<()> {
     Ok(())
 }
 
+/// Calls that block on a mount whose server is frozen take threads of the pool
+/// and no more than their mount's ceiling: another mount is answered meanwhile,
+/// and they end when the server goes on. Red without the growing pool
+/// (`client_pool::grows`).
+fn frozen(dir: &Path, stuck: &Server, other: &Server) -> io::Result<()> {
+    /// More than a mount runs at once (`mount::FUSE`).
+    const CALLS: usize = 48;
+    const PROMPT: Duration = Duration::from_secs(10);
+    folders(dir, 2)?;
+    let socket = dir.join("control");
+    let mut process = again("controlled", dir)?.spawn()?;
+    until("listening", || socket.exists())?;
+    for (n, server) in [(0, stuck), (1, other)] {
+        control::ask(&socket, &Ask::Add(Box::new(spec(dir, server.address(), n))))?;
+    }
+    fs::write(target(dir, 1).join("before"), b"before")?;
+    stuck.freeze(true)?;
+    // STATFS asks the server every time, and the kernel orders none of them.
+    let calls: Vec<_> = (0..CALLS)
+        .map(|_| {
+            let at = target(dir, 0);
+            thread::spawn(move || rustix::fs::statvfs(&at).map(drop))
+        })
+        .collect();
+    thread::sleep(Duration::from_secs(2));
+    let status = fs::read_to_string(format!("/proc/{}/status", process.id()))?;
+    let threads = status.lines().find(|l| l.starts_with("Threads:"));
+    let (answered, told) = std::sync::mpsc::channel();
+    let healthy = target(dir, 1);
+    thread::spawn(move || {
+        let done = (0..50).try_for_each(|i| {
+            let path = healthy.join(format!("during{i}"));
+            let mut file = File::create(&path)?;
+            file.write_all(b"served")?;
+            file.sync_all()?;
+            fs::metadata(&path)?;
+            rustix::fs::statvfs(&healthy)?;
+            Ok::<_, io::Error>(())
+        });
+        let _ = answered.send(done);
+    });
+    let done = told.recv_timeout(PROMPT);
+    let waiting = calls.iter().filter(|call| !call.is_finished()).count();
+    stuck.freeze(false)?;
+    check(|| "the other mount was starved".into(), done.is_ok())?;
+    done.map_err(io::Error::other)??;
+    check(
+        || format!("{waiting} of {CALLS} calls waited: the server was not stuck"),
+        waiting == CALLS,
+    )?;
+    for call in calls {
+        let call = call.join();
+        call.map_err(|_| io::Error::other("a caller panicked"))??;
+    }
+    println!("MOUNTS frozen server: {CALLS} calls stuck, {threads:?}, the other mount served");
+    for n in 0..2 {
+        control::ask(&socket, &Ask::Remove(target(dir, n)))?;
+    }
+    process.kill()?;
+    process.wait()?;
+    Ok(())
+}
+
 /// What `count` idle mounts cost the one process.
-fn idle(dir: &Path, server: &Server, count: usize) -> io::Result<()> {
+fn idle(dir: &Path, count: usize) -> io::Result<()> {
+    let servers = (0..count.div_ceil(PER_SERVER))
+        .map(|n| Server::lending(&format!("mounts-idle{count}-{n}")))
+        .collect::<io::Result<Vec<_>>>()?;
+    let addresses: Vec<String> = servers.iter().map(|s| s.address().to_string()).collect();
     folders(dir, count)?;
     let began = Instant::now();
-    let mut process = client_command(dir, server.address(), count)?.spawn()?;
+    let mut process = client_command(dir, addresses.join(","), count)?.spawn()?;
     until("mounted", || mounted(dir, count))?;
     let added = began.elapsed();
-    thread::sleep(Duration::from_secs(5));
+    // Past the sweep of the buffers and the life of a surplus thread.
+    thread::sleep(Duration::from_secs(25));
     let status = fs::read_to_string(format!("/proc/{}/status", process.id()))?;
     let field = |name: &str| {
         let line = status.lines().find(|l| l.starts_with(name));
@@ -326,6 +401,15 @@ fn idle(dir: &Path, server: &Server, count: usize) -> io::Result<()> {
         field("VmRSS:"),
         field("VmLck:")
     );
+    check(
+        || format!("an idle mount has memory locked: {}", field("VmLck:")),
+        field("VmLck:") == "0 kB",
+    )?;
+    let threads: usize = field("Threads:").parse().map_err(io::Error::other)?;
+    check(
+        || format!("{threads} threads for {count} idle mounts"),
+        threads <= 8,
+    )?;
     unmount_all(dir, count)?;
     check(
         || "the client did not end".into(),
@@ -396,8 +480,10 @@ fn parent() -> io::Result<()> {
     killed_with_a_store(&each("store")?, &server)?;
     killed_without_a_store(&each("bare")?, &server)?;
     upgraded(&each("upgrade")?, &server)?;
-    for count in [1, 10] {
-        idle(&each(&format!("idle{count}"))?, &server, count)?;
+    let stuck = Server::lending("mounts-stuck")?;
+    frozen(&each("frozen")?, &stuck, &server)?;
+    for count in [1, 10, 100] {
+        idle(&each(&format!("idle{count}"))?, count)?;
     }
     fs::remove_dir_all(base)
 }

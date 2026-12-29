@@ -8,6 +8,7 @@ use crate::{
     log,
     nfs::{self, Access, OpenId, Route},
     owner::State,
+    pool::{self, End},
     ring,
     sync::lock,
     tree::Handle,
@@ -28,7 +29,6 @@ use std::{
         Arc, Weak,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -38,6 +38,48 @@ const RENEWAL: Duration = Duration::from_millis(100);
 const LEAVE: Duration = Duration::from_secs(10);
 /// How often an unmount looks whether the server took something more.
 const LOOK: Duration = Duration::from_millis(100);
+
+/// Run `link`, of the id `spent`, and when that id is over the next one's.
+fn keep_lent(
+    mount: Weak<Mount>,
+    link: Arc<Link>,
+    route: Route,
+    spent: ownership::OwnerId,
+) -> io::Result<()> {
+    link.start(Arc::new(route), move |ended| {
+        log(format_args!("the owner link ended: {ended:?}"));
+        // A link may not go on under an id that is spent; another ending is
+        // for good.
+        if ended == Ended::NewOwner {
+            next_link(mount, route, spent, Duration::ZERO);
+        }
+    })
+}
+
+/// After `pause`, start the link that follows the one of `spent`, once there
+/// may be one.
+fn next_link(mount: Weak<Mount>, route: Route, spent: ownership::OwnerId, pause: Duration) {
+    let pool = match pool::pool() {
+        Ok(pool) => pool,
+        Err(e) => return log(format_args!("no thread for a new link: {e}")),
+    };
+    pool.after(pause, move || {
+        let Some(held) = mount.upgrade() else { return };
+        match held.next_owner(spent) {
+            Ok(Some(owner)) => {
+                let link = held.line(owner);
+                if let Err(e) = keep_lent(mount, link, route, owner) {
+                    log(format_args!("no new link: {e}"));
+                }
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => log(format_args!("no new owner id: {e}")),
+        }
+        drop(held);
+        next_link(mount, route, spent, RENEWAL);
+    });
+}
 
 /// The server did not say.
 struct Unanswered;
@@ -163,37 +205,12 @@ impl Mount {
         // An id set aside is said first, until the server has its grants back:
         // the client that carries it lives on, so nothing else ends them.
         let unreturned = self.owner.spent()?;
-        let mut spent = unreturned.unwrap_or(owner);
-        let mut link = self.line(spent);
+        let spent = unreturned.unwrap_or(owner);
+        let link = self.line(spent);
         if unreturned.is_some() {
             link.renew();
         }
-        let mount = Arc::downgrade(self);
-        thread::Builder::new().spawn(move || {
-            loop {
-                let ended = link.run(&route);
-                log(format_args!("the owner link ended: {ended:?}"));
-                // A link may not go on under an id that is spent; another
-                // ending is for good.
-                if ended != Ended::NewOwner {
-                    return;
-                }
-                link = loop {
-                    let Some(mount) = mount.upgrade() else { return };
-                    match mount.next_owner(spent) {
-                        Ok(Some(owner)) => {
-                            spent = owner;
-                            break mount.line(owner);
-                        }
-                        Ok(None) => {}
-                        Err(e) => log(format_args!("no new owner id: {e}")),
-                    }
-                    drop(mount);
-                    thread::sleep(RENEWAL);
-                };
-            }
-        })?;
-        Ok(())
+        keep_lent(Arc::downgrade(self), link, route, spent)
     }
 
     /// Take the platform's word from `platform`, and borrow folders only if
@@ -217,14 +234,16 @@ impl Mount {
             .map_err(io::Error::other)
     }
 
-    /// Do what the platform says, on a thread of its own.
-    pub(in crate::mount) fn listen(self: &Arc<Self>) -> io::Result<()> {
+    /// Do what the platform says.
+    pub(in crate::mount) fn listen(self: &Arc<Self>, end: &Arc<End>) -> io::Result<()> {
         let Some((platform, ..)) = self.platform.get() else {
             return Ok(());
         };
-        let (platform, mount) = (platform.clone(), Arc::downgrade(self));
-        thread::Builder::new().spawn(move || {
-            platform.hear(|word| {
+        let (there, mount) = (Arc::downgrade(self), Arc::downgrade(self));
+        platform.listen(
+            end,
+            move || there.strong_count() > 0,
+            move |word| {
                 let Some(mount) = mount.upgrade() else {
                     return false;
                 };
@@ -237,9 +256,8 @@ impl Mount {
                         .inspect_err(|e| log(format_args!("the platform's word: {e}")))
                         .is_ok(),
                 }
-            });
-        })?;
-        Ok(())
+            },
+        )
     }
 
     /// The id of the next link, after the one of `spent`: the one a loss made,
@@ -264,17 +282,23 @@ impl Mount {
         let mount = Arc::clone(self);
         let link = lock(&self.link).clone();
         let line = link.clone();
-        let left = thread::Builder::new().spawn(move || {
-            if line.is_none_or(|link| link.leave()) {
-                // Nobody listens once it is given up.
-                let _ = done.send(mount.client.depart());
-            }
+        let left = pool::pool().map(|pool| {
+            pool.run(move || {
+                if line.is_none_or(|link| link.leave()) {
+                    // Nobody listens once it is given up.
+                    let _ = done.send(mount.client.depart());
+                }
+            });
         });
         let why = match left {
-            Ok(_thread) => self.while_taken(&told),
+            Ok(()) => self.while_taken(&told),
             Err(e) => Some(e.to_string()),
         };
         let Some(why) = why else {
+            // Nothing is owed: its connection goes too.
+            if let Some(link) = link {
+                link.stop();
+            }
             return;
         };
         if let Some(link) = link {
