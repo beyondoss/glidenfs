@@ -893,8 +893,8 @@ fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
             let after = server.processes()?;
             println!("MOUNTED server processes {before:?} before, {after:?} after");
             check(
-                || "a server process lived through the restart".into(),
-                before.iter().all(|pid| !after.contains(pid)) && before.len() > 1,
+                || "the server is not one process, a new one after the restart".into(),
+                before.len() == 1 && after.len() == 1 && before != after,
             )
         });
         model(20, false, true)?;

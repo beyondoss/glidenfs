@@ -174,8 +174,7 @@ impl Server {
         self.child.id()
     }
 
-    /// The launcher and every process under it, which is where an export is
-    /// served.
+    /// The server and every process under it: it is to be alone.
     pub(crate) fn processes(&self) -> Result<Vec<u32>> {
         let mut all = vec![self.child.id()];
         let mut at = 0;
