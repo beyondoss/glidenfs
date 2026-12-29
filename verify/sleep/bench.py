@@ -1,19 +1,17 @@
 """The machine the exam runs on: object store, GlideFS, volumes on ext4 on ublk, the launcher, sandboxes and callers.
-Root, on a throwaway machine only. <dir> holds bin/{glidefs,glidenfs,glidenfs-prepare,launcher[-PLANT]},
+Root, on a throwaway machine only. <dir> holds bin/{glidefs,glidenfs,launcher[-PLANT]},
 kit/{firecracker,vmlinux-x86_64} and out/."""
 import ast, base64, collections, fcntl, json, os, re, resource, secrets, select, shutil, signal, socket, struct, subprocess, threading, time
 import hashlib, http.client, traceback, urllib.error, urllib.request
 
 WORK = "/srv/sl"                # every parent of a volume root is root's and writable by no one else
 DURABLE = f"{WORK}/durable"     # GlideFS's cache and the launcher's state: the part a power cut may damage
-CG = "/sys/fs/cgroup/gnfs-sleep"
+IDS = "268435456"                # the host ids of every server and volume
 KEY, KEYSECRET = "benchkey", "benchsecret0123456789"
 S3LOG = f"{WORK}/s3.access.log"
 HOST = "10.50.0.1"
 API = f"http://{HOST}:9113"       # GlideFS, on an address a launcher in another network namespace reaches too
-CG2 = "/sys/fs/cgroup/gnfs-sleep-b"
 STRANGER = "10.50.3.250"         # a caller no grant names
-USER = 5000
 SIZE_GB = 1024
 
 
@@ -155,12 +153,6 @@ class Bench:
             sh("dmsetup", "create", "durable", "--table", f"0 {self.sectors} flakey {self.loop} 0 1 0")
             sh("mkfs.ext4", "-q", "-F", "/dev/mapper/durable")
             sh("mount", "/dev/mapper/durable", DURABLE)
-        with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
-            f.write("+cpu +io +memory +pids")
-        for cg in (CG, CG2):
-            os.makedirs(cg, exist_ok=True)
-            for f in ("", "/cgroup.procs", "/cgroup.subtree_control", "/cgroup.threads"):
-                os.chown(cg + f, USER, USER)
         self.start_s3()
         self.gfs = GlideFS(self)
         self.gfs.start()
@@ -208,8 +200,7 @@ class Bench:
             g.kill()
         for l in self.launchers:
             l.kill()
-        kill_cgroup(CG)
-        kill_cgroup(CG2)
+        kill_servers()
         for g in self.others:
             g.kill()
         if self.gfs:
@@ -225,9 +216,11 @@ class Bench:
         sh("dmsetup", "resume", "durable")
         for v in self.volumes:
             v.shut_down()
+        for l in self.launchers:  # held, so that none starts the next server
+            l.freeze()
+        kill_servers()
         for l in self.launchers:
             l.kill()
-        kill_cgroup(CG)
         for v in self.volumes:  # while GlideFS answers: even a shut down file system touches its device to unmount
             sh("umount", "-l", v.root, check=False)
         self.gfs.kill()
@@ -287,22 +280,31 @@ class Bench:
         return l
 
 
-def kill_cgroup(path):
-    if os.path.exists(f"{path}/cgroup.kill"):
-        with open(f"{path}/cgroup.kill", "w") as f:
-            f.write("1")
-
-
-def cgroup_pids(root):
-    return [int(p) for d, _, files in os.walk(root) if "cgroup.procs" in files for p in read(f"{d}/cgroup.procs").split()]
-
-
 def cmdline(pid):
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return f.read().split(b"\0")
     except OSError:
         return []
+
+
+def server_pids(state=DURABLE):
+    """The launchers' servers, or those of the launcher whose state directory is `state`."""
+    prefix, found = f"{state}/".encode(), []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            a = cmdline(int(d))
+            if len(a) > 2 and a[1] == b"--control" and a[2].startswith(prefix):
+                found.append(int(d))
+    return found
+
+
+def kill_servers():
+    for pid in server_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 # ---------------------------------------------------------------- GlideFS, settings as the lab node, one ublk queue a device
@@ -384,7 +386,6 @@ class Volume:
         self.bench, self.i, self.name, self.port = bench, index, f"vol{index}", 2100 + index
         self.peer = f"10.50.{index // 200}.{10 + index % 200}"
         self.root = f"{WORK}/vol/{index}"
-        self.base = 200_000_000 + index * (1 << 22)
         self.extra = list(extra)
         self.grant = [HOST, self.peer]
         self.pool = self.inc = self.guest = None
@@ -437,17 +438,17 @@ class Volume:
                     f.write(b"x" * 64)
 
     def line(self, suffix=""):
-        return (f"{self.name} {self.port} {self.base} {self.root}{suffix} {self.pool} {self.inc} {self.generation} "
+        return (f"{self.name} {self.port} {self.root}{suffix} {self.pool} {self.inc} {self.generation} "
                 f"{','.join(self.grant)} {' '.join(self.extra)}").rstrip()
 
 
 # ---------------------------------------------------------------- the launcher, as its caller sees it
 class Launcher:
-    def __init__(self, bench, volumes, hold_ms, plant, flags, state, binary, address=HOST, api=API, netns=None, cgroup=CG,
+    def __init__(self, bench, volumes, hold_ms, plant, flags, state, binary, address=HOST, api=API, netns=None,
                  suffix="", tokens=None):
         """`suffix`: where this server mounts the volumes. `tokens`: what another server handed it, as if it had kept it."""
         self.binary = binary
-        self.address, self.api, self.netns, self.cgroup, self.suffix, self.tokens = address, api, netns, cgroup, suffix, tokens or {}
+        self.address, self.api, self.netns, self.suffix, self.tokens = address, api, netns, suffix, tokens or {}
         self.bench, self.volumes, self.hold_ms, self.plant, self.flags, self.state = bench, volumes, hold_ms, plant, flags, state
         self.proc, self.lines = None, []  # (microseconds, volume, text)
 
@@ -458,7 +459,6 @@ class Launcher:
 
     def start(self):
         os.makedirs(f"{self.state}/gates", exist_ok=True)
-        os.makedirs(f"{self.state}/claims", exist_ok=True)
         self.write_volumes()
         os.makedirs(f"{self.state}/kept", exist_ok=True)
         for name, token in self.tokens.items():
@@ -470,8 +470,8 @@ class Launcher:
         enter = ["nsenter", f"--net=/run/netns/{self.netns}"] if self.netns else []
         binary = f"{self.bench.bin}/launcher" + (f"-{self.plant}" if self.plant else "")
         self.proc = subprocess.Popen([*enter, binary, "--state", self.state, "--address", self.address, "--api", self.api,
-                                      "--glidenfs", f"{self.bench.bin}/{self.binary}", "--prepare", f"{self.bench.bin}/glidenfs-prepare",
-                                      "--cgroup", self.cgroup, "--user", str(USER), "--hold-ms", str(self.hold_ms), "--slots", "256",
+                                      "--glidenfs", f"{self.bench.bin}/{self.binary}", "--ids", IDS,
+                                      "--hold-ms", str(self.hold_ms),
                                       "--", *self.flags],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=open(f"{self.bench.out}/launcher.err", "a"),
                                      text=True)
@@ -553,6 +553,10 @@ class Launcher:
 
     def update(self):
         open(f"{self.state}/gates/update", "w").close()
+
+    def freeze(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGSTOP)
 
     def kill(self):
         if self.proc and self.proc.poll() is None:

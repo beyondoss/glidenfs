@@ -4,6 +4,17 @@ set -eu
 [ "$$" -eq 1 ] || exit 2
 export PATH=/bin
 /bin/busybox --install -s /bin
+# A confined server pivots to a root of its own, which the initramfs does not
+# allow: a confined guest runs from a copy of it on tmpfs.
+if [ -f /confined ] && [ ! -f /switched ]; then
+    mkdir /newroot
+    mount -t tmpfs -o mode=755 tmpfs /newroot
+    for entry in /* /.[!.]*; do
+        if [ "$entry" != /newroot ] && [ -e "$entry" ]; then cp -a "$entry" /newroot/; fi
+    done
+    : >/newroot/switched
+    exec switch_root /newroot /init
+fi
 mount -t devtmpfs devtmpfs /dev
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 stty -echo

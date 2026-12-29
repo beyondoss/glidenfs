@@ -7,10 +7,10 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-CRATES = [ROOT / "crates/kernels", ROOT / "crates/state", ROOT / "crates/glidenfs", ROOT / "crates/prepare",
+CRATES = [ROOT / "crates/kernels", ROOT / "crates/state", ROOT / "crates/glidenfs",
           ROOT / "crates/client"]
 RED = ("verus: refused", "tests: ", "surface: ", "server: ", "model: ", "sweep: ", "gate: ", "powercut: ",
-       "ownercut: ", "prepare: ", "client: ", "lent: ", "binary: ")
+       "ownercut: ", "client: ", "lent: ", "binary: ")
 
 
 def patches():

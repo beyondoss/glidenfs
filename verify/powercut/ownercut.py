@@ -13,7 +13,7 @@ keeps no more room for the grant than at the last SYNC it had answered; and it
 never answers a position below one a SYNC had acknowledged. This is what decides whether ext4 keeps the
 order of metadata operations that `owner/` rests on.
 
-    ownercut.py --work DIR --server BIN --confined PREPARE [--cuts N] [--seeds 1,2] [--groups N]
+    ownercut.py --work DIR --server BIN [--cuts N] [--seeds 1,2] [--groups N]
 """
 import argparse
 import itertools
@@ -594,7 +594,6 @@ def main():
     p.add_argument("--work", required=True)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--server", required=True)
-    p.add_argument("--confined", required=True, metavar="PREPARE")
     p.add_argument("--port", type=int, default=27000)
     p.add_argument("--seeds", default="1,2,3")
     p.add_argument("--groups", type=int, default=60)
@@ -610,10 +609,9 @@ def main():
         sys.exit("run as root")
     os.umask(0o022)
     a.out.mkdir(parents=True, exist_ok=True)
-    pc.PREPARE, pc.OWNERS = a.confined, True
+    pc.CONFINED, pc.OWNERS = True, True
     host = subprocess.check_output("ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'", shell=True, text=True).strip()
     pc.nfs4.HOST = nfs.server[0] = host
-    (pc.CGROUP / "cgroup.subtree_control").write_text("+cpu +io +memory +pids")
     ports = itertools.cycle(range(a.port + 100, a.port + PORTS))
     images = red = not_run = 0
     for seed in a.seed_list:

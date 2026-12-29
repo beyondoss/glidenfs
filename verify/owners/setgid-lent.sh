@@ -7,7 +7,7 @@
 # thrown away.
 #
 #   sudo bash verify/owners/setgid-lent.sh BINDIR
-#   BINDIR holds glidenfs (feature fixture), glidenfs-prepare and br_mount
+#   BINDIR holds glidenfs (feature fixture) and br_mount
 set -uo pipefail
 bin=${1:?BINDIR}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -46,10 +46,8 @@ head -c 32 /dev/urandom >$w/e/private/.glidenfs-key
 printf GNFSNEW1 >$w/e/private/.glidenfs-epoch
 chmod 600 $w/e/private/.glidenfs-key $w/e/private/.glidenfs-epoch
 chown -R 4294967294:4294967294 $w/e/private
-mkdir -p /sys/fs/cgroup/gnfs-lent-setgid
-"$bin/glidenfs-prepare" --user 5000:5000 --cgroup /sys/fs/cgroup/gnfs-lent-setgid \
-    --export "$ip" 20802 $w/e "$ip" 290000000 \
-    -- "$bin/glidenfs" --recovery --attested --owners </dev/null >$w/server.said 2>$w/server.err &
+bash "$here/serve.sh" "$bin/glidenfs" /run/gnfs-lent-setgid.sock 268435456 --recovery --attested --owners -- "$ip 20802 $w/e $ip" \
+    </dev/null >$w/server.said 2>$w/server.err &
 server=$!
 for _ in $(seq 100); do grep -qx READY $w/server.said && break; sleep 0.2; done
 grep -qx READY $w/server.said || fail "the server did not start"

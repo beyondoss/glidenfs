@@ -2,7 +2,7 @@
 //! volume, read again before each use (what the launcher says at each `ADD` is
 //! the truth about who is allowed):
 //!
-//! `NAME PORT BASE ROOT POOL INC GENERATION GRANT [prepare words...]`
+//! `NAME PORT ROOT POOL INC GENERATION GRANT [add words...]`
 //!
 //! `POOL`, `INC` and `GENERATION` are the control plane's facts of the disk:
 //! GlideFS refuses an attach whose placement generation is older than one it has
@@ -19,11 +19,9 @@ pub(crate) struct Args {
     pub(crate) address: String,
     pub(crate) api: String,
     pub(crate) glidenfs: PathBuf,
-    pub(crate) prepare: PathBuf,
-    pub(crate) cgroup: PathBuf,
-    pub(crate) user: u32,
+    /// `BASE[:COUNT]`, the host ids of the server and every volume.
+    pub(crate) ids: String,
     pub(crate) hold_ms: u64,
-    pub(crate) slots: usize,
     /// The server's flags, after `--`.
     pub(crate) flags: Vec<OsString>,
 }
@@ -64,11 +62,8 @@ impl Args {
             address: text("--address")?,
             api: text("--api")?,
             glidenfs: take("--glidenfs")?.into(),
-            prepare: take("--prepare")?.into(),
-            cgroup: take("--cgroup")?.into(),
-            user: u32::try_from(number("--user")?).map_err(io::Error::other)?,
+            ids: text("--ids")?,
             hold_ms: number("--hold-ms")?,
-            slots: usize::try_from(number("--slots")?).map_err(io::Error::other)?,
             flags,
         })
     }
@@ -78,13 +73,12 @@ impl Args {
 pub(crate) struct Spec {
     pub(crate) name: String,
     pub(crate) port: u16,
-    pub(crate) base: u64,
     pub(crate) root: PathBuf,
     pub(crate) pool: String,
     pub(crate) inc: String,
     pub(crate) generation: u64,
     pub(crate) grant: String,
-    /// Passed to `glidenfs-prepare --add` with the export.
+    /// Passed to `glidenfs add` with the export.
     pub(crate) words: Vec<String>,
 }
 
@@ -101,7 +95,6 @@ impl Volumes {
                 Ok(Spec {
                     name: next()?,
                     port: next()?.parse().map_err(io::Error::other)?,
-                    base: next()?.parse().map_err(io::Error::other)?,
                     root: next()?.into(),
                     pool: next()?,
                     inc: next()?,

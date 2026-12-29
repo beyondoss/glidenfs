@@ -146,22 +146,18 @@ done
 if [[ -n ${2:-} ]]; then
     add_tool "$(realpath -e "$2")" glidenfs
     add_tool "$(command -v setpriv)" setpriv
-    # The candidate runs as it ships, handed over by glidenfs-prepare, unless a
+    # The candidate runs as it ships, given its volumes by `glidenfs add`, unless a
     # step names the seam that needs the unconfined fixture entry.
     if [[ -n ${GLIDENFS_GUEST_FIXTURE:-} ]]; then
         echo "SERVER fixture: $GLIDENFS_GUEST_FIXTURE" >&2
     else
-        [[ -x ${GLIDENFS_PREPARE:-} ]] ||
-            { echo 'GLIDENFS_PREPARE must name glidenfs-prepare for a confined candidate.' >&2; exit 2; }
-        add_tool "$(realpath -e "$GLIDENFS_PREPARE")" glidenfs-prepare
-        # prepare runs these by their full paths; PID 1 keeps busybox's mount.
+        # `glidenfs add` runs these by their full paths; PID 1 keeps busybox's mount.
         mkdir -p "$root/usr/bin"
         for name in mount getent; do
             add_tool "$(realpath -e "/usr/bin/$name")" "host-$name"
             mv "$root/bin/host-$name" "$root/usr/bin/$name"
         done
-        # Nothing is printed: the recorded readers take the guest's stderr line by
-        # line, and bin/glidenfs-prepare among the tool hashes says it is confined.
+        # Nothing is printed: the recorded readers take the guest's stderr line by line.
         touch "$root/confined"
     fi
     if [[ ${GLIDENFS_TRACE_MOVES:-0} == 1 ]]; then

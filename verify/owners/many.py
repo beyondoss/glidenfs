@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Root, throwaway machine. many.py [CYCLES], binaries in /usr/local/bin: 256 exports with real owners handed over at once under one delegated unit."""
-import os, re, select, socket, subprocess, sys, time
+"""Root, throwaway machine. many.py [CYCLES], binaries in /usr/local/bin: 256 volumes with real owners added to one server."""
+import os, signal, subprocess, sys, time
+
+from killlib import Control, add, serving
 
 ip = subprocess.check_output("ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'", shell=True, text=True).strip()
-CYCLES = int(sys.argv[1]) if len(sys.argv) > 1 else 200
-BASE, WINDOW, PORT = 268435456, 1048576, 20000
+CYCLES = 200
+PORT = 20000
+BINARY, SOCKET, LOG = "/usr/local/bin/glidenfs", "/run/gnfs-many.sock", "/tmp/gnfs-many.err"
 
 
 def sh(c):
@@ -22,8 +25,8 @@ def volumes(count=257, size="16M", sizes={}):
            f" printf GNFSNEW1 >$r/private/.glidenfs-epoch; chmod 600 $r/private/.glidenfs-key $r/private/.glidenfs-epoch; chown -R 4294967294:4294967294 $r/private")
 
 
-def exports(ids, peers={}):
-    return " ".join(f"--export {ip} {PORT + i} /srv/many/e{i} {peers.get(i, ip)} {BASE + i * (WINDOW + 1)}" for i in ids)
+def words(i, peers={}):
+    return f"{ip} {PORT + i} /srv/many/e{i} {peers.get(i, ip)}"
 
 
 def tree():
@@ -46,65 +49,32 @@ def tree():
 
 def measure(tag):
     t = tree()
-    sup = [v for v in t.values() if "--handed-over" in v[0]]
-    kids = [v for v in t.values() if "--export-child" in v[0]]
-    cg = int(open("/sys/fs/cgroup/system.slice/gnfs-many.service/memory.current").read())
+    servers = list(t.values())
     avail = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1])
-    print(f"{tag}: processes {len(sup)}+{len(kids)} supervisor fds {sup[0][1]} threads {sup[0][2]} pss {sup[0][3] // 1024} MiB;"
-          f" export fds median {sorted(k[1] for k in kids)[len(kids) // 2]} max {max(k[1] for k in kids)} total {sum(k[1] for k in kids)};"
-          f" threads total {sum(k[2] for k in kids)}; export pss total {sum(k[3] for k in kids) // 1024} MiB; cgroup {cg >> 20} MiB; MemAvailable {avail // 1024} MiB;"
-          f" system fds {open('/proc/sys/fs/file-nr').read().split()[0]}", flush=True)
+    print(f"{tag}: processes {len(servers)} server fds {servers[0][1]} threads {servers[0][2]} pss {servers[0][3] // 1024} MiB;"
+          f" MemAvailable {avail // 1024} MiB; system fds {open('/proc/sys/fs/file-nr').read().split()[0]}", flush=True)
 
 
 class Server:
-    def __init__(self, ids, extra="", memory=536870912, peers={}):
-        sh("systemctl stop gnfs-many 2>/dev/null; systemctl reset-failed gnfs-many 2>/dev/null; rm -f /run/many.sock; true")
-        with open("/usr/local/bin/many-start.sh", "w") as f:
-            f.write(f"#!/bin/sh\ncg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\nexec /usr/local/bin/glidenfs-prepare --user 5000:5000 --cgroup \"$cg\" {exports(ids, peers)} -- "
-                    f"/usr/local/bin/glidenfs --cgroup \"$cg\" {memory} 1280 --launcher 256 --recovery --attested\n")
-        os.chmod("/usr/local/bin/many-start.sh", 0o755)
-        self.listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.listen.bind("/run/many.sock")
-        self.listen.listen(1)
-        relay = ("import os,socket;s=socket.socket(socket.AF_UNIX);s.connect('/run/many.sock');os.dup2(s.fileno(),0);os.dup2(s.fileno(),1);"
-                 "os.execv('/usr/local/bin/many-start.sh',['many-start.sh'])")
-        self.t0 = time.time()
-        sh(f"systemd-run --quiet --unit=gnfs-many -p Delegate=yes -p KillMode=control-group {extra} /usr/bin/python3 -c \"{relay}\"")
-        self.sock, _ = self.listen.accept()
-        self.buf = b""
-        self.states = []
+    def __init__(self, ids, peers={}):
+        self.volumes = [words(i, peers) for i in ids]
+        self.start()
+
+    def start(self):
+        t = time.time()
+        self.proc = serving(BINARY, SOCKET, self.volumes, within=600, stderr=open(LOG, "a"))
+        self.took = time.time() - t
+        self.control = Control(SOCKET)
 
     def line(self, timeout=120):
-        while True:
-            while b"\n" not in self.buf:
-                if not select.select([self.sock], [], [], timeout)[0]:
-                    return None
-                got = self.sock.recv(65536)
-                if not got:
-                    return None
-                self.buf += got
-            l, self.buf = self.buf.split(b"\n", 1)
-            l = l.decode()
-            if not l.startswith(("BUSY ", "IDLE ")):
-                # A clean stop that saved state says `clean TOKEN`.
-                return re.sub(r"^(STOPPED \S+ \S+ clean) [0-9a-f]{64}$", r"\1", l)
+        return self.control.until(lambda l: True, timeout)
 
     def journal(self):
-        return sh("journalctl -u gnfs-many --since -5min -o cat | tail -15")
-
-    def ready(self, n):
-        ready = 0
-        while True:
-            l = self.line()
-            assert l is not None, ("no READY", ready, self.journal())
-            if l == "READY":
-                return time.time() - self.t0, ready
-            assert l.startswith("READY "), (l, self.journal())
-            ready += 1
+        return sh(f"tail -n 15 {LOG}")
 
     def stop_all(self, ids):
         t = time.time()
-        self.sock.sendall("".join(f"STOP {ip} {PORT + i}\n" for i in ids).encode())
+        self.control.tell("\n".join(f"STOP {ip} {PORT + i}" for i in ids))
         ends = []
         while len(ends) < len(ids):
             l = self.line()
@@ -114,14 +84,16 @@ class Server:
         dirty = [l for l, _ in ends if not l.endswith(" clean")]
         return ends[len(ends) // 2][1], ends[-1][1], dirty
 
+    def kill(self):
+        """Every volume stops at once."""
+        self.proc.kill()
+        self.proc.wait()
+        self.control.close()
+
     def close(self):
-        self.sock.close()
-        self.listen.close()
-        for _ in range(600):
-            if subprocess.run("systemctl is-active -q gnfs-many", shell=True).returncode:
-                break
-            time.sleep(0.1)
-        os.remove("/run/many.sock")
+        self.control.close()
+        self.proc.send_signal(signal.SIGTERM)
+        self.proc.wait(120)
 
 
 def pct(v, p):
@@ -130,6 +102,8 @@ def pct(v, p):
 
 
 def main():
+    global CYCLES
+    CYCLES = int(sys.argv[1]) if len(sys.argv) > 1 else CYCLES
     volumes()
     all_ids = list(range(256))
     starts, stops = [], []
@@ -137,10 +111,9 @@ def main():
         sh("sync; echo 3 >/proc/sys/vm/drop_caches")
         before = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1])
         s = Server(all_ids)
-        took, ready = s.ready(256)
-        starts.append(took)
+        starts.append(s.took)
         after = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1])
-        print(f"start {round_}: {ready} READY lines, all ready in {took:.2f} s; host MemAvailable fell {(before - after) // 1024} MiB", flush=True)
+        print(f"start {round_}: 256 volumes added in {s.took:.2f} s; host MemAvailable fell {(before - after) // 1024} MiB", flush=True)
         time.sleep(3)
         measure(f"idle {round_}")
         if round_ == 0:
@@ -157,35 +130,25 @@ def main():
     print(f"start-all n=5 median {pct(starts, .5):.2f} max {max(starts):.2f}; stop-all median {pct(stops, .5):.2f} max {max(stops):.2f}", flush=True)
 
     s = Server(list(range(255)))
-    s.ready(255)
     time.sleep(3)
     measure("255 running")
-    CG = "/sys/fs/cgroup/system.slice/gnfs-many.service"
-    add = ["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", CG, "--add", *exports([255]).split()]
     ready_ms, stop_ms = [], []
     for n in range(CYCLES):
         t = time.time()
-        p = subprocess.run(add, stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
+        p = add(BINARY, SOCKET, words(255))
         assert p.returncode == 0, p.stderr
         got = s.line()
         assert got == f"READY {ip} {PORT + 255}", (n, got, s.journal())
         ready_ms.append((time.time() - t) * 1000)
         t = time.time()
-        s.sock.sendall(f"STOP {ip} {PORT + 255}\n".encode())
+        s.control.tell(f"STOP {ip} {PORT + 255}")
         got = s.line()
         assert got == f"STOPPED {ip} {PORT + 255} clean", (n, got, s.journal())
         stop_ms.append((time.time() - t) * 1000)
         if n in (0, 9, CYCLES - 1):
             measure(f"after cycle {n + 1}")
     print(f"add->READY n={CYCLES} p50 {pct(ready_ms, .5):.1f} ms p95 {pct(ready_ms, .95):.1f} ms; STOP->STOPPED p50 {pct(stop_ms, .5):.1f} p95 {pct(stop_ms, .95):.1f} ms", flush=True)
-    # the 257th
-    p = subprocess.run(add, stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
-    assert s.line() == f"READY {ip} {PORT + 255}"
-    p = subprocess.run(["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", CG, "--add", *exports([256]).split()], stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
-    got = s.line()
-    print(f"the 257th: {got} (prepare rc {p.returncode})", flush=True)
-    assert got and got.startswith("REFUSED ADD ") and got.endswith(" full")
-    half, last, dirty = s.stop_all(all_ids)
+    half, last, dirty = s.stop_all(range(255))
     assert not dirty
     s.close()
     assert not tree()

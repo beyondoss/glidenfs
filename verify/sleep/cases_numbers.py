@@ -1,7 +1,7 @@
 """11: numbers. Every time is from the resume of a paused guest to the reply of its first look at a file it has never
 seen, after its volume slept by the core's own rule (lease lapse, then the hold time). Without the power-cut device."""
 import os, statistics, subprocess, time
-from bench import CG, HOST, USER, Mount, attempt, check, serving
+from bench import HOST, IDS, Mount, attempt, check, serving
 
 FILES = 300
 
@@ -104,11 +104,10 @@ def awake(b, plant, cycles, rounds=5, ops=2000):
             got["launcher"].append(measure())
             L.kill()
             time.sleep(3)
-            # As under the launcher, the server starts inside its own cgroup.
-            join = ["sh", "-c", f"echo $$ > {CG}/supervisor/cgroup.procs && exec \"$@\"", "sh"]
-            server = subprocess.Popen([*join, f"{b.bin}/glidenfs-prepare", "--user", f"{USER}:{USER}", "--claims", f"{b.out}/claims{r}", "--cgroup", CG,
-                                       "--export", HOST, str(v.port), v.root, ",".join(v.grant), str(v.base), "--", f"{b.bin}/glidenfs", "--cgroup", CG,
-                                       str(1 << 30), "2048", "--recovery", "--attested"], stdout=subprocess.PIPE, stderr=open(command, "a"), text=True)
+            serve = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "owners", "serve.sh")
+            volume = f"{HOST} {v.port} {v.root} {','.join(v.grant)} {' '.join(v.extra)}"
+            server = subprocess.Popen(["bash", serve, f"{b.bin}/glidenfs", f"/run/gnfs-awake{r}.sock", IDS, "--recovery", "--attested",
+                                       "--", volume], stdout=subprocess.PIPE, stderr=open(command, "a"), text=True)
             check(server.stdout.readline().strip().startswith("READY"), "the command-line server never got ready")
             got["command-line"].append(measure())
             server.terminate()

@@ -50,7 +50,7 @@ class Service(Guest):
 @contextmanager
 def service(directory, name, args, **options):
     env = {k: v for k, v in os.environ.items()
-           if k == "GLIDENFS_PREPARE" or not k.startswith(("GLIDENFS_", "SUITE_"))}
+           if not k.startswith(("GLIDENFS_", "SUITE_"))}
     env.update(options, TMPDIR="/dev/shm")
     with (directory / f"{name}.log").open("x") as output, (directory / f"{name}.stderr").open("xb") as errors:
         with subprocess.Popen(["bash", *args], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

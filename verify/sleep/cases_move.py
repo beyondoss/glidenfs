@@ -3,7 +3,7 @@ each with its own GlideFS, state and server; the service address moves between t
 name (with the control plane's facts of its disk: pool, incarnation, a newer placement generation) and, if the first
 could say it, the token. Nothing in the server or the core is for this."""
 import os, subprocess, time
-from bench import CG2, HOST, GlideFS, Mount, attempt, check, read, serving, sh, wait_for
+from bench import HOST, GlideFS, Mount, attempt, check, read, serving, sh, wait_for
 
 
 def namespace(name, address):
@@ -79,7 +79,7 @@ def move(b, plant, cycles):
     other = GlideFS(b, "-b", 9114)
     other.start()
     b.others.append(other)
-    where = dict(api=other.url, cgroup=CG2, suffix="-b")
+    where = dict(api=other.url, suffix="-b")
 
     def pair(n, v):
         v.old, v.new, v.server = f"old{n}", f"new{n}", f"10.50.6.{n}"

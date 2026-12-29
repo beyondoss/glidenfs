@@ -1,12 +1,14 @@
-"""What kill_prepare.py and kill_discard.py share. Root, on a machine that is thrown away."""
-import os, re, select, subprocess, sys, time
+"""What the scripts that serve volumes share. Root, on a machine that is thrown away."""
+import os, re, select, socket, subprocess, sys, time
 
 # A clean stop that saved state says `clean TOKEN`: the checks read `clean`.
 TOKEN = re.compile(r"^(STOPPED \S+ \S+ clean) [0-9a-f]{64}$")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ip = subprocess.check_output("ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'", shell=True, text=True).strip()
-USER = "5000"
+# The host ids every volume's ids are shifted into.
+IDS = "268435456"
+SERVE = os.path.join(HERE, "serve.sh")
 
 
 def sh(c):
@@ -39,8 +41,7 @@ def processes():
             except OSError:
                 continue
             first = c.split(b"\0")
-            if state != "Z" and (b"glidenfs" in first[0] or b"--hold-namespace" in first or b"--mount" in first or b"X-mount" in c
-                                 or first[0] == b"/proc/self/exe"):
+            if state != "Z" and (b"glidenfs" in first[0] or b"X-mount" in c):
                 out.append((p, c.replace(b"\0", b" ")[:80]))
     return out
 
@@ -76,6 +77,42 @@ class Lines:
             l = self.get(max(0, end - time.time()))
             if l is None or pred(l):
                 return l
+
+
+def serving(binary, sock, volumes=(), flags=("--recovery", "--attested"), within=90, **popen):
+    """serve.sh, past its READY: the process is the server. Each of `volumes` is the words of one `glidenfs add`."""
+    p = subprocess.Popen(["bash", SERVE, binary, sock, IDS, *flags, "--", *volumes], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **popen)
+    if Lines(p.stdout).until(lambda l: l == "READY", within) is None:
+        p.kill()
+        p.wait()
+        raise RuntimeError(f"the server did not serve {list(volumes)}")
+    return p
+
+
+def add_command(binary, sock, words):
+    return [binary, "add", "--control", sock, "--ids", IDS, *words.split()]
+
+
+def add(binary, sock, words):
+    return subprocess.run(add_command(binary, sock, words), capture_output=True, text=True, timeout=60)
+
+
+class Control:
+    """A client of the control socket. BUSY and IDLE are passed over."""
+
+    def __init__(self, sock):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(sock)
+        self.lines = Lines(self.sock)
+
+    def tell(self, line):
+        self.sock.sendall(f"{line}\n".encode())
+
+    def until(self, pred, timeout=30):
+        return self.lines.until(lambda l: not l.startswith(("BUSY ", "IDLE ")) and pred(l), timeout)
+
+    def close(self):
+        self.sock.close()
 
 
 def fail(n, why, extra=""):

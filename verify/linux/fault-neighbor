@@ -38,20 +38,15 @@ neighbor_relays() {
 }
 
 neighbor_socket() {
-    # 127.0.0.1 as uid 1000, or a confined supervisor on 10.0.2.15.
+    # 127.0.0.1 as uid 1000, or a confined server, which is root, on 10.0.2.15.
     at=0100007F uid=1000
-    if [ -f /confined ]; then at=0F02000A uid=5000; fi
+    if [ -f /confined ]; then at=0F02000A uid=0; fi
     socket=$(awk -v addr="$at:$1" -v uid="$uid" '$2 == addr && $4 == "0A" && $8 == uid {print $10}' /proc/net/tcp)
     test "$socket" -gt 0 || exit 1
     for fd in /proc/"$server"/fd/*; do
         if [ "$(readlink "$fd")" = "socket:[$socket]" ]; then echo "$socket"; return; fi
     done
     exit 1
-}
-
-# The process of each export, under the supervisor.
-export_processes() {
-    cat /proc/"$server"/task/"$server"/children
 }
 
 neighbor_identity() {
@@ -75,7 +70,6 @@ neighbor_ready() {
         if grep -qx READY /run/fault-ready; then
             neighbor_identity
             identity=$current
-            exports=$(export_processes)
             phase=before
             echo READY
             return
@@ -89,8 +83,6 @@ neighbor_ready() {
 neighbor_observe() {
     neighbor_identity
     test "$identity" = "$current"
-    # Neither export's process was replaced.
-    test "$exports" = "$(export_processes)"
     test "$(stat -c %s "$healthy/data")" = 1048576
     fault-dd if="$healthy/data" iflag=direct bs=4096 count=1 of=/run/healthy status=none
     test "$(stat -c %s /run/healthy)" = 4096
@@ -129,15 +121,10 @@ neighbor_reattach() {
     test -z "$witness"
     test -s "$(private_dir /export)/.glidenfs-clients"
     return_identity before
-    exports=$(export_processes)
     kill -KILL "$server"
     status=0
     wait "$server" || status=$?
     test "$status" -eq 137
-    # The kernel kills the supervisor's processes; they hold the volume until gone.
-    for pid in $exports; do
-        while kill -0 "$pid" 2>/dev/null; do usleep 10000; done
-    done
     # The two one-shot relays also inherited the data directory.
     if [ ! -f /confined ]; then
         wait "$fault_relay" || :

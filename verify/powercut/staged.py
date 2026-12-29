@@ -151,8 +151,11 @@ def cut(a, w, entries, sectorsize, point, port):
 
 
 def run(a):
-    # A start reopens a recorded folder by handle, through the helper.
-    powercut.HELPER_BY_SUDO = True
+    # A start reopens a recorded folder by handle: CAP_DAC_READ_SEARCH, from the
+    # capabilities of the server and of the test binary that applies.
+    powercut.BY_HANDLE = True
+    for binary in (a.server, a.staged):
+        powercut.sh("setcap", "cap_dac_read_search=p", binary)
     top = Path(a.work)
     shutil.rmtree(top, ignore_errors=True)
     images = red = empty = 0

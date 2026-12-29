@@ -4,7 +4,7 @@
 # systemd unit.
 #
 #   sudo bash verify/owners/gate.sh BINDIR     BINDIR holds glidenfs (features
-#                                              fixture) and glidenfs-prepare
+#                                              fixture)
 set -uo pipefail
 bin=${1:?BINDIR}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -14,9 +14,9 @@ failed=0
 check() { local name=$1; shift; if "$@" >/tmp/check.out 2>&1; then echo "PASS $name"; else echo "FAIL $name: $(tail -5 /tmp/check.out)"; failed=1; fi; }
 wait_for() { local i; for i in $(seq 100); do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
 ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
-user=5000
-install -m755 "$bin/glidenfs" "$bin/glidenfs-prepare" /usr/local/bin/
-install -m755 "$here/probe.py" /usr/local/bin/gate-probe.py
+ids=268435456
+install -m755 "$bin/glidenfs" /usr/local/bin/
+install -m755 "$here/serve.sh" /usr/local/bin/gnfs-serve.sh
 sh "$here/ext4root.sh" -u /srv/owners
 rm -rf /srv/owners /run/gate-held /run/gate-restarted /var/lib/glidenfs
 new_root() {
@@ -34,76 +34,68 @@ new_root /srv/owners/e1
 new_root /srv/owners/e2
 echo secret >/srv/owners/e2/v000/secret
 
-# The server without --cgroup needs a directory only for the claims to name.
-mkdir -p /sys/fs/cgroup/gnfs-gate
-prepare=(/usr/local/bin/glidenfs-prepare --user $user:$user --cgroup /sys/fs/cgroup/gnfs-gate)
-server=(/usr/local/bin/glidenfs --recovery --attested)
-one=(--export "$ip" 20491 /srv/owners/e1 "$ip" 268435456)
-two=(--export "$ip" 20492 /srv/owners/e2 "$ip" 269484033)
+glidenfs=/usr/local/bin/glidenfs
+sock=/run/gnfs-gate.sock
+one="$ip 20491 /srv/owners/e1 $ip"
+two="$ip 20492 /srv/owners/e2 $ip"
+serve=(/usr/local/bin/gnfs-serve.sh $glidenfs $sock $ids --recovery --attested --)
+# serve_volumes NAME VOLUME...: in the background, its pid in $server_pid.
+serve_volumes() {
+    local name=$1; shift
+    "${serve[@]}" "$@" </dev/null >/tmp/$name.said 2>/tmp/$name.err &
+    server_pid=$!
+}
 
-echo "== refusals: the export does not start, and says why"
-refuses() { # name, expected words, command...
+echo "== refusals: the volume is not added, and add says why"
+refuses() { # name, expected words, ADD words... (IDS=base for another window)
     local name=$1 words=$2; shift 2
-    if timeout 30 "$@" </dev/null >/tmp/refused.out 2>&1; then echo "FAIL $name: started"; failed=1
+    if timeout 30 $glidenfs add --control $sock --ids "${IDS:-$ids}" "$@" </dev/null >/tmp/refused.out 2>&1; then echo "FAIL $name: added"; failed=1
     elif grep -q "$words" /tmp/refused.out; then echo "PASS $name"
     else echo "FAIL $name: $(cat /tmp/refused.out)"; failed=1; fi
 }
+serve_volumes refusals
+check refusals-server wait_for grep -qx READY /tmp/refusals.said
 chmod 755 /srv/owners/e1
-refuses root-mode "mode 0700" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
+refuses root-mode "mode 0700" $one
 chmod 700 /srv/owners/e1; chmod 777 /srv/owners
-refuses writable-parent "someone besides root" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
+refuses writable-parent "someone besides root" $one
 chmod 755 /srv/owners
 # A directory of a shared file system is no volume root.
 mkdir -p /srv/owners/plain/v000 /srv/owners/plain/private; chmod 700 /srv/owners/plain
 chown 4294967294:4294967294 /srv/owners/plain/private; chmod 700 /srv/owners/plain/private
-refuses not-a-file-system-of-its-own "root directory of an ext4" "${prepare[@]}" --export "$ip" 20491 /srv/owners/plain "$ip" 268435456 -- "${server[@]}"
+refuses not-a-file-system-of-its-own "root directory of an ext4" "$ip" 20491 /srv/owners/plain "$ip"
 mv /srv/owners/e1/v000 /srv/owners/e1/real; ln -s real /srv/owners/e1/v000
-refuses linked-tree "not a volume" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
+refuses linked-tree "not a volume" $one
 rm /srv/owners/e1/v000; mv /srv/owners/e1/real /srv/owners/e1/v000
 # The layout without private/, with the server's files in the root itself.
 mv /srv/owners/e1/private /srv/owners/e1/kept
 touch /srv/owners/e1/.glidenfs-key /srv/owners/e1/.glidenfs-epoch
-refuses old-layout "no other layout is converted" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
+refuses old-layout "no other layout is converted" $one
 rm /srv/owners/e1/.glidenfs-key /srv/owners/e1/.glidenfs-epoch
 mv /srv/owners/e1/kept /srv/owners/e1/private
-refuses range-over-a-user "not free" "${prepare[@]}" --export "$ip" 20491 /srv/owners/e1 "$ip" 1000 -- "${server[@]}"
-refuses range-over-subuid "not free" "${prepare[@]}" --export "$ip" 20491 /srv/owners/e1 "$ip" 100000 -- "${server[@]}"
-refuses nested-roots "share a volume root" "${prepare[@]}" "${one[@]}" --export "$ip" 20492 /srv/owners "$ip" 269484033 -- "${server[@]}"
+IDS=1000 refuses range-over-a-user "not free" $one
+IDS=100000 refuses range-over-subuid "not free" $one
+check first-volume-added $glidenfs add --control $sock --ids $ids $one
+refuses shared-root "REFUSED ADD $ip 20492 exists" "$ip" 20492 /srv/owners/e1 "$ip"
+kill -TERM $server_pid; wait $server_pid 2>/dev/null
 
-echo "== start under a delegated systemd unit, as uid $user"
-cat >/usr/local/bin/gate-start.sh <<S
-#!/bin/sh
-cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup)
-exec ${prepare[*]} --cgroup "\$cg" ${one[*]} ${two[*]} -- /usr/local/bin/glidenfs --cgroup "\$cg" 536870912 1280 --recovery --attested
-S
-chmod 755 /usr/local/bin/gate-start.sh
+echo "== start under a systemd unit"
 start() {
-    systemd-run --quiet --unit=gnfs-gate -p Delegate=yes -p KillMode=control-group \
-        -p Environment=GLIDENFS_CONFINE_PROBE=/usr/local/bin/gate-probe.py \
-        -p Environment=GLIDENFS_OTHER_ROOT=/srv/owners/e2 -p Environment=GLIDENFS_OWN_ROOT=/srv/owners/e1 \
-        /usr/local/bin/gate-start.sh
+    systemd-run --quiet --unit=gnfs-gate -p KillMode=control-group "${serve[@]}" "$one" "$two"
 }
 ready() { journalctl -u gnfs-gate --since "$since" | grep -q ': READY$'; }
+# The unit's server, killed, and a new unit that adds the volumes again.
+restart() {
+    systemctl kill -s KILL gnfs-gate
+    wait_for bash -c '! systemctl is-active -q gnfs-gate'
+    systemctl reset-failed gnfs-gate 2>/dev/null
+    since=$(date '+%F %T'); start
+}
 since=$(date '+%F %T')
 mounts_before=$(grep -c . /proc/self/mountinfo)
 start
 check ready wait_for ready
 check no-mount-left-in-host test "$(grep -c . /proc/self/mountinfo)" -eq "$mounts_before"
-supervisor=$(pgrep -u $user -f '[h]anded-over' | head -1)
-export_pid() { pgrep -u "$1" -f '[e]xport-child' | head -1; }
-check supervisor-is-ordinary bash -c "[ -n '$supervisor' ] && grep -q '^CapEff:.0000000000000000' /proc/$supervisor/status"
-check export-uid test -n "$(export_pid 268435456)"
-check export-in-cgroup bash -c "grep -q 'gnfs-gate.service/export-' /proc/$(export_pid 268435456)/cgroup"
-
-echo "== gate, in the confined child of export 1 (restarted so its sibling exists)"
-since=$(date '+%F %T')
-kill -9 "$(export_pid 268435456)"
-gate_done() { journalctl -u gnfs-gate --since "$since" | grep -q 'GATE .* threads'; }
-check restart-without-preparation wait_for gate_done
-journalctl -u gnfs-gate --since "$since" -o cat | grep '^GATE' | sort | uniq
-if journalctl -u gnfs-gate --since "$since" -o cat | grep -q '^GATE FAIL'; then failed=1; fi
-passes=$(journalctl -u gnfs-gate --since "$since" -o cat | grep -c '^GATE PASS')
-check gate-ran test "$passes" -ge 22
 
 echo "== the server's work through a Linux NFSv4.1 mount"
 mkdir -p /mnt/e1
@@ -113,8 +105,8 @@ check client-check python3 "$here/client.py" check /mnt/e1
 check on-disk-owner bash -c '[ "$(stat -c %u:%g /srv/owners/e1/v000/dir/big)" = 0:0 ]'
 python3 "$here/client.py" hold /mnt/e1 & holder=$!
 check held wait_for test -e /run/gate-held
-kill -9 "$(export_pid 268435456)"
-sleep 2
+restart
+check restarted-for-reclaim wait_for ready
 touch /run/gate-restarted
 check reclaim-across-restart timeout 200 tail --pid=$holder -f /dev/null
 wait $holder || { echo "FAIL held-file"; failed=1; }
@@ -129,23 +121,22 @@ umount /mnt/noac
 check private-not-served bash -c '! ls -A /mnt/e1 | grep -q glidenfs'
 umount /mnt/e1
 systemctl stop gnfs-gate
-check stopped-clean bash -c '! pgrep -f "[e]xport-child"'
+check stopped-clean bash -c '! pgrep -f "[c]ontrol /run/gnfs-gate.sock"'
 check mounts-unchanged test "$(grep -c . /proc/self/mountinfo)" -le "$mounts_before"
-check prepare-again-after-kill bash -c "true"
 since=$(date '+%F %T'); systemctl reset-failed gnfs-gate 2>/dev/null; start
 check restart-of-everything wait_for ready
 systemctl kill -s KILL gnfs-gate
-check all-die-with-the-unit wait_for bash -c '! pgrep -f "[e]xport-child"'
+check all-die-with-the-unit wait_for bash -c '! pgrep -f "[c]ontrol /run/gnfs-gate.sock"'
 systemctl reset-failed gnfs-gate 2>/dev/null
 
-echo "== a launcher: a volume handed over later, stopped and unmounted"
+echo "== a launcher: a volume added later, stopped and unmounted"
 truncate -s 256M /srv/owners-added.img && mkfs.ext4 -q -F /srv/owners-added.img
 mkdir -p /srv/owners/e4
 sed -i '\#/srv/owners-added.img#d' /etc/fstab
 echo "/srv/owners-added.img /srv/owners/e4 ext4 loop,noauto 0 0" >>/etc/fstab
 mount /srv/owners/e4 && rm -rf /srv/owners/e4/lost+found
 new_root /srv/owners/e4
-timeout 600 python3 "$here/launcher.py" "$ip" $user /srv/owners/e1 /srv/owners/e4 || failed=1
+timeout 600 python3 "$here/launcher.py" "$ip" /srv/owners/e1 /srv/owners/e4 || failed=1
 umount /srv/owners/e4
 sed -i '\#/srv/owners-added.img#d' /etc/fstab
 
@@ -167,26 +158,8 @@ bash "$here/sweep.sh" "$bin" || failed=1
 echo "== a refused source port, with a real client"
 bash "$here/port.sh" "$bin" || failed=1
 
-echo "== a server that limits its exports limits the open helper too"
-# The controllers are on before the export is made, as they are for every
-# export added to a running server: the helper's limit files start as root's.
-echo "+cpu +io +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control
-cg=/sys/fs/cgroup/gnfs-limits
-mkdir -p $cg/supervisor && echo "+io +memory +pids +cpu" >$cg/cgroup.subtree_control
-# The server runs inside the directory, as a unit's does.
-(echo "$BASHPID" >$cg/supervisor/cgroup.procs && exec /usr/local/bin/glidenfs-prepare --user $user:$user \
-    --cgroup $cg --export "$ip" 20502 /srv/sweep/e1 "$ip" 281000000 -- \
-    /usr/local/bin/glidenfs --cgroup $cg 1073741824 1280 --recovery --attested) \
-    </dev/null >/tmp/limits.said 2>/tmp/limits.err &
-server_pid=$!
-check limits-starts wait_for grep -qx READY /tmp/limits.said
-check limits-on-the-helper grep -qx 1073741824 $cg/export-281000000.open/memory.max
-kill -TERM $server_pid 2>/dev/null; wait $server_pid 2>/dev/null
-
 echo "== a file of an id the export does not have: no client reaches it"
-"${prepare[@]}" --export "$ip" 20501 /srv/sweep/e1 "$ip" 280000000 -- "${server[@]}" \
-    </dev/null >/tmp/outside.said 2>/tmp/outside.err &
-server_pid=$!
+serve_volumes outside "$ip 20501 /srv/sweep/e1 $ip"
 check outside-starts wait_for grep -qx READY /tmp/outside.said
 mkdir -p /mnt/outside
 check outside-mount wait_for mount -t nfs4 -o vers=4.1,port=20501,proto=tcp,sec=sys,hard,noac,lookupcache=none "$ip:/v000" /mnt/outside
@@ -204,7 +177,10 @@ umount /mnt/outside
 kill -TERM $server_pid 2>/dev/null; wait $server_pid 2>/dev/null
 rm /srv/sweep/e1/v000/outside
 chown 0:0 /srv/sweep/e1/private
-refuses private-not-the-private-id "private id" "${prepare[@]}" --export "$ip" 20501 /srv/sweep/e1 "$ip" 280000000 -- "${server[@]}"
+serve_volumes private
+check private-server wait_for grep -qx READY /tmp/private.said
+refuses private-not-the-private-id "private id" "$ip" 20501 /srv/sweep/e1 "$ip"
+kill -TERM $server_pid; wait $server_pid 2>/dev/null
 chown 4294967294:4294967294 /srv/sweep/e1/private
 
 [ $failed = 0 ] && echo "GATE: ALL PASS" || echo "GATE: FAILED"

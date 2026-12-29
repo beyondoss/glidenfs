@@ -12,8 +12,8 @@ test -e /dev/kvm || { sudo modprobe kvm_intel 2>/dev/null || sudo modprobe kvm_a
 { sudo apt-get update -qq; sudo apt-get install -y -qq debootstrap nfs-common curl iproute2 tcpdump e2fsprogs libclang-dev dmsetup iptables iputils-arping; } >/tmp/apt.log 2>&1 || { tail /tmp/apt.log; exit 1; }
 out="$here/out${SLEEP_LABEL:-}"
 mkdir -p "$out"
-(cd "$here/../.." && cargo build -q --release -p glidenfs && cargo build -q --release -p glidenfs-prepare && cargo build -q --release -p glidenfs-sleep-launcher) 2>&1 | tail -5
-cp /work/target/release/glidenfs /work/target/release/glidenfs-prepare "$here/bin/"
+(cd "$here/../.." && cargo build -q --release -p glidenfs && cargo build -q --release -p glidenfs-sleep-launcher) 2>&1 | tail -5
+cp /work/target/release/glidenfs "$here/bin/"
 cp /work/target/release/glidenfs-sleep-launcher "$here/bin/launcher"
 for plant in ${SLEEP_PLANT:-}; do
   (cd "$here/../.." && patch -p1 -s <"verify/sleep/faults/$plant.patch" && cargo build -q --release -p glidenfs-sleep-launcher && cp /work/target/release/glidenfs-sleep-launcher "$here/bin/launcher-$plant" && patch -p1 -R -s <"verify/sleep/faults/$plant.patch")

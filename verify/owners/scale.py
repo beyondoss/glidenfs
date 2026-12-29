@@ -3,24 +3,21 @@
 server, each its own ext4: what an idle and a busy one cost, and what four
 neighbours see while one volume is filled to its limits. Kernel mounts.
 
-  scale.py MEMORY_BYTES [fill | idle | capped | writes | restart]
+  scale.py [fill | idle | writes | restart | rate]
     fill    (default) 256 volumes; volume 0 to every limit beside four others
     idle    256 volumes, mounted, nothing done: memory alone
-    capped  5 volumes with too little memory for volume 0's opens: it alone is
-            killed by its cgroup
-    writes  5 volumes, 4 GiB written to volume 0: more than its memory
-    restart 5 volumes, volume 0's process killed with COUNT (default 130,000) files open
+    writes  5 volumes, 4 GiB written to volume 0
+    restart 5 volumes, the server killed with COUNT (default 130,000) files open on volume 0
+    rate    5 volumes, a write stream's speed as each limit of volume 0 is filled
 """
-import errno, fcntl, glob, os, random, resource, socket, struct, subprocess, sys, threading, time
+import errno, fcntl, os, random, resource, socket, struct, subprocess, sys, threading, time
 
-from many import PORT, Server, ip, sh, volumes
+from many import LOG, PORT, Server, ip, sh, volumes
 
-MEMORY = int(sys.argv[1]) if len(sys.argv) > 1 else 1 << 30
-MODE = sys.argv[2] if len(sys.argv) > 2 else "fill"
+MODE = sys.argv[1] if len(sys.argv) > 1 else "fill"
 # Files made before the server starts, so that reaching the open limit does
 # not wait for 131,000 durable creates.
 MADE = 135_000
-CG = "/sys/fs/cgroup/system.slice/gnfs-many.service"
 X, NEIGHBOURS = 0, (1, 2, 3, 4)
 SOURCES = [f"10.99.0.{n}" for n in range(1, 41)]
 OFD_SETLK = 37
@@ -91,31 +88,12 @@ def beside(tag, roots, fill, least=8):
     load.end(f"  neighbours during {tag}")
 
 
-def cell(i):
-    return f"{CG}/export-{268435456 + i * 1048577}"
-
-
-def number(path):
-    try:
-        return int(open(path).read())
-    except OSError:
-        return 0
-
-
 def memory(tag):
-    cells = [d for d in glob.glob(f"{CG}/export-*") if not d.endswith(".open")]
-    own = sorted(number(f"{d}/memory.current") for d in cells)
-    helpers = sorted(number(f"{d}.open/memory.current") for d in cells)
+    """The one server's memory, every volume's in it."""
+    status = dict(l.split(":", 1) for l in open(f"/proc/{SERVER.proc.pid}/status"))
     avail = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1])
-    print(f"memory {tag}: {len(own)} exports, each p50 {own[len(own) // 2] >> 10} KiB max {own[-1] >> 10} KiB; helper p50 {helpers[len(helpers) // 2] >> 10} KiB;"
-          f" all exports {sum(own) >> 20} MiB, helpers {sum(helpers) >> 20} MiB; MemAvailable {avail >> 10} MiB", flush=True)
-
-
-def peak(i):
-    d = cell(i)
-    events = dict(l.split() for l in open(f"{d}/memory.events"))
-    print(f"  volume {i}: memory.current {number(d + '/memory.current') >> 20} MiB, peak {number(d + '/memory.peak') >> 20} MiB,"
-          f" threads {number(d + '/pids.current')} (peak {number(d + '/pids.peak')}), oom_kill {events.get('oom_kill')}", flush=True)
+    print(f"memory {tag}: server rss {status['VmRSS'].strip()} peak {status['VmHWM'].strip()} threads {status['Threads'].strip()};"
+          f" MemAvailable {avail >> 10} MiB", flush=True)
 
 
 def code(e):
@@ -226,7 +204,7 @@ def premade():
 
 
 def said():
-    lines = sh("journalctl -u gnfs-many --since -30min -o cat").splitlines()
+    lines = open(LOG).read().splitlines()
     seen = {}
     for line in lines:
         key = "".join(c for c in line if not c.isdigit())
@@ -236,18 +214,19 @@ def said():
 
 
 def serve(count):
-    """`count` volumes, mounted, on one server of 256 slots."""
+    """`count` volumes, mounted, on one server."""
     volumes(count=count, size="64M", sizes={X: "8G"})
     if MODE != "idle":
         premade()
     # A volume's device keeps no second copy in the page cache, as a real disk
-    # does not; a loop over a buffered image would, charged to the export.
+    # does not; a loop over a buffered image would.
     sh("for d in $(losetup -nO NAME); do losetup --direct-io=on $d; done")
     print("loop direct io:", sorted(set(sh("losetup -nO DIO").split())), flush=True)
     ids = list(range(count))
-    s = Server(ids, memory=MEMORY, peers={X: ",".join([ip] + SOURCES)})
-    took, ready = s.ready(count)
-    print(f"{ready} volumes ready in {took:.1f} s, memory.max {MEMORY >> 20} MiB each", flush=True)
+    global SERVER
+    open(LOG, "w").close()
+    SERVER = s = Server(ids, peers={X: ",".join([ip] + SOURCES)})
+    print(f"{count} volumes added in {s.took:.1f} s", flush=True)
     time.sleep(5)
     memory("idle, never mounted")
     roots = [mount(i) for i in ids]
@@ -265,31 +244,6 @@ def finish(s, ids):
     s.close()
 
 
-def capped():
-    s, ids, roots = serve(5)
-    near = [roots[i] for i in NEIGHBOURS]
-    beside("nothing (baseline)", near, lambda: "quiet", 20)
-    fill = subprocess.Popen([sys.executable, "-u", "-c", f"import scale; print(scale.opens({roots[X]!r})(), flush=True)"])
-
-    def killed():
-        for _ in range(600):
-            events = open(f"{cell(X)}/memory.events").read()
-            if "oom_kill 0" not in events:
-                return "volume 0 was killed for memory"
-            if fill.poll() is not None:
-                return "the fill ended and volume 0 was not killed"
-            time.sleep(0.2)
-        return "not killed within 120 s"
-
-    beside("opens past the memory limit", near, killed, 20)
-    peak(X)
-    fill.kill()
-    for i in NEIGHBOURS:
-        peak(i)
-    subprocess.run(["umount", "-f", "-l", f"/mnt/s{X}"])
-    finish(s, ids)
-
-
 def written(s, ids, roots):
     def fill():
         try:
@@ -299,7 +253,7 @@ def written(s, ids, roots):
             return f"4 GiB: {code(e)}"
 
     beside("4 GiB of writes", [roots[i] for i in NEIGHBOURS], fill)
-    peak(X)
+    memory("after 4 GiB")
 
     def scattered():
         """4 KiB pieces all over a 2 GiB file, which the client commits when
@@ -315,7 +269,7 @@ def written(s, ids, roots):
         return f"{n} scattered writes of 4 KiB, {n * 4096 >> 20} MiB"
 
     beside("scattered writes", [roots[i] for i in NEIGHBOURS], scattered)
-    peak(X)
+    memory("after scattered writes")
 
 
 def opened_on_client(root):
@@ -327,15 +281,15 @@ def opened_on_client(root):
 
 def restarted(s, ids, roots):
     near = [roots[i] for i in NEIGHBOURS]
-    count = int(sys.argv[3]) if len(sys.argv) > 3 else 130_000
+    count = int(sys.argv[2]) if len(sys.argv) > 2 else 130_000
     for n in range(count):
         held.append(os.open(f"{roots[X]}/o/{n}", os.O_RDWR))
-    peak(X)
-    victim = int(open(f"{cell(X)}/cgroup.procs").readline())
+    memory("files held")
     print("  client before the kill:", opened_on_client(roots[X]), flush=True)
 
     def killed():
-        os.kill(victim, 9)
+        s.kill()
+        s.start()
         # Past the grace period, every held file must work again.
         check = subprocess.Popen(["timeout", "-s", "KILL", "420", "sh", "-c", f"sleep 2; echo after > {roots[X]}/after && sync {roots[X]}/after"])
         t = time.monotonic()
@@ -343,10 +297,8 @@ def restarted(s, ids, roots):
         print("  client after:", opened_on_client(roots[X]), flush=True)
         return f"a new file after the kill: rc {rc} in {time.monotonic() - t:.0f} s"
 
-    beside(f"volume 0 killed with {count} files open", near, killed)
-    helper = dict(l.split() for l in open(f"{cell(X)}.open/memory.events"))
-    print(f"  helper: oom_kill {helper.get('oom_kill')}, peak {number(cell(X) + '.open/memory.peak') >> 20} MiB", flush=True)
-    peak(X)
+    beside(f"the server killed with {count} files open on volume 0", near, killed)
+    memory("after the restart")
 
 
 def alone(body):
@@ -358,7 +310,7 @@ def alone(body):
         release()
         for i in ids:
             subprocess.run(["timeout", "30", "umount", "-f", "-l", f"/mnt/s{i}"])
-        sh("systemctl kill -s KILL gnfs-many")
+        s.kill()
 
     return run
 
@@ -370,11 +322,7 @@ def rate(s, ids, roots):
 
     def write(tag):
         ops = lambda: [int(v) for v in open("/proc/self/mountstats").read().split(f"mounted on {roots[X]} ")[1].split("\ndevice ")[0].split("\t       WRITE:")[1].splitlines()[0].split()]
-        high = lambda: dict(l.split() for l in open(f"{cell(X)}/memory.events"))["high"]
-        stalled = lambda: int(open(f"{cell(X)}/memory.pressure").read().split("full")[1].split("total=")[1]) / 1e6
-        if len(sys.argv) > 3:
-            open(f"{cell(X)}/memory.high", "w").write(sys.argv[3])
-        before, h, p = ops(), high(), stalled()
+        before = ops()
         t = time.monotonic()
         with files.pop() as out:
             for _ in range(256):
@@ -385,10 +333,8 @@ def rate(s, ids, roots):
             os.fsync(out.fileno())
         took, after = time.monotonic() - t, ops()
         n = max(1, after[0] - before[0])
-        print(f"{tag}: {(after[3] - before[3]) / 2**20 / took:.0f} MiB/s, {n} WRITEs, queue {(after[5] - before[5]) / n:.1f} ms, RTT {(after[6] - before[6]) / n:.1f} ms; memory.high events {h} -> {high()},"
-              f" memory {number(cell(X) + '/memory.current') >> 20} MiB, stalled for memory {stalled() - p:.1f} s", flush=True)
-        stat = dict(l.split() for l in open(f"{cell(X)}/memory.stat"))
-        print("  ", {k: int(stat[k]) >> 20 for k in ("anon", "file", "kernel", "sock", "file_dirty", "file_writeback")}, flush=True)
+        print(f"{tag}: {(after[3] - before[3]) / 2**20 / took:.0f} MiB/s, {n} WRITEs, queue {(after[5] - before[5]) / n:.1f} ms, RTT {(after[6] - before[6]) / n:.1f} ms", flush=True)
+        memory(tag)
         print("  ", sh(f"ss -tn state established '( sport = :{PORT + X} )' | grep -v 10.99 | head -4"), flush=True)
 
     write("nothing held")
@@ -424,11 +370,10 @@ def fill():
     wire, socks = connections(X)
     beside("20,000 lock owners", near, locks(roots[X], 20_000))
     beside("opens to the limit", near, opens(roots[X]))
-    peak(X)
+    memory("opens to the limit")
     beside("connections to the limit", near, wire)
-    peak(X)
+    memory("connections to the limit")
     beside("1 GiB of writes with everything else held", near, writes(roots[X], big))
-    peak(X)
     memory("volume 0 full")
     for sock in socks:
         sock.close()
@@ -442,7 +387,7 @@ def main():
     sh("modprobe dummy; ip link show gnfsd >/dev/null 2>&1 || ip link add gnfsd type dummy; ip link set gnfsd up")
     for source in SOURCES:
         sh(f"ip addr replace {source}/32 dev gnfsd")
-    {"fill": fill, "idle": idle, "capped": capped, "writes": alone(written), "restart": alone(restarted), "rate": alone(rate)}[MODE]()
+    {"fill": fill, "idle": idle, "writes": alone(written), "restart": alone(restarted), "rate": alone(rate)}[MODE]()
     print("SCALE: DONE", flush=True)
 
 

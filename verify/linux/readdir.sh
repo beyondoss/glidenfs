@@ -3,13 +3,13 @@
 # thrown away: against GlideNFS and, where the kernel has it, Linux nfsd on the
 # same disk.
 #
-#   readdir.sh check|time|SCRIPT BINDIR...   each BINDIR: release glidenfs and glidenfs-prepare
+#   readdir.sh check|time|SCRIPT BINDIR...   each BINDIR: a release glidenfs
 #
 # SCRIPT is run in place of readdir.py, with the mount point as its argument,
 # SRV the directory the export serves and SPEC, PORT what to mount for a second
 # client, which may connect from $SECOND.
 #
-# GlideNFS runs with owners on, as glidenfs-prepare starts it. Root only.
+# GlideNFS runs with owners on, as a release serves. Root only.
 set -uo pipefail
 mode=${1:?check|time|SCRIPT}
 shift
@@ -20,8 +20,6 @@ ip addr add $ip/32 dev lo 2>/dev/null
 w=$(mktemp -d /srv/readdir.XXXXXX) && chmod 755 "$w"
 mkdir -p "$w/n" /mnt/readdir
 chmod 1777 "$w/n"
-# A release build serves only inside a cgroup it may divide.
-echo "+cpu +io +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control
 server=
 stop() {
     [ -z "$server" ] || { kill "$server" 2>/dev/null; wait "$server" 2>/dev/null; }
@@ -49,8 +47,6 @@ run() { # label spec port
     umount /mnt/readdir
 }
 for bin in "$@"; do
-    # A group a server has divided takes no process again: one per server.
-    group=$(mktemp -d /sys/fs/cgroup/gnfs-readdir.XXXXXX)
     sh "$(dirname "$0")/../owners/ext4root.sh" -u "$w/e"
     rm -rf "${w:?}/e" "${w:?}/e.img"
     sh "$(dirname "$0")/../owners/ext4root.sh" "$w/e" || exit 1
@@ -63,12 +59,8 @@ for bin in "$@"; do
     chown -R 4294967294:4294967294 "$w/e/private"
     rm -rf /var/lib/glidenfs
     : >"$w/out"
-    (
-        echo "$BASHPID" >$group/cgroup.procs &&
-            exec "$(realpath "$bin")/glidenfs-prepare" --user 5000:5000 --cgroup $group \
-                --export "$ip" 20801 "$w/e" "$ip,$SECOND" 290000000 -- \
-                "$(realpath "$bin")/glidenfs" --cgroup $group 4294967296 1280 --recovery --attested
-    ) </dev/null >"$w/out" 2>"$w/err" &
+    bash "$here/../owners/serve.sh" "$(realpath "$bin")/glidenfs" /run/gnfs-readdir.sock 268435456 --recovery --attested -- \
+        "$ip 20801 $w/e $ip,$SECOND" </dev/null >"$w/out" 2>"$w/err" &
     server=$!
     for _ in $(seq 100); do grep -qx READY "$w/out" && break; sleep 0.2; done
     run "glidenfs $bin" "$ip:/v000" 20801 "$w/e/v000"

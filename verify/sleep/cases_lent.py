@@ -2,7 +2,7 @@
 Each variant runs against a volume that sleeps and against a control served throughout, paused as long: sleeping
 must change nothing."""
 import os, signal, time
-from bench import CG, HOST, Mount, attempt, check, cgroup_pids, cmdline, serving, wait_for
+from bench import HOST, Mount, attempt, check, server_pids, serving, wait_for
 
 HOLDER = """
 import subprocess
@@ -27,30 +27,26 @@ out = os.path.ismount('/mnt/o')
 NAMES = ["u%d" % i for i in range(20)]
 
 
-def export_pids(v):
-    return [p for p in cgroup_pids(f"{CG}/export-{v.base}") if b"--open" not in cmdline(p)]
-
-
-def stopped(v, on):
-    for pid in export_pids(v):
+def stopped(on):
+    for pid in server_pids():
         os.kill(pid, signal.SIGSTOP if on else signal.SIGCONT)
 
 
-def alone(g, v):
+def alone(g):
     """Whether the folder is lent: a file is made while the server cannot answer."""
-    stopped(v, True)
+    stopped(True)
     g.send("t = threading.Thread(target=lambda: put('probe', b'p'), daemon=True); t.start(); t.join(2); out = not t.is_alive()")
     held = g.receive(20)
-    stopped(v, False)
+    stopped(False)
     if not held:
         g.run("t.join(60)")
     return held
 
 
-def borrow(g, v):
+def borrow(g):
     def lent():
         g.run("put('warm', b'w', True)")
-        return alone(g, v)
+        return alone(g)
     wait_for(lent, 200, "the folder was never lent", every=1)
 
 
@@ -70,13 +66,13 @@ def lent(b, plant, cycles):
 
         def hold(key=key, v=v, unsent=unsent):
             g = v.guest
-            borrow(g, v)
+            borrow(g)
             if unsent:
-                stopped(v, True)
+                stopped(True)
                 g.send(f"for n in {NAMES!r}: put(n, n.encode())")
                 g.receive(30)
                 g.pause()
-                stopped(v, False)
+                stopped(False)
             else:
                 g.run(f"for n in {NAMES!r}: put(n, n.encode(), True)")
                 g.pause()

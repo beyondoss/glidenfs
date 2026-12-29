@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""step.py [--tree] [--only WORD] [--calls a,b] N -- COMMAND...
+"""step.py [--tree] [--after FILE] [--calls a,b] N -- COMMAND...
 Run COMMAND under ptrace and count system call entries over all its processes in the order the kernel reports them. At the Nth,
-SIGKILL the process making it (--tree: every traced process). --only WORD counts only processes whose command line holds WORD.
-Tracing ends when a process execs a program named `glidenfs` with --handed-over (preparation is over) unless --only is given.
+SIGKILL the process making it (--tree: every traced process). --after FILE counts only calls entered once FILE exists.
 Prints on stderr `STEP killed N pid NR cmd` or `STEP finished COUNT`. The command goes on running; step.py waits for it."""
 import ctypes, os, signal, sys
 
@@ -19,13 +18,13 @@ class Info(ctypes.Structure):
 
 
 args = sys.argv[1:]
-tree, only, calls = False, None, None
+tree, after, calls = False, None, None
 while args[0].startswith("--") and args[0] != "--":
     a = args.pop(0)
     if a == "--tree":
         tree = True
-    elif a == "--only":
-        only = args.pop(0).encode()
+    elif a == "--after":
+        after = args.pop(0)
     elif a == "--calls":
         calls = {int(c) for c in args.pop(0).split(",")}
 target = int(args.pop(0))
@@ -68,7 +67,7 @@ while True:
     if sig == signal.SIGTRAP | 0x80:
         info = Info()
         libc.ptrace(GET_SYSCALL_INFO, pid, ctypes.sizeof(info), ctypes.byref(info))
-        if info.op == 1 and (calls is None or info.nr in calls) and (only is None or all(w in cmdline(pid).split(b"\0") for w in only.split(b","))):
+        if info.op == 1 and (calls is None or info.nr in calls) and (after is None or os.path.exists(after)):
             count += 1
             if count == target:
                 words = cmdline(pid).replace(b"\0", b" ")[:80].decode(errors="replace")
@@ -79,15 +78,6 @@ while True:
                         os.kill(p, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-                traced.discard(pid)
-                continue
-    elif sig == signal.SIGTRAP and event:
-        if event == 4 and only is None:  # exec
-            words = cmdline(pid).split(b"\0")
-            if b"--handed-over" in words:
-                print(f"STEP finished {count}", file=sys.stderr, flush=True)
-                done = True
-                libc.ptrace(DETACH, pid, None, None)
                 traced.discard(pid)
                 continue
     elif sig not in (signal.SIGSTOP, signal.SIGTRAP):

@@ -1,36 +1,43 @@
 #!/usr/bin/env bash
 # The fixture's unconfined entry is compiled out of a release build. RELEASE is
 # a glidenfs built without the `fixture` feature: each way of naming a volume
-# by its path must be refused, and the server must not start.
+# by its path must be refused.
 #
-#   bash verify/owners/release.sh RELEASE      (unprivileged; writes a temp dir)
+#   sudo bash verify/owners/release.sh RELEASE      (root, throwaway machine)
 set -uo pipefail
 bin=$(realpath "${1:?RELEASE binary}")
+[ "$(id -u)" = 0 ] || { echo "run as root on a throwaway machine"; exit 2; }
 dir=$(mktemp -d)
-trap 'sh "$(dirname "$0")/ext4root.sh" -u "$dir"; rm -rf "$dir"' EXIT
+server=
+trap '[ -z "$server" ] || kill "$server" 2>/dev/null; sh "$(dirname "$0")/ext4root.sh" -u "$dir"; rm -rf "$dir"' EXIT
 sh "$(dirname "$0")/ext4root.sh" "$dir/root" || exit 1
 mkdir -p "$dir/root/v000" "$dir/root/private"
 ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 failed=0
-# A release server also insists on limits.
-# A plain directory stands in for the delegated cgroup: nothing is started.
-mkdir "$dir/cgroup"
-touch "$dir/cgroup/cgroup.procs" "$dir/cgroup/cgroup.subtree_control"
-limits=(--cgroup "$dir/cgroup" 536870912 1280)
+ids=268435456
+sock=$dir/control
 check() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1: $(tail -3 "$dir/said")"; failed=1; fi; }
-refused() { # args...: the server exits unclean and names the preparation program
-    ! timeout 20 "$bin" "$@" </dev/null >"$dir/said" 2>&1 && grep -q 'glidenfs-prepare' "$dir/said" && ! grep -qx READY "$dir/said"
+refused() { # args...: the server exits unclean and says what it takes
+    ! timeout 20 "$bin" "$@" </dev/null >"$dir/said" 2>&1 && grep -q 'expected --control SOCKET --ids' "$dir/said" && ! grep -qx READY "$dir/said"
 }
-check command-line-root refused "${limits[@]}" --attested "$ip" 20490 "$dir/root" "$ip"
-check command-line-root-with-recovery refused "${limits[@]}" --recovery --attested "$ip" 20490 "$dir/root" "$ip"
-check launcher-command-line refused "${limits[@]}" --launcher 2 --attested "$ip" 20490 "$dir/root" "$ip"
-# A launcher's ADD of a path, with the fixture's word and without.
+check command-line-root refused --attested "$ip" 20490 "$dir/root" "$ip"
+check command-line-root-with-recovery refused --recovery --attested "$ip" 20490 "$dir/root" "$ip"
+check control-socket-command-line-root refused --control "$sock" --ids "$ids" --attested "$ip" 20490 "$dir/root" "$ip"
+check server-without-ids refused --control "$sock" --attested
+# An ADD of a path, with the fixture's word and without.
+bash "$(dirname "$0")/serve.sh" "$bin" "$sock" "$ids" --recovery --attested -- >"$dir/ready" 2>"$dir/said" &
+server=$!
+for _ in $(seq 100); do grep -qx READY "$dir/ready" && break; sleep 0.2; done
 for word in " direct" ""; do
-    printf 'ADD %s 20490 %s %s%s\n' "$ip" "$dir/root" "$ip" "$word" |
-        timeout 20 "$bin" "${limits[@]}" --launcher 2 --attested >"$dir/said" 2>&1
-    check "add-a-path${word// /-}" grep -q "^REFUSED ADD $ip 20490 invalid" "$dir/said"
+    python3 -I - "$sock" "ADD $ip 20490 $dir/root $ip$word" >"$dir/answer" <<'PY'
+import socket, sys
+control = socket.socket(socket.AF_UNIX)
+control.settimeout(20)
+control.connect(sys.argv[1])
+control.sendall(sys.argv[2].encode() + b"\n")
+print(control.makefile().readline(), end="")
+PY
+    check "add-a-path${word// /-}" grep -q "^REFUSED ADD $ip 20490 invalid" "$dir/answer"
 done
-# An export process started by hand.
-check export-process-by-hand refused --export-child 1 --attested "$ip" 20490 "$dir/root" "$ip"
 [ $failed = 0 ] && echo "RELEASE: ALL PASS" || echo "RELEASE: FAILED"
 exit $failed

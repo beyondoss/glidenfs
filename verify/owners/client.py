@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The server's work through a real Linux NFSv4.1 mount of a handed-over
+"""The server's work through a real Linux NFSv4.1 mount of an added
 export. `client.py write DIR` makes the tree, `client.py check DIR` reads it
 back, `client.py hold DIR` keeps a locked file open across a server restart."""
 import errno, fcntl, hashlib, os, stat, sys, time

@@ -5,26 +5,27 @@ for a write and a clean stop is clean; no client can use what the server keeps.
 
     full.py blocks|inodes [--nfsd|--owner]
 
-Root, throwaway machine, glidenfs and glidenfs-prepare in /usr/local/bin.
+Root, throwaway machine, glidenfs in /usr/local/bin.
 `blocks` leaves no free block, `inodes` no free inode. With `--nfsd` the same
 volume is served by Linux nfsd and only the calls on a full volume run, to
 compare their answers (lines that begin `CALL`). With `--owner` the server
 serves the ownership program and a scripted holder has a folder lent when the
 volume fills: what it has goes on working, over a restart too, with no new
 block, inode or name for the server's own files, and no new owner gets in."""
-import errno, fcntl, json, os, re, signal, socket, subprocess, sys, time
+import errno, fcntl, json, os, re, signal, sys, time
 
 import holder
 import killlib
 import nfs
-from killlib import USER, Lines, ip, processes, sh
+from killlib import Control, add, ip, processes, serving, sh
 
 mode, served_by_nfsd, owned = sys.argv[1], "--nfsd" in sys.argv, "--owner" in sys.argv
 room = sys.argv[sys.argv.index("--room") + 1] if "--room" in sys.argv else None
 owned = owned or room is not None
 assert mode in ("blocks", "inodes")
 killlib.TOKEN = re.compile(r"(?!)()")  # this check reads the token a clean stop says
-ROOT, IMG, MNT, PORT, BASE = f"/srv/full/{mode}", f"/srv/full-{mode}.img", "/mnt/full", 20491, 268435456
+ROOT, IMG, MNT, PORT = f"/srv/full/{mode}", f"/srv/full-{mode}.img", "/mnt/full", 20491
+BINARY, SOCKET = "/usr/local/bin/glidenfs", "/run/gnfs-full.sock"
 SHARE_DENIED, CLIENT = 10015, 1000
 failed = False
 
@@ -151,7 +152,7 @@ class Filled:
 
     def __init__(self):
         must(f"mkdir -p {ROOT}/v000/work/lent {ROOT}/v000/work/two {ROOT}/v000/filler && chmod 777 {ROOT}/v000/work {ROOT}/v000/work/lent {ROOT}/v000/work/two {ROOT}/v000/filler")
-        self.ours, self.server, _ = start()  # closing `ours` stops the server
+        self.ours, self.server, _ = start()
         self.a = holder.Holder(PORT, bytes(range(16)), b"room-a")
         assert patiently(self.a.hello)[0] == "unknown"
         self.b = newcomer("room-b")
@@ -420,24 +421,19 @@ if served_by_nfsd:
     sh(f"umount -f -l {MNT}; exportfs -ua; umount -l {ROOT}")
     sys.exit(0)
 
-os.makedirs("/sys/fs/cgroup/gnfs-full", exist_ok=True)
 nfs.server[0] = ip
-prepare = ["/usr/local/bin/glidenfs-prepare", "--user", f"{USER}:{USER}", "--cgroup", "/sys/fs/cgroup/gnfs-full"]
-export = ["--export", ip, str(PORT), ROOT, ip, str(BASE)]
-serve = prepare + export + ["--", "/usr/local/bin/glidenfs", "--launcher", "2", "--recovery", "--attested"]
-if owned:
-    serve.append("--owners")
+volume_words = f"{ip} {PORT} {ROOT} {ip}"
+flags = ["--recovery", "--attested"] + (["--owners"] if owned else [])
 
 
 def start():
-    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    p = subprocess.Popen(serve, stdin=theirs, stdout=subprocess.PIPE, stderr=open("/tmp/full.err", "a"), start_new_session=True)
-    theirs.close()
-    said = Lines(p.stdout)
-    got = said.until(lambda l: l == "READY" or l.startswith("DOWN"), 90)
-    if got != "READY":
-        stop_here("start", f"the server said {got}")
-    return ours, p, said
+    """A new server with the volume added: a control client, the server and its lines."""
+    try:
+        p = serving(BINARY, SOCKET, [volume_words], flags, stderr=open("/tmp/full.err", "a"), start_new_session=True)
+    except RuntimeError as e:
+        stop_here("start", str(e))
+    control = Control(SOCKET)
+    return control, p, control.lines
 
 
 def newcomer(name):
@@ -567,24 +563,12 @@ def with_an_owner():
     except (holder.Refused, AssertionError) as e:
         check("owner-goes-on", False, repr(e))
 
-    # The launcher's end says nothing of the export process under it: wait for
-    # every one of them, or a restarted server's welcome could be the old one's.
-    def exports():
-        return {pid for pid, c in processes() if b"export-child" in c}
-
-    before = exports()
-    old_server = {pid for pid, _ in processes()}
-    for pid in old_server:
+    old = server.pid
+    for pid, _ in processes():
         os.kill(int(pid), signal.SIGKILL)
     server.wait(30)
-    until = time.time() + 30
-    while (left := old_server & {pid for pid, _ in processes()}) and time.time() < until:
-        time.sleep(0.05)
-    check("owner-server-stopped", bool(before) and not left, f"export {before}, still running {left}")
     ours, server, said = start()
-    after = exports()
-    check("owner-server-new", bool(after) and not before & after, f"export before {before}, after {after}")
-    print(f"export process before the restart {sorted(before)}, after {sorted(after)}", flush=True)
+    check("owner-server-new", server.pid != old, f"the server is still {old}")
     client = holder.Holder(PORT, owner, b"full-holder")
     try:
         kind, applied = patiently(client.hello)
@@ -643,16 +627,7 @@ if mode == "blocks":
     got = as_user(CLIENT, lambda: os.close(os.open(f"{MNT}/work/excl", os.O_CREAT | os.O_EXCL | os.O_WRONLY)))[0]
     check("exclusive-create-needs-no-block", got == "ok", f"{got}, volume {free()}")
 
-# The export's process dies: the supervisor starts it again.
-children = [pid for pid, c in processes() if b"export-child" in c]
-assert children, processes()
-for pid in children:
-    os.kill(int(pid), signal.SIGKILL)
-time.sleep(1)
-reclaimed("process-restart", held)
-kept_from_clients("process-restart")
-
-# Everything dies and is prepared again.
+# The server dies, and a new one is given the volume again.
 for pid, _ in processes():
     os.kill(int(pid), signal.SIGKILL)
 server.wait(30)
@@ -666,13 +641,13 @@ check("delete-then-write", ok == "ok" and made_room, f"{ok} {made_room}")
 
 # A clean stop on a volume that is full again, and a resume from what it saved.
 print(f"filled again: {fill()} volume {free()}", flush=True)
-ours.sendall(f"STOP {ip} {PORT}\n".encode())
+ours.tell(f"STOP {ip} {PORT}")
 got = said.until(lambda l: l.startswith("STOPPED "), 60) or "nothing"
 words = got.split()
 check("stop-is-clean-and-saves", len(words) == 5 and words[3] == "clean", got)
 if len(words) == 5:
-    add = subprocess.run(prepare + ["--add"] + export + ["--resume", words[4]], stdin=ours.fileno(), capture_output=True, text=True, timeout=60)
-    check("add-on-the-full-volume", add.returncode == 0, add.stderr)
+    again = add(BINARY, SOCKET, f"{volume_words} resume={words[4]}")
+    check("add-on-the-full-volume", again.returncode == 0, again.stderr)
     got = said.until(lambda l: l.startswith(("READY ", "DOWN", "REFUSED")), 60)
     if got != f"READY {ip} {PORT}":
         stop_here("resumed-ready", str(got))

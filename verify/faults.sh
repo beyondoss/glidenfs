@@ -5,7 +5,6 @@
 # must go red:
 #   verus: refused     the prover reports errors
 #   tests: a b         these kernel tests fail
-#   prepare: a b       these tests of glidenfs-prepare fail
 #   client: a b        these client library tests fail
 #   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
 #   lent: phase        this phase of the lent mount test fails (crates/glidenfs/tests/lent.rs)
@@ -48,8 +47,8 @@ for tool in cargo tar patch setsid timeout pgrep pkill ps; do
     command -v "$tool" >/dev/null || { echo "FAIL NO-${tool^^}: $tool is not installed; no fault ran"; exit 1; }
 done
 lists="crates/kernels/faults.list crates/state/faults.list crates/client/faults.list crates/glidenfs/faults.list"
-# shellcheck disable=SC2086 # four paths and one more
-names=${*:-$(cat $lists crates/prepare/faults.list)}
+# shellcheck disable=SC2086 # four paths
+names=${*:-$(cat $lists)}
 work=$root/target/faults
 rm -rf "$work/tree" && mkdir -p "$work/tree" || exit 1
 tar -c --exclude=./target --exclude=./.git . | tar -x -C "$work/tree" || exit 1
@@ -124,8 +123,7 @@ model() {
 # the faulted tree. A check that never ran is neither red nor green.
 owners() {
     local script=$1 want=$2
-    if ! out=$(cargo build --locked -p glidenfs --features fixture 2>&1 &&
-        cargo build --locked -p glidenfs-prepare 2>&1); then
+    if ! out=$(cargo build --locked -p glidenfs --features fixture 2>&1); then
         norun+=" it does not build;"
         return
     fi
@@ -152,7 +150,7 @@ powercut() {
         # The owner's creates are applied by the crate's own test binary.
         out=$(cargo test --locked --release -p glidenfs --features fixture --lib --no-run --message-format=json 2>/dev/null |
             sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
-        { [ -n "$out" ] && cargo build --locked --release -p glidenfs-prepare >/dev/null 2>&1; } ||
+        [ -n "$out" ] ||
             { norun+=" it does not build;"; return; }
         flags=${flags/--staged/--staged $out}
     fi
@@ -176,18 +174,14 @@ powercut() {
 # with a RED image and every server started.
 ownercut() {
     local name=$1 flags=$2 log=$work/powercut-$1.log
-    if ! out=$(cargo build --locked --release -p glidenfs -p glidenfs-prepare 2>&1) ||
-        ! out=$(sudo -n install "$CARGO_TARGET_DIR/release/glidenfs" "$CARGO_TARGET_DIR/release/glidenfs-prepare" \
-            /usr/local/bin/ 2>&1); then
+    if ! out=$(cargo build --locked --release -p glidenfs 2>&1) ||
+        ! out=$(sudo -n install "$CARGO_TARGET_DIR/release/glidenfs" /usr/local/bin/ 2>&1); then
         norun+=" it does not build or install;"
         return
     fi
-    id glidenfs >/dev/null 2>&1 || sudo -n useradd -r -M glidenfs ||
-        { norun+=" it cannot add the user glidenfs;"; return; }
     # shellcheck disable=SC2086 # the flags are words
     bounded 3600 sudo -n -E env "PATH=$PATH" python3 -B verify/powercut/ownercut.py --work "/var/lib/ownercut-$name" \
-        --out "$work/ownercut-$name" --server /usr/local/bin/glidenfs \
-        --confined /usr/local/bin/glidenfs-prepare $flags
+        --out "$work/ownercut-$name" --server /usr/local/bin/glidenfs $flags
     cp "$work/run.log" "$log"
     sudo -n rm -rf "/var/lib/ownercut-$name"
     if [ "$status" = 1 ] && grep -q '^RED ' "$log" && grep -qE '^owner power cut: .*, 0 NOT RUN$' "$log"; then
@@ -214,11 +208,10 @@ packages() {
             while read -r dir; do sed -n 's/^name = "\(.*\)"/\1/p' "crates/$dir/Cargo.toml" | head -1; done
         grep -q '^tests: ' "$1" && echo glidenfs-kernels
         grep -q '^client: ' "$1" && echo glidenfs-client
-        grep -q '^lent: ' "$1" && printf 'glidenfs\nglidenfs-prepare\n'
+        grep -q '^lent: ' "$1" && echo glidenfs
         grep -q '^model: ' "$1" && echo glidenfs-state
         grep -q '^client: ' "$1" && echo glidenfs-client
         grep -qE '^(surface|server|binary|sweep|gate|powercut|ownercut): ' "$1" && echo glidenfs
-        grep -qE '^(sweep|gate|ownercut): ' "$1" && echo glidenfs-prepare
     } | sort -u
 }
 compiles() {
@@ -231,11 +224,6 @@ compiles() {
     done
 }
 lent_phase() {
-    # A phase run alone must not spend its first call building the open helper.
-    if ! out=$(cargo build -q --locked -p glidenfs-prepare 2>&1); then
-        status=101
-        return
-    fi
     bounded 900 env GNFS_LENT_ONLY="$1" cargo test --locked -p glidenfs --test lent
 }
 # The build can fail, or a test process die: then there is no result,
@@ -330,10 +318,6 @@ for name in $names; do
     fi
     if want tests && [ -z "$check" ]; then
         bounded 1500 cargo test --locked -p glidenfs-kernels --tests --no-fail-fast -- $said
-        failed "$said"
-    fi
-    if want prepare && [ -z "$check" ]; then
-        bounded 1500 cargo test --locked -p glidenfs-prepare --no-fail-fast
         failed "$said"
     fi
     if want client && [ -z "$check" ]; then

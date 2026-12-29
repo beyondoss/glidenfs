@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
-"""A launcher's part with owners on (design-launcher): start a server through
-glidenfs-prepare on a socket, hand it a second volume with `prepare --add`,
-stop that one and unmount it. Root, on a machine that is thrown away.
+"""A launcher's part with owners on: start the server with one volume, add a
+second while it runs, stop that one and unmount it, add it again as a restored
+copy. Root, on a machine that is thrown away.
 
-usage: launcher.py IP USER VOLUME_A MOUNTED_VOLUME_B
+usage: launcher.py IP VOLUME_A MOUNTED_VOLUME_B
 MOUNTED_VOLUME_B is a filesystem of its own, so that unmounting it shows the
 server let go of everything.
 """
 import os
-import re
-import select
-import socket
+import signal
 import subprocess
 import sys
 
-ip, user, first, second = sys.argv[1:]
-os.makedirs("/sys/fs/cgroup/gnfs-launcher", exist_ok=True)
-PREPARE = ["/usr/local/bin/glidenfs-prepare", "--user", f"{user}:{user}", "--cgroup", "/sys/fs/cgroup/gnfs-launcher"]
-SERVER = ["/usr/local/bin/glidenfs", "--launcher", "2", "--recovery", "--attested"]
+from killlib import Control, add, serving
+
+ip, first, second = sys.argv[1:]
+BINARY, SOCKET = "/usr/local/bin/glidenfs", "/run/gnfs-launcher.sock"
 failed = False
 
 
@@ -27,37 +25,13 @@ def check(name, ok, why=""):
     failed |= not ok
 
 
-def line():
-    """The next line that is neither BUSY nor IDLE."""
-    while True:
-        said = next_line()
-        if not said.startswith(("BUSY ", "IDLE ")):
-            return said
-
-
-def next_line():
-    # Unbuffered: a line already read into a buffer would look like silence.
-    said = bytearray()
-    while not said.endswith(b"\n"):
-        if not select.select([server.stdout], [], [], 60)[0]:
-            return "(nothing in 60 s)"
-        byte = os.read(server.stdout.fileno(), 1)
-        if not byte:
-            return "(the server closed its output)"
-        said += byte
-    # A clean stop that saved state says `clean TOKEN`: the checks read `clean`.
-    return re.sub(r"^(STOPPED \S+ \S+ clean) [0-9a-f]{64}$", r"\1", said.decode().strip())
-
-
 def expect(name, wanted):
-    got = line()
+    got = control.until(lambda l: True, 60)
     check(name, got == wanted, got)
 
 
-def add(extra=()):
-    return subprocess.run(
-        PREPARE + ["--add", "--export", ip, "20493", second, ip, "271581187", *extra],
-        stdin=ours.fileno(), capture_output=True, text=True, timeout=60)
+def add_second(extra=""):
+    return add(BINARY, SOCKET, f"{ip} 20493 {second} {ip} {extra}")
 
 
 def run(*command):
@@ -65,15 +39,10 @@ def run(*command):
     return done.returncode == 0, done.stderr
 
 
-ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-server = subprocess.Popen(
-    PREPARE + ["--export", ip, "20491", first, ip, "268435456", "--", *SERVER],
-    stdin=theirs, stdout=subprocess.PIPE)
-theirs.close()
+server = serving(BINARY, SOCKET, [f"{ip} 20491 {first} {ip}"])
 try:
-    expect("launcher-ready-export", f"READY {ip} 20491")
-    expect("launcher-ready", "READY")
-    added = add()
+    control = Control(SOCKET)
+    added = add_second()
     check("launcher-add-owners", added.returncode == 0, added.stderr)
     expect("launcher-added-export-ready", f"READY {ip} 20493")
     os.makedirs("/mnt/added", exist_ok=True)
@@ -81,17 +50,17 @@ try:
     check("launcher-mount-added", *run("mount", "-t", "nfs4", "-o", options, f"{ip}:/v000", "/mnt/added"))
     check("launcher-write-added", *run("sh", "-c", "echo kept > /mnt/added/kept && sync /mnt/added/kept"))
     check("launcher-client-unmount", *run("umount", "/mnt/added"))
-    ours.sendall(f"STOP {ip} 20493\n".encode())
+    control.tell(f"STOP {ip} 20493")
     expect("launcher-stopped-clean", f"STOPPED {ip} 20493 clean")
     check("launcher-volume-unmounts", *run("umount", second))
     check("launcher-volume-mounts-again", *run("mount", second))
     with open(os.path.join(second, "v000/kept")) as kept:
         check("launcher-data-is-on-the-volume", kept.read() == "kept\n")
-    again = add(["--restored"])
+    again = add_second("restored")
     check("launcher-add-restored", again.returncode == 0, again.stderr)
     expect("launcher-restored-export-ready", f"READY {ip} 20493")
-    ours.close()
-    check("launcher-hang-up-ends-the-server", server.wait(timeout=60) != 0, server.returncode)
+    server.send_signal(signal.SIGTERM)
+    check("launcher-sigterm-ends-the-server-clean", server.wait(timeout=60) == 0, server.returncode)
 finally:
     if server.poll() is None:
         server.kill()

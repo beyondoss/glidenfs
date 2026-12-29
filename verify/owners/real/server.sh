@@ -6,7 +6,7 @@
 #   server.sh restart | stop
 #
 # Both servers keep their files under /data/real, on the same disk and kernel.
-# nfsd: rw,sync,no_root_squash. owners: two exports with real file owners.
+# nfsd: rw,sync,no_root_squash. owners: two volumes with real file owners.
 # Two exports because xfstests needs a test and a scratch one; the second is
 # served on IP2.
 set -uo pipefail
@@ -16,13 +16,12 @@ state=/run/real-server
 stop() {
     exportfs -ua 2>/dev/null
     systemctl stop nfs-server 2>/dev/null
-    pkill -x glidenfs-prepare 2>/dev/null
     pkill -x glidenfs 2>/dev/null
-    for _ in $(seq 100); do pgrep -x 'glidenfs|glidenfs-prepar' >/dev/null || break; sleep 0.2; done
+    for _ in $(seq 100); do pgrep -x glidenfs >/dev/null || break; sleep 0.2; done
 }
 
 start_owners() { # BINDIR CLIENT_IP IP [IP2]
-    local bin=$1 client=$2 n=1 ip args=()
+    local bin=$1 client=$2 n=1 ip volumes=()
     shift 2
     for ip in "$@"; do
         local root=$data/e$n
@@ -34,21 +33,21 @@ start_owners() { # BINDIR CLIENT_IP IP [IP2]
         printf GNFSNEW1 >$root/private/.glidenfs-epoch
         chmod 600 $root/private/.glidenfs-key $root/private/.glidenfs-epoch
         chown -R 4294967294:4294967294 $root/private
-        args+=(--export "$ip" 2049 $root "$client" $((268435456 + (n - 1) * 2097152)))
+        volumes+=("$ip 2049 $root $client")
         n=$((n + 1))
     done
+    # What a restart serves again.
+    declare -p bin volumes >$state.volumes
+    serve_owners
+}
+
+serve_owners() {
+    local bin volumes
+    . $state.volumes
     # Or the last run's READY is read before this one's server has written.
     rm -f /var/tmp/glide.out
-    ulimit -n 65536
-    # A release build insists on limits, in a cgroup it is started inside and
-    # has delegated to it.
-    local cg=/sys/fs/cgroup/gnfs-real
-    # A directory gets only the controllers that the one above it passes on.
-    echo "+cpu +io +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control || return 1
-    mkdir -p $cg/supervisor
-    nohup sh -c 'echo $$ >"$0/supervisor/cgroup.procs" && exec "$@"' $cg \
-        "$bin/glidenfs-prepare" --user 5000:5000 --cgroup $cg "${args[@]}" -- "$bin/glidenfs" --cgroup $cg 536870912 1280 --recovery --attested \
-        </dev/null >/var/tmp/glide.out 2>/var/tmp/glide.err &
+    nohup bash "$(dirname "$0")/../serve.sh" "$bin/glidenfs" /run/gnfs-real.sock 268435456 --recovery --attested -- "${volumes[@]}" \
+        </dev/null >/var/tmp/glide.out 2>>/var/tmp/glide.err &
     for _ in $(seq 100); do grep -qx READY /var/tmp/glide.out && return 0; sleep 0.2; done
     cat /var/tmp/glide.err
     return 1
@@ -77,7 +76,7 @@ start)
     kind=${2:?nfsd|owners}
     stop
     sh "$(dirname "$0")/../ext4root.sh" -u $data
-    rm -rf $data /var/lib/glidenfs
+    rm -rf $data /var/lib/glidenfs /var/tmp/glide.err
     mkdir -p $data
     chmod 755 /data $data
     echo "$kind" >$state
@@ -87,20 +86,14 @@ start)
     esac
     ;;
 restart)
-    # nfsd: the service. owners: the export processes die as in a crash and the
-    # supervisor starts them again.
+    # nfsd: the service. owners: the server dies as in a crash, and a new one is
+    # given the volumes again.
     case $(cat $state) in
     nfsd) systemctl restart nfs-server ;;
     owners)
-        before=$(pgrep -d, -f '[e]xport-child')
-        pkill -9 -f '[e]xport-child'
-        for _ in $(seq 100); do
-            after=$(pgrep -d, -f '[e]xport-child')
-            [ -n "$after" ] && [ "$after" != "$before" ] && exit 0
-            sleep 0.2
-        done
-        echo "the export processes did not come back" >&2
-        exit 1
+        pkill -9 -x glidenfs
+        for _ in $(seq 100); do pgrep -x glidenfs >/dev/null || break; sleep 0.2; done
+        serve_owners
         ;;
     esac
     ;;

@@ -71,14 +71,10 @@ launch
 while read -r command; do
     case "$command" in
         restart)
-            exports=$(cat /proc/"$server"/task/"$server"/children)
             kill -KILL "$server"
             status=0
             wait "$server" || status=$?
             test "$status" -eq 137
-            for pid in $exports; do
-                while kill -0 "$pid" 2>/dev/null; do usleep 10000; done
-            done
             test "$(stat -c %s "$records")" -ge 72
             cp "$key" /run/key
             cp "$records" /run/clients

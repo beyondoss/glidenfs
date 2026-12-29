@@ -16,9 +16,9 @@ rm -rf "$work/tree" && mkdir -p "$work/tree"
 tar -c --exclude=./target --exclude=./.git . | tar -x -C "$work/tree"
 build() {
     (cd "$work/tree" && find . -name '*.rs' -exec touch {} + &&
-        cargo build -q --locked --release -p glidenfs -p glidenfs-prepare)
+        cargo build -q --locked --release -p glidenfs)
     sudo mkdir -p "/opt/real/$1"
-    sudo install -m755 "$CARGO_TARGET_DIR/release/glidenfs" "$CARGO_TARGET_DIR/release/glidenfs-prepare" "/opt/real/$1/"
+    sudo install -m755 "$CARGO_TARGET_DIR/release/glidenfs" "/opt/real/$1/"
 }
 build green
 patch -d "$work/tree" -p1 -F0 --no-backup-if-mismatch -i "$root/verify/owners/real/faults/$fault.patch"

@@ -44,15 +44,16 @@ SKIP_MAX_RED = "--max-red reached"
 # A second client whose first OPEN is the last thing before the first cut, and the file
 # it reclaims: beside the export's directory, so outside what the workload's model sees.
 WITNESS, WITNESS_FILE = 9, "v000/witness"
-# --confined PREPARE: the server runs as a release serves, handed over by
-# glidenfs-prepare and confined, instead of the unconfined fixture.
-PREPARE = None
+# --confined: the server runs as a release serves, confined and given its volume
+# by `glidenfs add`, instead of the unconfined fixture.
+CONFINED = False
+SERVE = Path(__file__).resolve().parent.parent / "owners" / "serve.sh"
 # The server lends folders to owners (ownercut.py).
 OWNERS = False
-# The fixture server starts its open helper with sudo (staged.py).
-HELPER_BY_SUDO = False
+# The fixture server reopens by handle (staged.py): its binary's capability
+# must survive setpriv.
+BY_HANDLE = False
 PRIVATE = 4294967294
-CGROUP = Path("/sys/fs/cgroup")
 
 
 def sh(*args, **kw):
@@ -108,43 +109,21 @@ class Server:
     def __init__(self, binary, root, port, log):
         self.binary, self.root, self.port = binary, root, port
         flags = ["--recovery"]
-        if PREPARE is None:
+        if not CONFINED:
             command = ["setpriv", f"--reuid={UID}", f"--regid={UID}", "--clear-groups",
-                       *([] if HELPER_BY_SUDO else ["--no-new-privs"]),
+                       *([] if BY_HANDLE else ["--no-new-privs"]),
                        binary, *flags, "127.0.0.1", str(port), str(root), "127.0.0.1"]
-            self.group = None
         else:
-            # Its own cgroup, host ids and claims: many run at once.
-            self.group = CGROUP / f"gnfs-pc-{port}"
-            self.group.mkdir(exist_ok=True)
-            base = 268435456 + (port % 4000) * 1048577
-            claims = f"{log}.claims"  # below --work, one per server
-            command = ["sh", "-c", 'echo $$ >"$0/cgroup.procs" && exec "$@"', str(self.group),
-                       PREPARE, "--user", "5000:5000", "--claims", claims, "--cgroup", str(self.group),
-                       "--export", nfs4.HOST, str(port), str(root), nfs4.HOST, str(base), "--any-port", "--",
-                       binary, "--cgroup", str(self.group), "536870912", "1280", *flags, "--attested",
-                       *(["--owners"] if OWNERS else [])]
+            # A socket of its own: many run at once.
+            command = ["bash", str(SERVE), binary, f"/run/gnfs-pc-{port}.sock", "268435456", *flags, "--attested",
+                       *(["--owners"] if OWNERS else []), "--", f"{nfs4.HOST} {port} {root} {nfs4.HOST} any-port"]
         self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=open(log, "ab"), text=True)
         line = self.proc.stdout.readline().strip()
         if line != "READY":
             self.proc.kill()
             self.proc.wait()
-            self.remove_group()
             raise RuntimeError(f"server did not become READY (said {line!r}, exit {self.proc.returncode}): "
                                + Path(log).read_text(errors="replace")[-300:])
-
-    def remove_group(self):
-        if self.group is None:
-            return
-        for _ in range(100):
-            try:
-                for child in [p for p in self.group.iterdir() if p.is_dir()]:
-                    child.rmdir()
-                self.group.rmdir()
-                return
-            except OSError:
-                time.sleep(0.1)
-        raise RuntimeError(f"cgroup {self.group} is still in use")
 
     def stop(self):
         if self.proc.poll() is None:
@@ -154,7 +133,6 @@ class Server:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
-        self.remove_group()
         return self.proc.returncode
 
 
@@ -171,13 +149,13 @@ def make_base(base):
         (root / WITNESS_FILE).write_bytes(b"w")
         acl_dir = root / EXPORT / model.ACL_DIR
         acl_dir.mkdir()
-        private = root if PREPARE is None else root / "private"
+        private = root / "private" if CONFINED else root
         private.mkdir(exist_ok=True)
         (private / ".glidenfs-key").write_bytes(os.urandom(32))
         (private / ".glidenfs-epoch").write_bytes(b"GNFSNEW1")
         for p in (private / ".glidenfs-key", private / ".glidenfs-epoch"):
             p.chmod(0o600)
-        if PREPARE is None:
+        if not CONFINED:
             sh("chown", "-R", f"{UID}:{UID}", root)
         else:
             sh("chown", "-R", f"{UID}:{UID}", root / "v000")
@@ -704,17 +682,15 @@ def main():
     p.add_argument("--server-variants", type=int, default=99, help="restart GlideNFS and read over NFS on variants 1..N of each cut too (0: exact cuts only)")
     p.add_argument("--excl", action="store_true", help="retransmit the exclusive create after the cut that follows it")
     p.add_argument("--staged", metavar="TESTBIN", help="cut inside staged creates instead of the workload (staged.py)")
-    p.add_argument("--confined", metavar="PREPARE", help="serve through this glidenfs-prepare; --work below directories only root writes")
+    p.add_argument("--confined", action="store_true", help="serve confined, as a release; --work below directories only root writes")
     a = p.parse_args()
-    global PREPARE
+    global CONFINED
     if a.confined:
-        PREPARE = a.confined
+        CONFINED = True
         nfs4.HOST = subprocess.check_output("ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'", shell=True, text=True).strip()
     if os.geteuid():
         sys.exit("run as root")
     os.umask(0o022)
-    if PREPARE:
-        (CGROUP / "cgroup.subtree_control").write_text("+cpu +io +memory +pids")
     if a.staged:
         import staged
         sys.exit(staged.run(a))

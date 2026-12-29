@@ -5,17 +5,8 @@ Each case stands alone, uses the launcher of launcher/ (which runs kernels::slee
 `RESULT CASE NAME PASS|FAIL what was compared`. Exit status 1 if any check failed. Cases: see CASES at the end."""
 import os, re, signal, sys, threading, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves it out
-from bench import (CG, HOST, STRANGER, WORK, Async, Bench, Mount, attempt, check, cgroup_pids, digest, kill_cgroup,
+from bench import (HOST, STRANGER, WORK, Async, Bench, Mount, attempt, check, digest, kill_servers, server_pids,
                    null_call, read, result, serving, sh, sha, ungate, wait_for, FAILED)
-
-def export_pids(v, helper=False):
-    """The processes of `v`'s export, or of its open helper, which has a cgroup of its own."""
-    return cgroup_pids(f"{CG}/export-{v.base}" + (".open" if helper else ""))
-
-
-def supervisor_pids():
-    return cgroup_pids(f"{CG}/supervisor")
-
 
 def never_leaves_attached(L, v):
     """A volume the launcher calls asleep has no disk."""
@@ -189,9 +180,9 @@ def boundaries(b, plant, cycles, only=BOUNDARIES):
                 L.arrived(gate_of[p], v)
             calls = []
             if p == "stopping":
-                # STOP is sent to an export that cannot drain yet: the server has closed nothing, the call is its own.
-                frozen = export_pids(v)
-                check(frozen, "no export process")
+                # STOP is sent to a server that cannot drain yet: the server has closed nothing, the call is its own.
+                frozen = server_pids(L.state)
+                check(frozen, "no server process")
                 for pid in frozen:
                     os.kill(pid, signal.SIGSTOP)
                 ungate(L, "stop", v)
@@ -274,12 +265,12 @@ def update(b, plant, cycles):
         null_call(resting.port)
         L.arrived("rest", resting)
         L.gate("stop", held)  # it is not to sleep while the server changes
-        before = supervisor_pids()
+        before = server_pids(L.state)
         mark = L.mark()
         L.update()
         L.wait(held, r"Stopped \{ end: Clean, token: Some.*-> Starting", mark, 60)
         L.wait(held, r"-> Awake", mark, 60)
-        check(supervisor_pids() != before, "the same server")
+        check(server_pids(L.state) != before, "the same server")
         check((L.phase(asleep), L.phase(resting)) == ("Asleep", "Resting"), f"{L.phase(asleep)} {L.phase(resting)}")
         check(held.guest.run("os.pwrite(fd, b'two', 0); os.fsync(fd); out = os.pread(fd, 3, 0)") == b"two", "the holder lost its file")
         m = Mount(b, held)
@@ -296,7 +287,7 @@ def update(b, plant, cycles):
 
 # ---------------------------------------------------------------- 4. kills and the power cut
 STEPS = ("stop", "rest", "umounted", "drained", "attached", "added")
-VICTIMS = ("server", "launcher", "process", "helper", "glidefs", "power")
+VICTIMS = ("server", "launcher", "glidefs", "power")
 
 
 def kills(b, plant, cycles, victims=VICTIMS):
@@ -333,14 +324,9 @@ def kills(b, plant, cycles, victims=VICTIMS):
             return
         killed = []
         if victim == "server":
-            for pid in supervisor_pids():
+            for pid in server_pids():
                 os.kill(pid, signal.SIGKILL)
                 killed.append(pid)
-        elif victim in ("process", "helper"):
-            for s, v in vols.items():
-                for pid in export_pids(v, helper=victim == "helper"):
-                    os.kill(pid, signal.SIGKILL)
-                    killed.append(s)
         elif victim == "launcher":
             L.kill()
             killed.append("launcher")
@@ -559,13 +545,12 @@ def holdings(b):
         f.write("3")
     time.sleep(10)
     mem = {k: int(x) for k, x in re.findall(r"^(\S+?):\s+(\d+)", read("/proc/meminfo"), re.M)}
-    nfs = cgroup_pids(CG)
+    nfs = server_pids()
     return dict(glidefs_anon=anon_kib(b.gfs.proc.pid), glidefs_fds=len(os.listdir(f"/proc/{b.gfs.proc.pid}/fd")),
                 server_anon=sum(map(anon_kib, nfs)), server_processes=len(nfs),
                 server_fds=sum(len(os.listdir(f"/proc/{p}/fd")) for p in nfs),
                 slab=mem["Slab"], pagetables=mem["PageTables"], kernelstack=mem["KernelStack"],
-                mounts=sum(l.split()[1].startswith(f"{WORK}/vol/") for l in read("/proc/mounts").splitlines()),
-                cgroups=len([d for d in os.listdir(CG) if d.startswith("export-")]))
+                mounts=sum(l.split()[1].startswith(f"{WORK}/vol/") for l in read("/proc/mounts").splitlines()))
 
 
 # What `many` judges of memory. The server's anonymous memory and the kernel's slab are compared between the first
@@ -636,7 +621,7 @@ def many(b, plant, cycles, count=256):
         b.rec("glidefs_anon_by_sleeps", cache_gb=CACHE_GB, points=points)
         slept = growth.slept
         check(slept >= SLEEPS, f"only {slept} sleeps")
-        same = ("server_processes", "server_fds", "mounts", "cgroups")
+        same = ("server_processes", "server_fds", "mounts")
         # GlideFS's may fall below the first reading: it closes the idle connections of a start in its own time.
         check(all(end[k] == start[k] for k in same) and end["mounts"] == 0 and end["glidefs_fds"] <= start["glidefs_fds"],
               f"start {start}, end {end}")
@@ -648,7 +633,7 @@ def many(b, plant, cycles, count=256):
               f"memory grew: {grown} KiB; GlideFS's peak rose {later} KiB in the second half of {slept} sleeps")
         return (f"{slept} sleeps; all woken in {times} s; grown KiB {grown}; GlideFS's peak anonymous memory rose {later} KiB "
                 f"in the second half (limit {LATER_KIB})")
-    attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over {SLEEPS} sleeps: processes, mounts, cgroups and the "
+    attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over {SLEEPS} sleeps: processes, mounts and the "
             f"server's descriptors equal to the first all-asleep, GlideFS's descriptors not above it; the server's anonymous memory +<2 MiB, slab +<64 MiB; GlideFS's (cache {CACHE_GB} GiB) "
             f"peak rises <{LATER_KIB // 1024} MiB from the first half of the sleeps to the second", run)
 
@@ -697,7 +682,7 @@ def main():
             for g in b.guests:
                 g.kill()
             time.sleep(5)
-            kill_cgroup(CG)
+            kill_servers()
             if b.gfs.proc.poll() is not None:  # a case ended it
                 b.gfs.start()
             b.put_away()

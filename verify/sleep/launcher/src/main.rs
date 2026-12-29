@@ -1,5 +1,5 @@
 //! A launcher of sleeping volumes, written to be read: it keeps each volume's
-//! listening socket, one `glidenfs --launcher`, the disks and the clock, and
+//! listening socket, one glidenfs server, the disks and the clock, and
 //! does only what [`sleep::step`] returns. The decisions are the core's; a rule
 //! that is missing belongs in `kernels::sleep`, not here.
 //!
@@ -11,8 +11,8 @@
 //! * one `STOP` of an export is outstanding at a time;
 //! * no `DOWN` is said for a server that ended with an `ADD` held back.
 //!
-//! It runs as root: it mounts, and starts the server as `--user`. Test hooks
-//! are files only, see [`gate`].
+//! It runs as root: it mounts, starts the server and runs `glidenfs add`. Test
+//! hooks are files only, see [`gate`].
 
 mod config;
 mod disk;
@@ -34,12 +34,19 @@ use std::{
     net::TcpListener,
     os::{fd::AsFd, unix::net::UnixStream},
     process::ExitCode,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
 /// How often the clock is read and the sockets are looked at again.
 const TICK: Duration = Duration::from_millis(20);
+
+/// `glidenfs add`s at once: the server takes 64 clients and drops the rest.
+const ADDS: usize = 32;
 
 /// The state token of a clean stop.
 pub(crate) type Token = blake3::Hash;
@@ -72,6 +79,8 @@ pub(crate) struct Launcher {
     gates: Gates,
     disks: Disks,
     server: Server,
+    /// `glidenfs add`s running.
+    adding: Arc<AtomicUsize>,
     volumes: Vec<Volume>,
     done: mpsc::Receiver<Done>,
     tell: mpsc::Sender<Done>,
@@ -142,6 +151,7 @@ impl Launcher {
             gates,
             disks,
             server,
+            adding: Arc::default(),
             volumes: recovered,
             done,
             tell,
@@ -236,6 +246,7 @@ impl Launcher {
                 volume.stop_sent = true;
             }
             if let Some(token) = volume.add_to_send
+                && self.adding.load(Ordering::Relaxed) < ADDS
                 && !self.gates.held("start", &volume.name)
             {
                 volume.add_to_send = None;
@@ -245,6 +256,8 @@ impl Launcher {
                 let adder = self.server.adder(&self.args)?;
                 let (tell, mut wake) = (self.tell.clone(), self.wake.try_clone()?);
                 let gates = self.gates.clone();
+                let adding = Arc::clone(&self.adding);
+                adding.fetch_add(1, Ordering::Relaxed);
                 std::thread::spawn(move || {
                     match adder.add(&spec, &listener, token) {
                         Ok(()) => say(&spec.name, format_args!("added")),
@@ -258,6 +271,7 @@ impl Launcher {
                             let _gone = wake.write_all(&[0]);
                         }
                     }
+                    adding.fetch_sub(1, Ordering::Relaxed);
                     gates.pass("added", &spec.name);
                 });
             }
@@ -365,10 +379,10 @@ impl Launcher {
     /// Only sockets whose phase acts on a call are waited on: a connection
     /// that another phase leaves in the backlog would end every wait at once.
     fn wait(&self) -> io::Result<()> {
-        let mut fds = vec![
-            PollFd::from_borrowed_fd(self.woken.as_fd(), PollFlags::IN),
-            PollFd::from_borrowed_fd(self.server.stdout(), PollFlags::IN),
-        ];
+        let mut fds: Vec<_> = std::iter::once(self.woken.as_fd())
+            .chain(self.server.descriptors())
+            .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
+            .collect();
         for volume in &self.volumes {
             if matches!(
                 volume.core.phase,
