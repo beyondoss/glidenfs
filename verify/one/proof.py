@@ -194,6 +194,7 @@ def confinement(server):
     for name in ("CapEff", "CapPrm", "CapBnd"):
         assert int(status[name], 16) & ~kept == 0, f"{name} {status[name]}"
     assert status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2"
+    assert status["THP_enabled"].strip() == "0", "huge pages: an idle volume would cost 2 MiB"
     seen = sorted(os.listdir(f"/proc/{server.process.pid}/root"))
     assert seen == ["host", "proc"], f"the server's root: {seen}"
     return {name: status[name].strip() for name in ("CapEff", "CapPrm", "CapBnd", "Seccomp")}

@@ -99,6 +99,10 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     if !rest.is_empty() {
         return Err(usage());
     }
+    // Before any other thread and any arena of theirs: with huge pages on, a
+    // volume's scattered records each hold 2 MiB (1,000 idle volumes: 121 MB,
+    // without them 20 MB; verify/one/proof.py, c8i.4xlarge).
+    rustix::thread::disable_transparent_huge_pages(true)?;
     // In this order: the socket's path and the limit are the host's, the root
     // and the capabilities go, and only then can anyone connect.
     let bound = control::bind(Path::new(socket))?;
