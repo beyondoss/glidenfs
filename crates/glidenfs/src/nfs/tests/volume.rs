@@ -10,6 +10,7 @@ mod attrs;
 mod deep;
 mod escape;
 mod faults;
+mod fenced;
 mod forged;
 mod free;
 mod handles;
