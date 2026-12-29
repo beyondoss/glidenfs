@@ -1170,12 +1170,12 @@ storage owner's responsibility.
 A volume is 11 descriptors and its `Export`; it has no thread and no process of
 its own. The server turns transparent huge pages off for itself: with them,
 1,000 idle volumes held 121,380 KiB of which 102,400 KiB were huge pages; with
-them off, the same server on the same c8i.4xlarge (16 CPUs, Linux 6.12) held
-19,860 KiB (measured by switching the machine's setting; the number of
-allocator arenas and of CPUs changed little). An earlier run of 1,000 volumes
-added one by one, before that change, gave 134,008 KiB, 11,014 descriptors,
-104.5 s to add including a `glidenfs add` each, and 0.41 s for SIGTERM to stop
-them ([`proof.py`](verify/one/proof.py)). Adding one takes about 0.1 s, most of
+them off, 1,000 volumes added one by one to one server on a c8i.4xlarge (16
+CPUs, Linux 6.12) left it at 4 threads, 20,168 KiB resident and 11,014
+descriptors, added in 109.1 s including a `glidenfs add` each, and SIGTERM
+stopped them in 0.44 s ([`proof.py`](verify/one/proof.py)). The same script
+before that change gave 134,008 KiB and 104.5 s on the same machine type.
+Adding one takes about 0.1 s, most of
 it the ext4 remount in `glidenfs add` and the server's fsyncs, so it follows
 the disk and the number of CPUs. The ext4 mount, its loop device, the kernel's
 objects and the storage under it are not in the figures.
