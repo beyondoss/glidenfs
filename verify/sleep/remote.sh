@@ -1,25 +1,28 @@
 #!/usr/bin/env bash
 # On a throwaway machine, as the user of gnfs-aws-run.sh: tools, the release builds, the guest's root disk, then the exam.
 #   remote.sh [exam arguments...]   (exam.py --help)
-# Needs, not in the repository: bin/glidefs-linux-ublk-amd64 with bin/checksums.txt, kit/{firecracker,vmlinux-x86_64}.
+# Needs, not in the repository: kit/{firecracker,vmlinux-x86_64}. GlideFS is the release named below, fetched and checked here.
 # Faults: SLEEP_PLANT="early-release late-store accept" also builds a launcher with each patch of faults/.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 export PATH=$PATH:/usr/sbin:/sbin DEBIAN_FRONTEND=noninteractive
+# The GlideFS the exam runs on: v0.12.6 and later close the S3 circuit breaker again after the store was away.
+glidefs_version=v0.12.17
+glidefs_sha256=f5343019f107e95b92c89966e6f7f3f9b89e911d8e65af3ccdd9e2488cdde537
 sudo shutdown -c 2>/dev/null || true
 sudo shutdown -h +110 >/dev/null 2>&1
 test -e /dev/kvm || { sudo modprobe kvm_intel 2>/dev/null || sudo modprobe kvm_amd; test -e /dev/kvm; }
 { sudo apt-get update -qq; sudo apt-get install -y -qq debootstrap nfs-common curl iproute2 tcpdump e2fsprogs libclang-dev dmsetup iptables iputils-arping; } >/tmp/apt.log 2>&1 || { tail /tmp/apt.log; exit 1; }
 out="$here/out${SLEEP_LABEL:-}"
-mkdir -p "$out"
+mkdir -p "$out" "$here/bin"
 (cd "$here/../.." && cargo build -q --release -p glidenfs && cargo build -q --release -p glidenfs-sleep-launcher) 2>&1 | tail -5
 cp /work/target/release/glidenfs "$here/bin/"
 cp /work/target/release/glidenfs-sleep-launcher "$here/bin/launcher"
 for plant in ${SLEEP_PLANT:-}; do
   (cd "$here/../.." && patch -p1 -s <"verify/sleep/faults/$plant.patch" && cargo build -q --release -p glidenfs-sleep-launcher && cp /work/target/release/glidenfs-sleep-launcher "$here/bin/launcher-$plant" && patch -p1 -R -s <"verify/sleep/faults/$plant.patch")
 done
-(cd "$here/bin" && grep ' glidefs-linux-ublk-amd64$' checksums.txt | sha256sum -c --quiet -)
-cp "$here/bin/glidefs-linux-ublk-amd64" "$here/bin/glidefs"
+curl -fsSL --retry 5 -o "$here/bin/glidefs" "https://github.com/beyondoss/glidefs/releases/download/$glidefs_version/glidefs-linux-ublk-amd64"
+echo "$glidefs_sha256  $here/bin/glidefs" | sha256sum -c --quiet -
 curl -fsSL --retry 5 -o /tmp/vgw.tgz https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Linux_x86_64.tar.gz
 mkdir -p /tmp/vgw && tar -xzf /tmp/vgw.tgz -C /tmp/vgw
 sudo install -m755 "$(find /tmp/vgw -type f -name versitygw | head -1)" /usr/local/bin/versitygw
