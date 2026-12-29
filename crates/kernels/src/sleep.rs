@@ -33,12 +33,53 @@
 //!    client. A clean stop nobody asked for starts the volume again.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
-#[cfg(verus_keep_ghost)]
-use crate::supervise::MAX_DELAY_MS;
-use crate::supervise::{End, after, delay_ms};
 use vstd::prelude::*;
 
 verus! {
+
+/// The longest wait before a try is made again.
+pub const MAX_DELAY_MS: u64 = 30_000;
+
+/// How a `STOPPED` said a volume's data was left.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum End {
+    /// No instance ever served, or the last one drained.
+    Clean,
+    /// A server was killed with it open.
+    Killed,
+    /// Asked to stop, it did not drain all it had.
+    Failed,
+    /// A panic fenced the last instance that served.
+    Crashed,
+    /// It was given up.
+    Down,
+}
+
+/// The wait before try number `failures`: none after the first failure, then
+/// doubling from 100 ms up to the cap.
+pub fn delay_ms(failures: u32) -> (ms: u64)
+    ensures ms <= MAX_DELAY_MS, failures <= 1 ==> ms == 0,
+{
+    match failures {
+        0 | 1 => 0,
+        2 => 100,
+        3 => 200,
+        4 => 400,
+        5 => 800,
+        6 => 1_600,
+        7 => 3_200,
+        8 => 6_400,
+        9 => 12_800,
+        10 => 25_600,
+        _ => MAX_DELAY_MS,
+    }
+}
+
+fn after(now: u64, ms: u64) -> (at: u64)
+    ensures at as int == if now + ms > u64::MAX { u64::MAX as int } else { now + ms },
+{
+    if now > u64::MAX - ms { u64::MAX } else { now + ms }
+}
 
 /// Failures in a row after which the launcher is told to raise an alert.
 pub const ALERT_AFTER: u32 = 10;

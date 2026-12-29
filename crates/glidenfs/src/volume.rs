@@ -210,17 +210,16 @@ pub(crate) struct Volume {
     /// The lock on the tree, let go after everything above has.
     tree_lock: Option<LockedRoot>,
 }
-/// The process-wide pools every export's volume draws on
-/// (verify/isolation-design.md 3.3, M4): one floor per export in each, so no
-/// export's writeback permits or lock memory can be taken by a neighbour.
+/// The machine-wide pools every volume draws on (verify/isolation-design.md
+/// 3.3, M4), and what one volume may draw.
 pub(crate) struct Pools {
     writeback: Arc<crate::pool::Pool>,
-    /// Each export's resident objects and OPEN records.
+    /// A volume's resident objects and OPEN records, at most.
     table: usize,
     opens: usize,
 }
 
-/// One export's handles on [`Pools`].
+/// One volume's handles on [`Pools`].
 pub(crate) struct Shares {
     writeback: crate::pool::Share,
     table: usize,
@@ -228,36 +227,34 @@ pub(crate) struct Shares {
 }
 
 impl Pools {
-    pub(crate) fn new(exports: usize, plan: &Plan) -> io::Result<Self> {
-        Ok(Self {
+    pub(crate) fn new(plan: &Plan) -> Self {
+        Self {
             table: plan.table,
             opens: plan.opens,
-            writeback: crate::pool::Pool::new(
-                crate::pool::Shape {
-                    total: plan.writeback,
-                    ceiling: plan.writeback_ceiling,
-                    ..execute::SHAPE
-                },
-                exports,
-            )?,
-        })
+            writeback: crate::pool::Pool::new(crate::pool::Shape {
+                total: plan.writeback,
+                ceiling: plan.writeback_ceiling,
+                reserve: execute::SHAPE.reserve.min(plan.writeback / 4),
+                ..execute::SHAPE
+            }),
+        }
     }
-    pub(crate) fn share(&self, export: usize) -> io::Result<Shares> {
-        let unknown = || io::Error::from(io::ErrorKind::InvalidInput);
-        Ok(Shares {
+
+    pub(crate) fn share(&self) -> Shares {
+        Shares {
             table: self.table,
             opens: self.opens,
-            writeback: self.writeback.share(export).ok_or_else(unknown)?,
-        })
+            writeback: self.writeback.share(),
+        }
     }
 }
 
 impl Shares {
-    /// Pools for one export that serves nothing else, as fixtures need.
+    /// Pools for one volume that serves nothing else, as fixtures need.
     #[cfg(test)]
     pub(crate) fn solo() -> Self {
-        // What a 1,024 descriptor limit gives one export.
-        let (table, opens) = glidenfs_kernels::descriptors::plan(1024, 1)
+        // What a 1,024 descriptor limit gives.
+        let (table, opens) = glidenfs_kernels::descriptors::plan(1024)
             .map_or((0, 0), |plan| (plan.table, plan.opens));
         Self {
             table,

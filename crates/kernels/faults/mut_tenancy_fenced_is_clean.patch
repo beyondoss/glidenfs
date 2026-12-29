@@ -1,0 +1,17 @@
+verus: refused
+tests: the_model_holds_and_every_stop_ends
+--- a/crates/kernels/src/tenancy.rs
++++ b/crates/kernels/src/tenancy.rs
+@@ -253,9 +253,9 @@
+         },
+         (Phase::Reopening, Event::Closed { .. }) => {
+             if t.stop_asked {
+-                n.phase = Phase::Stopped { end: End::Crashed };
+-                n.stop_asked = false;
+-                Action::Finished { end: End::Crashed }
++                n.phase = Phase::Stopped { end: End::Clean };
++                n.stop_asked = false;
++                Action::Finished { end: End::Clean }
+             } else {
+                 n.phase = Phase::Opening;
+                 Action::Open

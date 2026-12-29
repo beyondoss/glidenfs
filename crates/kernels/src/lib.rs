@@ -35,5 +35,5 @@ pub mod shares;
 pub mod sleep;
 pub mod stateid;
 pub mod status;
-pub mod supervise;
 pub mod switch;
+pub mod tenancy;

@@ -1,34 +1,27 @@
-//! What an export process does to itself before it serves an export with
-//! `owners` on: it enters the export's user namespace and gives up everything
-//! a root there could use to reach past the export's two mounts (design: real
-//! file owners, section 4.2). It must run while the process has one thread, so
-//! every later thread inherits all of it.
-use super::owned::{Settings, window};
-use crate::identity::{KEPT, Owned, RAISED, act_as_owners};
-use rustix::{
-    process::{Pid, Signal, getppid, set_parent_process_death_signal},
-    thread::{
-        CapabilitySet, CapabilitySets, Gid, LinkNameSpaceType, Uid, move_into_link_name_space,
-        remove_capability_from_bounding_set, set_capabilities, set_no_new_privs, set_thread_groups,
-        set_thread_res_gid, set_thread_res_uid,
-    },
+//! What the server does to itself before it serves a volume: it keeps the
+//! capabilities that acting as a file's owner takes and gives up the rest,
+//! and refuses the calls serving never makes (design: real file owners,
+//! section 4.2). It is done once, on the main thread, after the one thread
+//! that keeps the host's privilege ([`crate::host::Host`]) is made: every
+//! thread made later inherits it.
+use crate::identity::{KEPT, RAISED, Window, act_as_owners};
+use rustix::thread::{
+    CapabilitySet, CapabilitySets, Gid, Uid, remove_capability_from_bounding_set,
+    set_capabilities, set_no_new_privs, set_thread_groups, set_thread_res_gid,
+    set_thread_res_uid,
 };
 use seccompiler::sock_filter;
-use std::{io, os::fd::AsFd};
+use std::io;
 
 /// `CAP_*` numbers end below this; the kernel answers EINVAL past its last.
 const CAPABILITY_BITS: u32 = 64;
 
-/// Each is set to zero in the namespace, so it can make none below itself.
-const NAMESPACES: [&str; 8] = ["user", "mnt", "pid", "net", "ipc", "uts", "cgroup", "time"];
-
-/// The calls refused with EPERM. Each group is kernel surface that root in a
-/// namespace could reach and that serving an export never needs.
+/// The calls refused with EPERM: kernel surface that serving never needs.
 const REFUSED: &[libc::c_long] = &[
     // Namespaces: a new one is full capabilities again.
     libc::SYS_unshare,
     libc::SYS_setns,
-    // Mounts and roots: the two mounts handed over are the whole world.
+    // Mounts and roots: the volumes' mounts are made before they get here.
     libc::SYS_mount,
     libc::SYS_umount2,
     libc::SYS_pivot_root,
@@ -49,9 +42,7 @@ const REFUSED: &[libc::c_long] = &[
     libc::SYS_perf_event_open,
     libc::SYS_userfaultfd,
     libc::SYS_io_uring_setup,
-    // Opening by handle skips the path, and with it the export's boundary.
-    libc::SYS_open_by_handle_at,
-    // Kernel keyrings are not divided by export.
+    // Kernel keyrings are not divided by volume.
     libc::SYS_keyctl,
     libc::SYS_add_key,
     libc::SYS_request_key,
@@ -78,36 +69,19 @@ const NR_AT: u32 = 0;
 const ARCH_AT: u32 = 4;
 const FIRST_ARGUMENT_AT: u32 = 16;
 
-/// Enter the namespace behind `namespace` and drop to what serving needs.
-/// `parent` is the supervisor: if it has already died, this fails.
-pub(crate) fn confine(namespace: impl AsFd, parent: Pid, settings: Settings) -> io::Result<Owned> {
-    move_into_link_name_space(namespace.as_fd(), Some(LinkNameSpaceType::User))?;
-    // The process has one thread here, so the per-thread calls are whole.
+/// Drop this thread, and every one made from it, to what serving needs, with
+/// the ids of `window` to act as.
+pub(super) fn confine(window: Window) -> io::Result<()> {
     set_thread_groups(&[])?;
     set_thread_res_gid(Gid::ROOT, Gid::ROOT, Gid::ROOT)?;
     set_thread_res_uid(Uid::ROOT, Uid::ROOT, Uid::ROOT)?;
-    // Every token switches identity from here, while there is one thread. A
-    // client applies its own umask; the server's would strip bits from what a
-    // caller makes.
-    let window = window()?;
-    let owned = settings.owned(window)?;
     act_as_owners(window)?;
+    // A client applies its own umask; the server's would strip bits from what
+    // a caller makes.
     rustix::process::umask(rustix::fs::Mode::empty());
-    // While it still may: no namespace below this one.
-    for kind in NAMESPACES {
-        #[allow(clippy::disallowed_methods, reason = "host settings, not an export")]
-        std::fs::write(format!("/proc/sys/user/max_{kind}_namespaces"), "0")?;
-    }
     drop_capabilities()?;
     set_no_new_privs(true)?;
-    seccompiler::apply_filter(&filter()?).map_err(io::Error::other)?;
-    // Last: a change of credentials clears the signal. A parent that died
-    // before it was set left this process to another.
-    set_parent_process_death_signal(Some(Signal::KILL))?;
-    if getppid() != Some(parent) {
-        return Err(io::Error::other("the supervisor is gone"));
-    }
-    Ok(owned)
+    seccompiler::apply_filter(&filter()?).map_err(io::Error::other)
 }
 
 fn drop_capabilities() -> io::Result<()> {

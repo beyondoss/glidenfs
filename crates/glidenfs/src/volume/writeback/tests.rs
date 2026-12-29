@@ -525,24 +525,22 @@ fn budget_exhaustion_requires_stable_writes_until_permits_return() -> Result<()>
     })
 }
 
-/// T4.1 (M4): exports that hammer the pool cannot take a neighbour's floor.
-/// Nine exports share 1024 permits; the first eight take everything they can
-/// and the ninth still gets the floor the kernel reserved for it.
+/// T4.1 (M4): volumes that hammer the pool cannot take a neighbour's witness.
+/// Nine volumes share 1024 permits; the first eight take everything they can
+/// and the ninth, holding nothing, still gets one.
 // Kept: exercises the shared permit pool without a volume, no wire view.
 #[test]
-fn a_hammering_export_cannot_starve_another_of_its_floor() -> io::Result<()> {
-    let pool = crate::pool::Pool::new(execute::SHAPE, 9)?;
-    let exports = (0..9)
-        .map(|i| pool.share(i).map(execute::Writeback::new))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(io::ErrorKind::InvalidInput)?;
+fn a_hammering_export_cannot_starve_another() -> io::Result<()> {
+    let pool = crate::pool::Pool::new(execute::SHAPE);
+    let exports: Vec<_> = (0..9)
+        .map(|_| execute::Writeback::new(pool.share()))
+        .collect();
     let (last, hammerers) = exports.split_last().ok_or(io::ErrorKind::InvalidInput)?;
     let mut held = Vec::new();
     for export in hammerers {
         held.extend(std::iter::from_fn(|| export.permit()));
     }
-    let own: Vec<_> = std::iter::from_fn(|| last.permit()).collect();
-    assert_eq!(own.len(), 1024 / 9);
+    assert!(last.permit().is_some());
     Ok(())
 }
 

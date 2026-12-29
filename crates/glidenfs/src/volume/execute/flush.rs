@@ -10,12 +10,12 @@ use crate::pool::{Permit, Shape, Share};
 pub(in crate::volume) const PER_EXPORT: usize = 128;
 /// Writeback permits in the process: each holds a file descriptor.
 const PROCESS: usize = 1024;
-/// How the process pool is divided (floor per export, `PER_EXPORT` ceiling).
+/// The pool all volumes draw on (`PER_EXPORT` each at most).
 pub(crate) const SHAPE: Shape = Shape {
     name: "writeback_permits_refused",
     total: PROCESS,
     ceiling: PER_EXPORT,
-    min_floor: 1,
+    reserve: 64,
 };
 
 pub(crate) struct Writeback {

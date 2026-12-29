@@ -153,17 +153,22 @@ impl Drop for PreAuthSlot {
     }
 }
 
-/// Connections one export may hold, and the process-wide pool they share.
-pub(super) const PER_EXPORT: usize = glidenfs_kernels::descriptors::MAX_CONNECTIONS;
+/// Connections one volume may hold.
+pub(super) const PER_EXPORT: usize = glidenfs_kernels::descriptors::VOLUME_CONNECTIONS;
 
-/// The shape of the connection pool: each export may always open its fore
-/// channel, back channel and one spare, however full the process is.
-pub(super) const CONNECTIONS: Shape = Shape {
-    name: "connections_refused",
-    total: PER_EXPORT,
-    ceiling: PER_EXPORT,
-    min_floor: 2,
-};
+/// Connections only a volume that holds none may take: enough for the fore
+/// channel, back channel and a spare of 64 volumes.
+const CONNECTION_RESERVE: usize = 192;
+
+/// The pool of connections all volumes draw on, of `total`.
+pub(super) fn connections(total: usize) -> Shape {
+    Shape {
+        name: "connections_refused",
+        total,
+        ceiling: PER_EXPORT,
+        reserve: CONNECTION_RESERVE.min(total / 4),
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,13 @@
+verus: refused
+tests: the_model_holds_and_every_stop_ends
+--- a/crates/kernels/src/tenancy.rs
++++ b/crates/kernels/src/tenancy.rs
+@@ -192,7 +192,7 @@
+             } else {
+                 n.phase = Phase::Serving { since: now };
+                 n.told = None;
+-                let first = !t.served;
++                let first = true;
+                 n.served = true;
+                 if first { Action::Announce } else { Action::Nothing }
+             }

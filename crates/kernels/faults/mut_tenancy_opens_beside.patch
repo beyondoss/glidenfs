@@ -1,0 +1,15 @@
+verus: refused
+tests: the_model_holds_and_every_stop_ends
+--- a/crates/kernels/src/tenancy.rs
++++ b/crates/kernels/src/tenancy.rs
+@@ -225,8 +225,8 @@
+         (Phase::Serving { since }, Event::Tripped { now }) => {
+             let trips = if now >= since && now - since >= STABLE_MS { 0 } else { t.trips };
+             n.trips = trips + 1;
+-            n.phase = if n.trips <= REOPENS { Phase::Reopening } else { Phase::Failing };
+-            Action::Close
++            n.phase = if n.trips <= REOPENS { Phase::Opening } else { Phase::Failing };
++            if n.trips <= REOPENS { Action::Open } else { Action::Close }
+         },
+         (Phase::Serving { .. }, Event::Beat { busy }) => {
+             let same = match t.told {

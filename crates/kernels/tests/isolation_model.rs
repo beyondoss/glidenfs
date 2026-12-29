@@ -10,15 +10,16 @@
 //! Every decision is the production kernel: `admission::admit` and
 //! `same_principal` (who may connect, who is the record's owner),
 //! `principal::{exchange, create_session, destroy_client}` (what a principal
-//! may do to a record) and `budget::{acquire, shared_after_*}` (the pool). The
+//! may do to a record) and `budget::acquire` (the pool). The
 //! model only applies the verdict to its state. What is independent of the
 //! kernels is the properties, which are read off the state and the grants.
 //!
 //! Properties. Safety: every live connection is on an export whose grant
 //! names its principal (M1); no live connection on a revoked export (M5); a
 //! record with live state never changes under a principal other than its
-//! owner (M3); the pool never exceeds a ceiling or loses a unit, and a tenant
-//! under its floor is always granted (M4). Liveness, under the fairness axiom
+//! owner (M3); the pool never exceeds a ceiling or loses a unit, only an export
+//! holding nothing draws on the reserve, and one holding nothing is always
+//! granted while a unit is left (M4). Liveness, under the fairness axiom
 //! that a lease eventually expires: an owner the kernel refuses with
 //! CLID_INUSE is refused only while the record has live state, and a record
 //! with live state always has expiry enabled, so the owner is not locked out
@@ -38,9 +39,9 @@ use stateright::{Checker, Model, Property};
 /// Peers 0 and 1 are granted export 0, peers 2 and 3 export 1.
 const NAMES: [u32; 4] = [0x0a00_0001, 0x0a00_0002, 0x0a00_0003, 0x0a00_0004];
 const EXPORTS: usize = 2;
-/// Pool of 4 units, floor 1 per export, ceiling 3: 2 units are shared.
+/// Pool of 4 units, the last one reserved, ceiling 3 per export.
 const TOTAL: usize = 4;
-const FLOOR: usize = 1;
+const RESERVE: usize = 1;
 const CEILING: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -69,8 +70,8 @@ struct World {
     exports: [Export; EXPORTS],
     /// Bit `4 * export + principal`: an admitted connection.
     conns: u8,
-    /// The pool's units no floor covers.
-    shared: usize,
+    /// The pool's units nobody holds.
+    free: usize,
     /// A record with live state changed under a principal not its owner.
     violated: bool,
     /// A foreign principal replaced a record that had no state (case 3).
@@ -143,7 +144,7 @@ impl Model for Isolation {
         vec![World {
             exports: [Export::default(); EXPORTS],
             conns: 0,
-            shared: TOTAL - EXPORTS * FLOOR,
+            free: TOTAL,
             violated: false,
             replaced: false,
         }]
@@ -251,15 +252,16 @@ impl Model for Isolation {
             }
             Act::Take(e) => {
                 let used = next.exchanges_mut(e)?.used;
-                if budget::acquire(used, FLOOR, CEILING, next.shared) {
-                    next.shared = budget::shared_after_acquire(used, FLOOR, next.shared);
+                if budget::acquire(used, CEILING, next.free, RESERVE) {
+                    next.free -= 1;
                     next.exchanges_mut(e)?.used += 1;
+                    next.violated |= used > 0 && next.free < RESERVE;
                 }
             }
             Act::Give(e) => {
                 let used = next.exchanges_mut(e)?.used;
-                next.shared = budget::shared_after_release(used, FLOOR, next.shared);
-                next.exchanges_mut(e)?.used -= 1;
+                next.free += 1;
+                next.exchanges_mut(e)?.used = used.checked_sub(1)?;
             }
         }
         // M3: read off the transition, not off a kernel.
@@ -295,22 +297,23 @@ impl Model for Isolation {
                 },
             ),
             Property::always(
-                "a record with live state never changes under another principal",
+                "no record changes under another principal, no reserve is taken twice",
                 |_: &Isolation, w: &World| !w.violated,
             ),
             Property::always(
                 "the pool keeps every unit and every ceiling",
                 |_: &Isolation, w: &World| {
-                    let held: usize = w.exports.iter().map(|x| x.used.max(FLOOR)).sum();
-                    w.shared + held == TOTAL && w.exports.iter().all(|x| x.used <= CEILING)
+                    let held: usize = w.exports.iter().map(|x| x.used).sum();
+                    w.free + held == TOTAL && w.exports.iter().all(|x| x.used <= CEILING)
                 },
             ),
             Property::always(
-                "a tenant under its floor is always granted",
+                "a tenant holding nothing is granted while a unit is left",
                 |_: &Isolation, w: &World| {
-                    w.exports.iter().all(|x| {
-                        x.used >= FLOOR || budget::acquire(x.used, FLOOR, CEILING, w.shared)
-                    })
+                    w.free == 0
+                        || w.exports.iter().all(|x| {
+                            x.used > 0 || budget::acquire(x.used, CEILING, w.free, RESERVE)
+                        })
                 },
             ),
             Property::always(
@@ -357,11 +360,12 @@ impl Model for Isolation {
                 |_: &Isolation, w: &World| w.replaced,
             ),
             Property::sometimes(
-                "a tenant is refused above its floor",
+                "a tenant is refused the reserve",
                 |_: &Isolation, w: &World| {
-                    w.exports.iter().any(|x| {
-                        x.used >= FLOOR && !budget::acquire(x.used, FLOOR, CEILING, w.shared)
-                    })
+                    w.free > 0
+                        && w.exports
+                            .iter()
+                            .any(|x| !budget::acquire(x.used, CEILING, w.free, RESERVE))
                 },
             ),
         ]

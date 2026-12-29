@@ -24,8 +24,7 @@ use config::{Args, Volumes};
 use disk::Disks;
 use gate::Gates;
 use glidenfs_kernels::{
-    sleep::{self, Action, Event, Phase},
-    supervise::End,
+    sleep::{self, Action, End, Event, Phase},
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},

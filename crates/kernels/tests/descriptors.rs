@@ -1,43 +1,42 @@
 //! The descriptor plan against the limits a server is started with.
 //! `mut_descriptors_overcommit` must turn the first test red.
 use glidenfs_kernels::descriptors::{
-    HOLDS, MIN_OPENS, PER_CONNECTION, PER_EXPORT, STANDING, minimum, plan,
+    HOLDS, MIN_OPENS, MINIMUM, PER_CONNECTION, PER_VOLUME, SHARES, STANDING, admits, plan,
 };
 
-/// Everything the plan lets be held at once fits the limit, and open files
-/// with unflushed writes leave room in the table, from the least limit up.
+/// Everything the plan lets be held at once fits the limit, open files with
+/// unflushed writes leave room in the table, and one volume's table is a part
+/// of the pool, from the least limit up.
 #[test]
 fn every_plan_fits_the_limit_and_keeps_room_beside_the_open_files() {
-    for exports in [1, 2, 3, 8, 64, 255, 256] {
-        let least = minimum(exports);
-        assert_eq!(plan(least - 1, exports), None, "{exports} exports");
-        for limit in (least..least + 300).chain([1024, 4096, 65_536, 524_288, 1 << 30]) {
-            let Some(p) = plan(limit, exports) else {
-                assert!(limit < least, "{exports} exports at {limit} refused");
-                continue;
-            };
-            let held = STANDING
-                + (PER_EXPORT + glidenfs_kernels::handle::lanes_of(exports)) * exports
-                + PER_CONNECTION * p.connections
-                + p.writeback
-                + p.transient
-                + exports * 2 * p.table;
-            assert!(held <= limit, "{exports} at {limit}: {held} promised");
-            assert!(p.opens >= MIN_OPENS, "{exports} at {limit}: {p:?}");
-            assert!(p.opens + p.writeback_ceiling + HOLDS <= p.table, "{p:?}");
-            assert!(p.writeback >= exports && p.connections >= 2 * exports);
-        }
+    assert_eq!(plan(MINIMUM - 1), None);
+    for limit in (MINIMUM..MINIMUM + 300).chain([1024, 4096, 65_536, 524_288, 1 << 30]) {
+        let Some(p) = plan(limit) else {
+            panic!("{limit} refused");
+        };
+        let held =
+            STANDING + PER_CONNECTION * p.connections + p.writeback + p.transient + p.objects;
+        assert!(held <= limit, "{limit}: {held} promised");
+        assert!(p.opens >= MIN_OPENS, "{limit}: {p:?}");
+        assert!(p.opens + p.writeback_ceiling + HOLDS <= p.table, "{p:?}");
+        assert!(SHARES * 2 * p.table <= p.objects, "{p:?}");
     }
 }
 
-/// The limits the numbers in ARCHITECTURE.md come from. The service default is
-/// systemd's hard limit; 4,096 is the fixture guest's.
+/// The limits the numbers in ARCHITECTURE.md come from: systemd's hard limit
+/// serves volumes of the largest table but one bounded by its share.
 #[test]
-fn a_service_default_serves_over_a_hundred_thousand_open_files() {
-    assert_eq!(minimum(1), 112);
-    assert_eq!(minimum(2), 184);
-    let opens = |limit, exports| plan(limit, exports).map(|p| p.opens);
-    assert_eq!(opens(524_288, 1), Some(130_941));
-    assert!(opens(524_288, 2).is_some_and(|n| n > 100_000));
-    assert!(opens(4096, 1).is_some_and(|n| n >= 1_000));
+fn a_service_default_serves_tens_of_thousands_of_open_files_a_volume() {
+    let opens = |limit| plan(limit).map(|p| p.opens);
+    assert!(opens(1 << 20).is_some_and(|n| n > 100_000));
+    assert!(opens(524_288).is_some_and(|n| n > 50_000));
+    assert!(opens(4096).is_some_and(|n| n >= 300));
+}
+
+#[test]
+fn a_volume_is_admitted_only_past_the_reserve() {
+    assert!(admits(PER_VOLUME, 0));
+    assert!(!admits(PER_VOLUME - 1, 0));
+    assert!(admits(PER_VOLUME + 3, 3));
+    assert!(!admits(PER_VOLUME + 2, 3));
 }

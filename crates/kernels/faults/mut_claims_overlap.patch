@@ -2,13 +2,13 @@ verus: refused
 tests: claimed_ranges_never_overlap
 --- a/crates/kernels/src/claim.rs
 +++ b/crates/kernels/src/claim.rs
-@@ -156,8 +156,7 @@
-                 && same_bytes(r.as_slice(), root) && same_bytes(c.as_slice(), cgroup),
-             Holder::Host => false,
-         };
--        let shared = claim.len > 0 && (claim.base as u64) < end
--            && (base as u64) < claim.base as u64 + claim.len as u64;
-+        let shared = claim.base == base;
-         if !claim_free(claim) && !mine && shared {
-             assert(!own(claims@[i as int], root@, cgroup@, base, window));
+@@ -78,8 +78,7 @@
+         decreases host.len() - i,
+     {
+         let held = host[i];
+-        if held.len > 0 && (held.base as u64) < end
+-            && (base as u64) < held.base as u64 + held.len as u64
++        if held.base == base
+         {
              return false;
+         }

@@ -24,8 +24,7 @@
 //! Rule 7 is checked in every state as well as proven: from each, with a
 //! caller and steps that succeed, the volume comes to be served.
 use glidenfs_kernels::{
-    sleep::{ALERT_AFTER, Action, Event, Phase, Try, Volume, kept, recover, step},
-    supervise::{End, MAX_DELAY_MS},
+    sleep::{ALERT_AFTER, Action, End, Event, MAX_DELAY_MS, Phase, Try, Volume, kept, recover, step},
 };
 use stateright::{Checker, Model, Property};
 

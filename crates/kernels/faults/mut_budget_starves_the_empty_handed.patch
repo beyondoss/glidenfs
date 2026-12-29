@@ -1,0 +1,13 @@
+verus: refused
+tests: a_volume_holding_nothing_is_served_when_the_others_filled_the_pool
+--- a/crates/kernels/src/budget.rs
++++ b/crates/kernels/src/budget.rs
+@@ -29,7 +29,7 @@
+         // A volume that holds something leaves the reserve to the others.
+         (held > 0 && grant) ==> free - 1 >= reserve,
+ {
+-    held < ceiling && free > 0 && (held == 0 || free > reserve)
++    held < ceiling && free > 0 && free > reserve
+ }
+ 
+ /// Liveness of the refusal: it lasts only while the pool is short. Once the

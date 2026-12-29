@@ -1,0 +1,12 @@
+verus: refused
+tests: the_model_holds_and_every_stop_ends
+--- a/crates/kernels/src/tenancy.rs
++++ b/crates/kernels/src/tenancy.rs
+@@ -242,7 +242,6 @@
+         },
+         (Phase::Opening, Event::Stop) | (Phase::Reopening, Event::Stop)
+         | (Phase::Failing, Event::Stop) => {
+-            n.stop_asked = true;
+             Action::Nothing
+         },
+         (Phase::Stopping, Event::Closed { drained }) => {

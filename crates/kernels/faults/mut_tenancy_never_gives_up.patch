@@ -1,0 +1,13 @@
+verus: refused
+tests: the_model_holds_and_every_stop_ends
+--- a/crates/kernels/src/tenancy.rs
++++ b/crates/kernels/src/tenancy.rs
+@@ -223,7 +223,7 @@
+             Action::Close
+         },
+         (Phase::Serving { since }, Event::Tripped { now }) => {
+-            let trips = if now >= since && now - since >= STABLE_MS { 0 } else { t.trips };
++            let trips = 0u32;
+             n.trips = trips + 1;
+             n.phase = if n.trips <= REOPENS { Phase::Reopening } else { Phase::Failing };
+             Action::Close

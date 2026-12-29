@@ -1,21 +1,19 @@
 //! The process's descriptor limit, raised and divided at startup.
-use glidenfs_kernels::descriptors::{self, MAX_EXPORTS, Plan};
+use glidenfs_kernels::descriptors::{self, MINIMUM, Plan};
 use rustix::process::{Resource, getrlimit, setrlimit};
 use std::io;
 
-/// Raise the soft `RLIMIT_NOFILE` to the hard limit and divide it between the
-/// consumers, or refuse to start.
-pub(crate) fn plan(exports: usize) -> io::Result<Plan> {
-    let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
-    if !(1..=MAX_EXPORTS).contains(&exports) {
-        return Err(invalid("expected 1 to 256 exports".into()));
-    }
+/// Raise the soft `RLIMIT_NOFILE` to the hard limit and divide it into the
+/// pools every volume draws on, or refuse to start.
+pub(crate) fn plan() -> io::Result<Plan> {
     let limit = raise()?;
-    descriptors::plan(limit, exports).ok_or_else(|| {
-        invalid(format!(
-            "the descriptor limit (RLIMIT_NOFILE) is {limit}: {exports} exports need at least {}",
-            descriptors::minimum(exports)
-        ))
+    descriptors::plan(limit).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the descriptor limit (RLIMIT_NOFILE) is {limit}: the server needs at least {MINIMUM}"
+            ),
+        )
     })
 }
 
