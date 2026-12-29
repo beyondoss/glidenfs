@@ -741,97 +741,80 @@ sends those writes again.
 
 ### Who reads a connection
 
-What one connection costs on one thread (authenticate, admit, run a cheap request) bounds
-it: measured, a single reader was busy 95 % of the time with 16 clients stat-ing over one
-mount, at 25 us a LOOKUP. So the reading side is one owned value, `rpc::Role` (input buffer,
-session bindings, placement, callback path), and [`rpc/follow.rs`](crates/glidenfs/src/rpc/follow.rs)
-moves it between threads. Holding the value is the only way to read, so records are still
-authenticated and admitted in the order they arrived.
+No connection has a thread. One [`rpc::Loop`](crates/glidenfs/src/rpc/event.rs) a process
+holds one `epoll` set with every connection of every volume in it, each armed one-shot, the
+threads that wait on that set, and one timer thread.
 
-* A connection starts with the role on its own thread, its **home**, which reads blocking.
-  A client with one request outstanding never leaves that path.
-* On the first overlap, for a request that may run on a follower (`Needs::lends`: a name
-  walk or a READ), the home hands the request to a worker, leaves the role in the
-  connection's slot, arms the socket one-shot in the export's `epoll` set and sleeps. It
-  runs nothing while the role is lent.
-* A **follower** (a worker waiting in that set) is woken by bytes, takes the role, admits
-  one record, puts the role back, re-arms the socket (`EPOLL_CTL_MOD`, which sees bytes
-  already there) and only then runs the request. Bytes the role has buffered are invisible
-  to the socket, so it arms for room to write too and is woken at once.
-* A follower never waits for the peer. Half a record, a large one, end of stream, a full
-  socket, a callback to send, no room in the connection's budget, a stop, or a connection
-  that is calm again gives the role back to the home, which keeps every deadline and runs
-  the reader's loop unchanged.
-
-A follower counts against the export's 64 workers. One stays while any connection is in the
-set, so that nobody has to be woken to hand the role on; the rest go after a second without
-work. Without a descriptor or a free worker the role is not lent.
-Nor is it lent by a connection that has carried an ownership
-call (`--owners`): a holder's connection is read by one thread. Stock clients of the same
-server are lent like any other.
+* A connection's reading side is one owned value: the role (session bindings, callback
+  path), what has arrived and the record it is assembling
+  ([`rpc/conn.rs`](crates/glidenfs/src/rpc/conn.rs)). Holding it is the only way to read,
+  so records are authenticated and admitted in the order they arrived. A thread woken for a
+  connection that another holds leaves a note and goes; the holder looks again.
+* Nothing waits for a peer. A record that arrives a byte at a time stays with its
+  connection ([`rpc/record.rs`](crates/glidenfs/src/rpc/record.rs)). A full socket, a
+  callback to send and room in the connection's budget come through the same set
+  (`EPOLLOUT`, or the loop's own queue). Deadlines are the timer thread's.
+* A thread that takes an event makes another first if none is left waiting, so one is
+  always waiting; it goes after a second without work, except the last. At most
+  `MAX_THREADS` = 4,096, of which requests may hold all but `RESERVED_THREADS` = 64.
+* A request that may block is run after the reading side is given back and the socket
+  armed, so the next record is another thread's.
+* A panic in a request fences its volume: its connections close and the other volumes
+  go on.
 
 ### Which thread runs a request
 
-"The reader" below is whichever thread holds the role.
-
 SEQUENCE's admission leaves one value, `nfs::Admitted` (`nfs/request.rs`), and
-running it is the only way the operations after SEQUENCE execute. Where it runs
-is decided in one place, [`nfs/placement.rs`](crates/glidenfs/src/nfs/placement.rs),
-from what each operation needs and from whether this connection's requests
-overlap. Every operation number of RFC 8881 is a variant of
+running it is the only way the operations after SEQUENCE execute. Every operation
+number of RFC 8881 is a variant of
 [`OpCode`](crates/kernels/src/opcode.rs), which also says which are not served,
-what storage each needs and, in the exhaustive match `OpCode::runs_on`, which
-thread it needs; a COMPOUND takes the strictest of its operations (a refused one
-is `Either`). `Execution::dispatch` (`nfs/request.rs`) runs what follows
-SEQUENCE and hands the filehandle's operations (`FileOp`) to `Files::execute`.
-Those matches have no catch-all, so a new operation does not compile until each
-handles it.
+what storage each needs and, in the exhaustive match `OpCode::runs_on`, whether
+it may run on the reading side; a COMPOUND takes the strictest of its operations.
+`Execution::dispatch` (`nfs/request.rs`) runs what follows SEQUENCE and hands the
+filehandle's operations (`FileOp`) to `Files::execute`. Those matches have no
+catch-all, so a new operation does not compile until each handles it.
 
-| `RunsOn` | Operations | Thread |
-| --- | --- | --- |
-| `Either` | reads of what the server or kernel holds (GETATTR, ACCESS, VERIFY and the like; SEQUENCE alone) | always the reader |
-| `Either`, a name walk | LOOKUP, LOOKUPP, PUTFH, SECINFO, SECINFO_NO_NAME | the reader, unless it would block (below) or more than `READ_BACKLOG` bytes wait behind it: then a worker. On a calm connection the reader waits for the disk |
-| `Worker`, READ | file data | as a name walk, but its reader never waits |
-| `Worker`, the rest | anything that may flush, or takes the open and lock tables | a worker; the reader on a calm connection |
-| `Reader` | BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID | the reader |
-
-The reader waits for no READ, and for a name walk only on a calm connection
-(below), where one hand-off per cold LOOKUP cost a serial walk 14% and delays
-nothing. A walk opens with
+The thread that read a request runs it at once, before arming the socket again, if it
+cannot block: what reads only what the server or kernel holds, and the operations
+that change a connection's bindings (BIND_CONN_TO_SESSION, EXCHANGE_ID,
+CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID). A name walk or a READ with
+nothing behind it is tried that way too, without waiting: a walk opens with
 `openat2(RESOLVE_CACHED)` (LOOKUP, LOOKUPP, SECINFO, and a PUTFH whose handle
 State gave up), a READ reads with `preadv2(RWF_NOWAIT)`, and a READ State parks
 behind another request's claim is withdrawn with `State::timeout` in
-`Core::run`: it then holds and waits for nothing. In each case the COMPOUND,
-which only reads, is given back with its slot still held and runs again from its
-first operation on a worker, which may wait. With no free worker the reader runs
-it and does wait. A kernel without `RESOLVE_CACHED` (before 5.12) sends every
-walk to a worker. The model plays the withdrawal (`Action::Withdraw`, scenario
+`Core::run`. In each case the COMPOUND, which only reads, is given back with its
+slot still held and runs again from its first operation once the socket is armed,
+where it may wait. The model plays the withdrawal (`Action::Withdraw`, scenario
 `withdraw`; `mut_withdraw_keeps_place` and `mut_timeout_takes_running` are red).
+Everything else runs after the socket is armed.
 
-A connection is calm after `CALM_REQUESTS` = 8 requests in a row with no
-overlap: nothing more had arrived and none was on a worker. A client with one
-request outstanding then pays no thread hand-off. The first overlap, including
-bytes found waiting after the reader ran a request itself, sends what may flush
-back to the workers. The cost: a request that arrives while the reader runs one
-waits for it, once. A request for which no worker is free and none may be
-started runs on the reader. Among the free workers the one that finished last is
-taken. A READ whose reply is to be signed or encrypted also goes to a worker
-whenever anything overlaps it: that costs more than the hand-off.
+#### What a volume may hold
+
+[`glidenfs_kernels::inflight`](crates/kernels/src/inflight.rs) (Verus) decides, and a
+[model](crates/kernels/tests/inflight.rs) drives it:
+
+* At most 64 requests of a volume run at once. Another is left with its connection,
+  which is not read again until a slot returns. A connection that has carried an
+  ownership call must go on being read, so its request is answered DELAY.
+* Ownership calls (`--owners`) have 4 slots of their own, so a RELEASE is admitted
+  however full the volume is.
+* At most 32 of a volume's requests are parked in State waiting for another; the next
+  is answered DELAY.
+* A volume with at least 8 requests running, none of them started within a second, is
+  stuck: more are answered DELAY, and it takes no thread another volume needs.
 
 ### How a reply is sent
 
 The reply is one `rpc::ReplyFrame` (`rpc/frame.rs`): a pooled buffer, where
 GARBAGE_ARGS goes. It is posted to the connection's
 `ReplyStream` (`rpc/stream.rs`), the only thing that can write the socket: the
-`TcpStream` is private to `rpc/stream/socket.rs`, and the reader's `ReadHalf`
-has no write.
+`TcpStream` is private to `rpc/stream/socket.rs`, which gives reading out as
+`read_now` and writing as the stream's `Transport` alone.
 
 A poster that finds nobody writing sends everything queued in one vectored
 `MSG_DONTWAIT` write. No thread waits for a peer to take a reply: a full socket
-is finished by the connection's own reader, in the `poll(2)` where it also
-waits for requests and for callbacks to send (an eventfd wakes it). The reader
-writes again only when `poll` reports room, and waking itself is not part of
-that, so a full socket costs no system calls until it drains. A send that
+stalls the stream and the loop arms the connection for room. The thread woken then
+writes again, so a full socket costs no system calls until it drains. A send that
 makes no progress for the socket's send timeout, a reply in a large buffer that
 has not left `RECORD_DEADLINE` after it was queued, or any failed send,
 ends the connection: part of a record may be on the stream, and a client would read
@@ -862,7 +845,7 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   one, or for a READ reply that would not, and is given back with that request.
   At most 31 are lent at once (`EXPORT_LARGE_BYTES` = 32 MiB, inside the
   64 MiB below), so small requests keep at least half of it. Without one, a
-  large WRITE's reader stops reading until one returns (TCP pushes back), and
+  large WRITE's connection is not read until one returns (TCP pushes back), and
   a large READ comes back short, which RFC 8881 §18.22.3 allows (counted:
   `read_shortened_for_buffers`); it holds its slot, so it never waits. Its
   READs then share one small buffer's data, less a page for the results around
@@ -879,14 +862,14 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   large transfers, never their small ones. An export is one tenant, so what
   they delay is their own tenant's.
 * **A connection** has at most `CONNECTION_REPLIES` = 32 requests running or
-  waiting to be sent. Its reader then stops reading, and TCP pushes back.
+  waiting to be sent. It is then not read, and TCP pushes back.
 * **An export's buffers** are bounded by
   `64 MiB + connections x 2 x 73,732`, at most about 220 MiB with 1,088
-  connections. Its readers stop at 64 MiB lent; one with nothing outstanding
+  connections. Its connections stop being read at 64 MiB lent; one with nothing outstanding
   still gets a small request, so no connection is starved. Large buffers are
   never lent past the 64 MiB. Returned buffers the pool keeps add at most
   another 64 MiB.
-* **A waiting connection holds no buffer.** A reader takes its two only once a
+* **A waiting connection holds no buffer.** A connection takes its two only once a
   record is arriving, so silent connections cost the others nothing, however
   many an export holds.
 * **A record has one deadline.** From its first byte all of it must arrive
@@ -898,28 +881,19 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   sending parts of records on new connections still occupies buffers, 30 s at a
   time; it delays its own export alone.
 * **A stopped server drops nobody.** A process that was stopped and continued,
-  frozen (`cgroup.freeze`) or traced gets `EINTR` from a read that has a
-  timeout. The reader goes on with what was left of the idle timeout and of the
-  pre-authentication deadline, in `rpc::stream::ReadHalf`; the other waits
-  (`poll`, `epoll_wait`) already look again. A volume's sleep is a controller
-  message, not a signal.
-* **Threads** are one reader per connection (at most 1,088) and at most 64
-  workers, started when a request needs one and gone after a second without
-  work, so an idle export holds neither, or one follower while a connection
-  has lent its reading side (above). Besides these it has two: the main
-  thread, which does no disk work, and the one that opened the volume, which
-  then accepts the connections. `pids.max` of the
-  export's cgroup caps them all.
+  frozen (`cgroup.freeze`) or traced gets `EINTR` from its waits, which look again;
+  no read of a connection waits, and deadlines are instants. A volume's sleep is a
+  controller message, not a signal.
+* **Threads** are the loop's: one that waits, one for each request that is running,
+  and one timer, none for a connection or an idle volume.
 * **Memory** of the whole export process, page cache included, is capped by
   `memory.max` of its cgroup: each export is its own process, so one export's
   64 MiB of buffers is not another's problem. Without a cgroup limit the worst
   case across exports is exports x 64 MiB (16 GiB at 256 exports).
 * **Descriptors.** See [Descriptors](#descriptors). Each export's process has a
   limit of its own and divides all of it.
-  A connection that has had a request leave its reader, or carries a callback
-  path, holds an eventfd for each. An export that has lent a reading side holds an
-  `epoll` descriptor and one eventfd to end its followers. Without a spare descriptor its reader looks
-  again every 10 ms.
+  A connection holds its socket and nothing else; the loop holds one `epoll`
+  descriptor and two eventfds.
 
 Not covered: kernel socket buffers, thread stacks and filesystem state.
 
@@ -1097,15 +1071,13 @@ field of the client record.
 ### Callback probes
 
 CREATE_SESSION and BIND_CONN_TO_SESSION can establish a return path on
-the client's existing TCP connection. The connection's reader frames outgoing
+the client's existing TCP connection. The thread that holds the connection frames outgoing
 CB_NULL and CB_COMPOUND calls and matches replies by direction and XID. One
 probe may be pending per session and transport for the current callback
 configuration. Old XIDs never confirm a replacement. BACKCHANNEL_CTL
-revokes the session's confirmed paths and wakes its workers, including
-idle backchannel-only connections. Each participating socket uses at
-most one extra eventfd. Without a spare descriptor its reader checks for
-updates every 10 ms while idle. A partial incoming record or blocked
-socket write can delay delivery. There is no independent probe deadline.
+revokes the session's confirmed paths and wakes its connections, including
+idle backchannel-only connections, through the loop. A partial incoming record or a
+blocked socket write can delay delivery. There is no independent probe deadline.
 
 Callback state is not protocol state. `session::callback::Backchannels`
 keeps one channel per session, outside State's lock: State says when a
@@ -1451,8 +1423,9 @@ here.
    * The READDIR checkpoints (`volume/readdir.rs`) and the shared data
      descriptors (`volume/data.rs`).
    * The recovery records (`volume/records.rs`), held over their own fsync.
-   * The mail of parked requests (`core.rs`, with its condition variable) and
-     the worker list (`rpc/workers.rs`).
+   * The mail of parked requests (`core.rs`, with its condition variable).
+   * The loop's queue, timers and table of connections (`rpc/event.rs`), and a
+     volume's gate (`rpc/served.rs`), held over its admission verdict.
 
 A poisoned lock is reported and fails the request; a poisoned state mutex aborts.
 
