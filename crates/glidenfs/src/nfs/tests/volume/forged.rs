@@ -3,10 +3,10 @@
 //! other side: the ones it did give stay good whatever the names do.
 use super::namespace::{named, raw};
 use super::*;
-use glidenfs_kernels::identity::Window;
 use crate::identity::act_as_owners;
 use crate::status::{BADHANDLE, STALE};
 use crate::volume::ext4::Ext4;
+use glidenfs_kernels::identity::Window;
 use std::os::unix::fs::MetadataExt;
 
 const OP_GETFH: u32 = 10;
@@ -122,7 +122,7 @@ fn a_handle_outlives_renames_and_links_across_a_restart() -> Result<()> {
 }
 
 /// The inode and generation of `file`, as ext4 names it.
-fn named_by_the_disk(file: &std::path::Path) -> Result<[u8; 8]> {
+pub(super) fn named_by_the_disk(file: &std::path::Path) -> Result<[u8; 8]> {
     let dir = fs::File::open(file.parent().ok_or(BAD_XDR)?)?;
     let name = std::path::Path::new(file.file_name().ok_or(BAD_XDR)?);
     let (handle, _) = name_to_handle_at::name_to_handle_at(&dir, name, 0)?;

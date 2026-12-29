@@ -348,6 +348,39 @@ fn take(window: Window, step: Step, wanted: &Credentials) -> rustix::io::Result<
     }
 }
 
+/// The unconfined fixture server's CAP_DAC_READ_SEARCH for one open by
+/// handle: effective while this lives, taken from the permitted set its test
+/// binary was given (`verify/test-runner.sh`) and no more. Effective at any
+/// other time it would pass the permission checks the tests are about. A
+/// process without it gets the kernel's EPERM, and root has it already.
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) struct FixtureSearch(Option<CapabilitySets>);
+
+#[cfg(any(test, feature = "fixture"))]
+impl FixtureSearch {
+    pub(crate) fn raise() -> rustix::io::Result<Self> {
+        const SEARCH: CapabilitySet = CapabilitySet::DAC_READ_SEARCH;
+        let before = capabilities(None)?;
+        if confined() || before.effective.contains(SEARCH) || !before.permitted.contains(SEARCH) {
+            return Ok(Self(None));
+        }
+        let mut raised = before;
+        raised.effective |= SEARCH;
+        set_capabilities(None, raised)?;
+        Ok(Self(Some(before)))
+    }
+}
+
+#[cfg(any(test, feature = "fixture"))]
+impl Drop for FixtureSearch {
+    fn drop(&mut self) {
+        if let Some(before) = self.0 {
+            set_capabilities(None, before)
+                .unwrap_or_else(|e| die(&format_args!("lowering CAP_DAC_READ_SEARCH: {e}")));
+        }
+    }
+}
+
 /// A thread whose identity is not what a call names must make no call.
 fn die(cause: &dyn std::fmt::Display) -> ! {
     crate::report::report(format_args!("stopping: {cause}"));
