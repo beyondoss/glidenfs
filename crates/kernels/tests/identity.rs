@@ -345,10 +345,14 @@ fn the_window_holds_no_id_but_its_own() {
         assert_eq!(Window::new(base, count), None, "{base} {count}");
     }
     assert!(Window::new(NOBODY + 1, 1).is_some());
-    let window = Window::new(BASE, COUNT).expect("a window");
+    let made = Window::new(BASE, COUNT);
+    assert!(made.is_some());
+    let Some(window) = made else {
+        return;
+    };
     for id in [0, 1, NOBODY, COUNT - 1] {
-        let host = window.to_host(id).expect("an id of the volume");
-        assert_eq!(host, BASE + id);
+        let host = BASE + id;
+        assert_eq!(window.to_host(id), Some(host));
         assert_eq!(window.from_host(host), Some(id));
         assert_eq!(window.thread_id(id), Some(host));
     }
