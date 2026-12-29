@@ -141,6 +141,7 @@ pub(super) fn adopt(
     shares: crate::volume::Shares,
     carried: CarriedExport,
     descriptors: Vec<(OwnedFd, CarriedDescriptor)>,
+    written: Vec<OwnedFd>,
 ) -> io::Result<(Arc<Export>, Option<[u8; 18]>)> {
     let mut volume =
         Volume::adopt_instance(tree, &root.private, flags.recovery, shares, &carried.volume)?;
@@ -169,6 +170,7 @@ pub(super) fn adopt(
         security.as_bytes(),
         carried,
         &descriptors,
+        written.into_iter().map(Into::into).collect(),
     )?;
     Ok((Arc::new(export), owner))
 }

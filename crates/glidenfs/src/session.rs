@@ -56,6 +56,8 @@ pub(crate) struct CarriedBindings {
     conn: u64,
     fore: Vec<SessionId>,
     back: callback::CarriedLinks,
+    owner: Option<u128>,
+    owner_calls: bool,
 }
 
 /// The connection names given out; the next instance goes on from here.
@@ -118,20 +120,19 @@ impl Bindings {
         (self.conn != 0).then_some(Conn(self.conn))
     }
 
-    /// An owner's connection carries what no successor takes up yet.
-    pub(crate) fn carry(&self) -> std::io::Result<CarriedBindings> {
-        if self.owner.is_some() || self.owner_calls {
-            return Err(std::io::Error::other(
-                "an owner of a lent folder is connected",
-            ));
-        }
-        Ok(CarriedBindings {
+    pub(crate) fn carry(&self) -> CarriedBindings {
+        CarriedBindings {
             conn: self.conn,
             fore: self.fore.clone(),
             back: self.back.carry(),
-        })
+            owner: self.owner.map(|owner| owner.0),
+            owner_calls: self.owner_calls,
+        }
     }
 
+    /// The connection's owners are still to be told of it
+    /// ([`Ownership::returned`](crate::owner::Ownership::returned)), once
+    /// nothing of the connection is locked.
     pub(crate) fn restore(
         &mut self,
         carried: CarriedBindings,
@@ -139,6 +140,8 @@ impl Bindings {
     ) -> std::io::Result<()> {
         self.conn = carried.conn;
         self.fore = carried.fore;
+        self.owner = carried.owner.map(glidenfs_kernels::ownership::OwnerId);
+        self.owner_calls = carried.owner_calls;
         self.back.restore(carried.back, &export.core.backchannels)
     }
 

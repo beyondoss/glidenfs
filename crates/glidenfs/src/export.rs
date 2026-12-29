@@ -3,7 +3,7 @@
 use crate::{
     core::{CarriedCore, Core, Server},
     fence::Fence,
-    owner::Ownership,
+    owner::{CarriedOwners, Ownership, touched::Written},
     random::random,
     volume::{
         CarriedShared, CarriedVolume, Token, Volume,
@@ -13,7 +13,7 @@ use crate::{
 };
 use glidenfs_kernels::{admission::Principal, ownership::Millis};
 use glidenfs_state::{Limits, State};
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, fs::File, io, sync::Arc};
 
 /// The most reply cache memory one export's sessions reserve. What the
 /// server's exports hold between them is its memory pool's (`account`).
@@ -48,6 +48,16 @@ pub(crate) struct CarriedExport {
     pub(crate) volume: CarriedVolume,
     pub(crate) core: CarriedCore,
     pub(crate) shared: Vec<CarriedShared>,
+    /// Set when the server lends folders.
+    pub(crate) owners: Option<CarriedOwners>,
+}
+
+/// The descriptors a carried export names by their places.
+pub(crate) struct Carrying {
+    /// What State holds.
+    pub(crate) descriptors: Vec<Arc<Descriptor>>,
+    /// What owners wrote and no sync covers yet.
+    pub(crate) written: Vec<Arc<Written>>,
 }
 
 pub(crate) struct Export {
@@ -75,15 +85,31 @@ impl Export {
         security: &[u8],
         carried: CarriedExport,
         descriptors: &[Arc<Descriptor>],
+        written: Vec<File>,
     ) -> io::Result<Self> {
         let limits = Self::limits(&volume, REPLAY_BYTES);
         let core = Core::taken_up(limits, records, carried.core, descriptors)?;
         core.charge_to(Arc::clone(volume.account()))?;
+        let owners = carried
+            .owners
+            .map(|carried| {
+                let directory = volume
+                    .private_directory()?
+                    .ok_or_else(|| io::Error::other("lent folders without recovery"))?;
+                let filesystem = volume.filesystem().map_err(|status| {
+                    io::Error::other(format!("export root not opened: {status:?}"))
+                })?;
+                let policy = volume.policy();
+                let account = Arc::clone(volume.account());
+                Ownership::taken_up(directory, filesystem, policy, account, carried, written)
+                    .map(Box::new)
+            })
+            .transpose()?;
         Ok(Self {
             fence: Arc::clone(core.fence()),
             core,
             volume: Arc::new(volume),
-            owners: None,
+            owners,
             owner,
             security: security.to_vec(),
         })
@@ -91,12 +117,14 @@ impl Export {
 
     /// What a successor takes up, and the descriptors State holds, in the
     /// order it names them. The loop is paused and still.
-    pub(crate) fn carry(&self) -> io::Result<(CarriedExport, Vec<Arc<Descriptor>>)> {
-        if self.owners.is_some() {
-            return Err(io::Error::other(
-                "folders lent to owners are not handed over",
-            ));
-        }
+    pub(crate) fn carry(&self) -> io::Result<(CarriedExport, Carrying)> {
+        let (owners, written) = match self.owners.as_deref().map(Ownership::carry) {
+            Some(carried) => {
+                let (owners, written) = carried?;
+                (Some(owners), written)
+            }
+            None => (None, Vec::new()),
+        };
         let (core, descriptors) = self.core.carry()?;
         let volume = self.volume.carry();
         let places: HashMap<*const Descriptor, u32> = descriptors
@@ -114,8 +142,13 @@ impl Export {
             volume,
             core,
             shared,
+            owners,
         };
-        Ok((carried, descriptors))
+        let carrying = Carrying {
+            descriptors,
+            written,
+        };
+        Ok((carried, carrying))
     }
 
     /// An export of `volume` that keeps at most `replay_bytes` of sessions,

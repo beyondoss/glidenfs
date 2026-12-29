@@ -257,7 +257,7 @@ impl Conn {
         });
         Ok(Some(CarriedConn {
             peer,
-            bindings: state.role.bindings.carry()?,
+            bindings: state.role.bindings.carry(),
             unread: state
                 .inbox
                 .as_ref()
@@ -323,6 +323,12 @@ impl Conn {
             })
             .transpose()?;
         state.held = held.map(|bytes| buffer(&bytes, false)).transpose()?;
+        let bindings = &state.role.bindings;
+        let owned = (bindings.named(), bindings.pusher.clone());
+        drop(slot);
+        if let (Some(owners), (Some(conn), Some(pusher))) = (&export.owners, owned) {
+            owners.returned(conn.0, &pusher)?;
+        }
         Ok(())
     }
 

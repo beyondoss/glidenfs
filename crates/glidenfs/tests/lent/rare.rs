@@ -1443,6 +1443,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             every_point(dir, &in_a("points"), &export.join("points"))
         }
         "guestfull" => super::full::program(dir),
+        "handed" => super::handed::program(dir),
         "names" => super::names_kept::run(dir, &export),
         "roomy" => super::roomy::program(dir),
         "longwrite" => super::long::program(dir),

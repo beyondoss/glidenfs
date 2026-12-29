@@ -11,6 +11,7 @@ use crate::bounded::{Bounded, Weigh};
 use crate::files::{Flush, Node};
 use crate::holding::{Grants, Held, Holding, Locked, Stored};
 use crate::plan::ObjectKind;
+use crate::recovery::Recovered;
 use crate::reply::{Res, Status};
 use crate::session::{Client, Record, Session, Slot};
 use crate::state::{Limits, State};
@@ -68,6 +69,47 @@ struct RangeDef {
     lo: u64,
     hi: u64,
     write: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CarriedBook {
+    pub(crate) deadline: u64,
+    pub(crate) latest: u64,
+    /// The records not yet reclaimed, each under the place grace expires it
+    /// by.
+    pub(crate) pending: Vec<CarriedRecovered>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CarriedRecovered {
+    place: usize,
+    owner: Vec<u8>,
+    verifier: u64,
+    #[serde(with = "KindDef")]
+    kind: Kind,
+    principal: Who,
+}
+
+impl CarriedRecovered {
+    pub(crate) fn of(place: usize, record: &Recovered) -> Self {
+        Self {
+            place,
+            owner: record.owner.clone(),
+            verifier: record.verifier,
+            kind: record.kind,
+            principal: Who(record.principal.clone()),
+        }
+    }
+
+    pub(crate) fn taken(self) -> (usize, Recovered) {
+        let record = Recovered {
+            owner: self.owner,
+            verifier: self.verifier,
+            kind: self.kind,
+            principal: self.principal.0,
+        };
+        (self.place, record)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -206,6 +248,8 @@ pub struct Carried<O, R, C> {
     unnamings: u64,
     witnesses: usize,
     failed: bool,
+    /// The grace period, and whom it still waits for.
+    book: CarriedBook,
     clients: Vec<CarriedClient>,
     sessions: Vec<CarriedSession<R, C>>,
     stateids: Vec<CarriedHolding<O>>,
@@ -224,8 +268,8 @@ fn entries<K: Copy + Ord, V: Weigh>(table: &Bounded<K, V>) -> impl Iterator<Item
 }
 
 impl<T: Types> State<T> {
-    /// Everything, at time `now`. `None` while anything runs or waits, or
-    /// while clients may still reclaim: a start's grace period is not carried.
+    /// Everything, at time `now`, a grace period that runs included. `None`
+    /// while anything runs or waits.
     /// `keep` numbers a descriptor, the same number for the same one.
     pub fn carry<C>(
         &self,
@@ -235,7 +279,6 @@ impl<T: Types> State<T> {
     ) -> Option<Carried<T::Object, T::Reply, C>> {
         let resting = self.requests.is_empty()
             && self.reserved.idle()
-            && !self.book.waiting()
             && self
                 .clients
                 .iter()
@@ -243,6 +286,8 @@ impl<T: Types> State<T> {
         if !resting {
             return None;
         }
+        // None while the record of one that did not come back is being deleted.
+        let book = self.book.carry()?;
         let clients = entries(&self.clients)
             .map(|(id, by, c)| carried_client(id, by, c))
             .collect();
@@ -273,6 +318,7 @@ impl<T: Types> State<T> {
             unnamings: self.unnamings,
             witnesses: self.witnesses,
             failed: self.failed,
+            book,
             clients,
             sessions,
             stateids,
@@ -297,6 +343,7 @@ impl<T: Types> State<T> {
             deadline: carried.time,
         });
         let mut state = Self::new(limits, recovery, carried.seed);
+        state.book.restore(carried.book)?;
         state.issued = carried.issued;
         state.uses = carried.uses;
         state.unnamings = carried.unnamings;

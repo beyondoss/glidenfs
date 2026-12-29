@@ -64,6 +64,20 @@ impl Parents {
         }
     }
 
+    /// Every file remembered with its folder, for a server that takes over.
+    pub(super) fn carry(&self) -> Vec<(ObjectId, ObjectId)> {
+        self.map.read().map_or_else(
+            |_poisoned| Vec::new(),
+            |map| map.folders.iter().map(|(f, d)| (*f, *d)).collect(),
+        )
+    }
+
+    pub(super) fn restore(&self, folders: Vec<(ObjectId, ObjectId)>) {
+        if let Ok(mut map) = self.map.write() {
+            map.folders.extend(folders.into_iter().take(self.most));
+        }
+    }
+
     /// Taken before the name is looked up, and given to [`Self::remember`].
     pub(crate) fn stamp(&self) -> u64 {
         self.map.read().map_or(u64::MAX, |map| map.forgotten)
@@ -163,6 +177,8 @@ const REACHED: usize = 1 << 17;
 const NAMES: usize = 2;
 
 type Folders = HashMap<ObjectId, Vec<(GrantId, ObjectId)>>;
+/// One place an owner reached a file: owner, file, grant, folder.
+pub(super) type CarriedReached = (u128, ObjectId, u64, ObjectId);
 
 /// Where each owner itself reached a file under a grant: its log made, moved
 /// or linked it there, or its own LOOKUP found it. It answers only whether the
@@ -199,6 +215,30 @@ impl Reached {
         }
         if folders.is_empty() {
             owners.remove(&owner);
+        }
+    }
+
+    /// Each owner's files with where it reached them, for a server that takes
+    /// over.
+    pub(super) fn carry(&self) -> Vec<CarriedReached> {
+        let Ok(owners) = lock(&self.owners) else {
+            return Vec::new();
+        };
+        owners
+            .iter()
+            .flat_map(|(owner, files)| {
+                files.iter().flat_map(|(file, folders)| {
+                    folders
+                        .iter()
+                        .map(|(grant, folder)| (owner.0, *file, grant.0, *folder))
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn restore(&self, carried: Vec<CarriedReached>) {
+        for (owner, file, grant, folder) in carried {
+            self.found(OwnerId(owner), file, (GrantId(grant), folder));
         }
     }
 

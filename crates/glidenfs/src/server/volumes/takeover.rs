@@ -7,7 +7,10 @@ use super::super::{
 };
 use super::*;
 use crate::rpc::stream::socket::Socket;
-use crate::{export::CarriedExport, volume::CarriedDescriptor};
+use crate::{
+    export::{CarriedExport, Carrying},
+    volume::CarriedDescriptor,
+};
 use std::{ffi::OsString, net::TcpStream, os::fd::AsFd, sync::Arc, time::Duration};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -52,6 +55,8 @@ struct CarriedServing {
     /// Its descriptor holds the lock on the tree.
     tree: u32,
     descriptors: Vec<(u32, CarriedDescriptor)>,
+    /// What owners wrote and no sync covers yet.
+    written: Vec<u32>,
     connections: Vec<(u32, rpc::CarriedConn)>,
 }
 
@@ -63,7 +68,7 @@ fn unfit(what: &str) -> io::Error {
 
 /// What [`Volumes::carry`] lends descriptors of, kept until they are sent.
 pub(in crate::server) struct Held {
-    descriptors: Vec<Vec<Arc<crate::volume::data::Descriptor>>>,
+    descriptors: Vec<Carrying>,
     sockets: Vec<Vec<(Arc<Socket>, Option<rpc::CarriedConn>)>>,
     exports: Vec<CarriedExport>,
 }
@@ -96,9 +101,9 @@ impl Volumes {
             let connections = serving.served.carry()?;
             held.sockets
                 .push(connections.into_iter().map(|(s, c)| (s, Some(c))).collect());
-            let (export, descriptors) = serving.export.carry()?;
+            let (export, carrying) = serving.export.carry()?;
             held.exports.push(export);
-            held.descriptors.push(descriptors);
+            held.descriptors.push(carrying);
         }
         Ok(held)
     }
@@ -142,11 +147,16 @@ impl Volumes {
                     let export = exports.next().ok_or_else(missing)?;
                     let tree = fds.add(serving.export.volume.tree_descriptor()?);
                     let mut carried = Vec::new();
-                    for descriptor in descriptors.next().ok_or_else(missing)? {
+                    let carrying = descriptors.next().ok_or_else(missing)?;
+                    for descriptor in &carrying.descriptors {
                         let (file, held) = descriptor
                             .carry()
                             .map_err(|status| unfit(&format!("a descriptor: {}", status.0)))?;
                         carried.push((fds.add(file), held));
+                    }
+                    let mut written = Vec::new();
+                    for file in &carrying.written {
+                        written.push(fds.add(file.descriptor()));
                     }
                     let connections = sockets.next().ok_or_else(missing)?;
                     let connections = connections
@@ -159,6 +169,7 @@ impl Volumes {
                         export,
                         tree,
                         descriptors: carried,
+                        written,
                         connections,
                     })
                 }
@@ -303,6 +314,11 @@ impl Volumes {
             .into_iter()
             .map(|(at, held)| Ok((fds.take(at)?, held)))
             .collect::<io::Result<Vec<_>>>()?;
+        let written = serving
+            .written
+            .into_iter()
+            .map(|at| fds.take(at))
+            .collect::<io::Result<Vec<_>>>()?;
         let shares = self.pools.share(account);
         let (export, identity) = setup::adopt(
             &self.flags,
@@ -311,6 +327,7 @@ impl Volumes {
             shares,
             serving.export,
             descriptors,
+            written,
         )?;
         self.serve(
             name,

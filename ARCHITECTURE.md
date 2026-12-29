@@ -69,7 +69,17 @@ record it had read and the replies not yet sent, every descriptor State holds
 (with what it has been told of writeback errors), and State itself: clients,
 sessions, slots with their cached replies, opens, locks, the callback paths,
 the write verifier and the clock. Lease time does not pass while the server is
-stopped.
+stopped. A grace period that runs goes on, with who has reclaimed.
+
+Where folders are lent (`--owners`), ownership moves too
+([`owner/takeover.rs`](crates/glidenfs/src/owner/takeover.rs)): the table of
+grants and logs, waiting recalls and requests, what each owner's log made and
+the batch under its mark, the applied positions, the connection each owner is
+on, and the files an owner wrote that no sync covers, each with its descriptor
+and any writeback error it has not been told of. A holder says no HELLO again,
+claims nothing back, and no change of its log runs twice or is lost. What is
+only looked up again is left behind, as after a restart: descriptors kept
+between changes, folder chains and the indexes of lent folders.
 
 Exactly one server serves at any moment.
 [`handover`](crates/kernels/src/handover.rs) decides it, and its
@@ -86,10 +96,8 @@ Exactly one server serves at any moment.
 Any failure before the commit leaves the old server serving with everything,
 and it says `handover ABORTED` with the reason. It refuses a successor started
 with another command line or carrying another layout (`VERSION` in
-`server/takeover.rs`), while a volume is opening or closing, during a grace
-period, and with `--owners`: folders lent to owners are not handed over yet, so
-such a server is upgraded by a restart. The successor logs how long the old
-server had been stopped.
+`server/takeover.rs`), and while a volume is opening or closing. The successor
+logs how long the old server had been stopped.
 
 Measured over 30 handovers in a row under load on 2 cores (release build,
 `pauses_of_handovers_under_load`), p50 / p95 / max: 1 / 2 / 2 ms with 1 volume,

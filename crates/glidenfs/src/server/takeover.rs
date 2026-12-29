@@ -32,7 +32,7 @@ use std::{
 /// The layout of what is carried and of the messages. A successor of another
 /// is refused, and the old server goes on. Raised with every change to what a
 /// `Carried*` type holds.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// How long what runs has to end before the handover is given up.
 const DRAIN: Duration = Duration::from_secs(5);
 /// How long the old server waits for a word of its successor.
@@ -471,8 +471,8 @@ mod tests {
     #[test]
     fn a_change_to_a_carried_type_raises_the_version() -> io::Result<()> {
         const PINNED: (u32, &str) = (
-            1,
-            "235df1f5b960ec3bf1e8dc9a20f5b1800661514d1e2fb324625b4af53193d7d6",
+            2,
+            "1ae5f321631aeb673750c297c7cbcfd06f2790208834fd6100794f5d5e46b33f",
         );
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut files = Vec::new();

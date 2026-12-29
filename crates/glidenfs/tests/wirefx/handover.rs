@@ -3,13 +3,15 @@
 //! so a client's session, opens and locks are good, its write verifier is the
 //! one it had, and no call of it fails.
 use crate::{
-    grace::{BOTH, DENY_NONE},
-    launched::{Folder, LO, Launched, WAIT},
+    grace::{BOTH, DENY_NONE, open_now, reclaim_complete},
+    grant::{add, hold, join, take_back},
+    launched::{Folder, LO, Launched, WAIT, signal},
     launcher::{Load, folders},
     ops::{self, Out, WRITE_LT},
     restored::{commit, write_unstable},
+    rfc,
     server::{Turn, fresh_root},
-    wire::{Client, How, Res, fail},
+    wire::{Client, How, Res, fail, nfs},
 };
 use std::{
     net::TcpListener,
@@ -90,6 +92,46 @@ fn a_successor_with_other_flags_is_refused_and_the_server_goes_on() -> Res<()> {
     server.hand_over()?;
     if commit(&mut client, &file.fh)? != verifier {
         return fail("the successor is another instance");
+    }
+    Ok(())
+}
+
+// A server restarted by a crash is in its grace period (RFC 8881 §8.4.2). A
+// successor goes on with that period and with who has reclaimed: nobody is
+// refused a reclaim it could make, or let past one that was waited for.
+#[test]
+fn a_handover_during_grace_keeps_the_period_and_who_has_reclaimed() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("handover-grace", 1)?;
+    let folder = folders.first().ok_or("no folder")?;
+    let flags = ["--recovery", "--attested"];
+    let mut server = Launched::with_flags(&flags, &[])?;
+    add(&mut server, folder, "127.0.0.1")?;
+    let mut a = join(folder.port, &folder.root, b"a", None, false)?;
+    let mut b = join(folder.port, &folder.root, b"b", None, false)?;
+    let held_a = hold(&mut a, b"a")?;
+    let held_b = hold(&mut b, b"b")?;
+    drop((a, b));
+    signal(server.child.id(), rustix::process::Signal::KILL)?;
+    server.exit()?;
+
+    let mut server = Launched::with_flags(&flags, &[])?;
+    add(&mut server, folder, "127.0.0.1")?;
+    let mut a = join(folder.port, &folder.root, b"a", None, true)?;
+    let mut b = join(folder.port, &folder.root, b"b", None, true)?;
+    take_back(&mut a, &held_a)?;
+    assert_eq!(reclaim_complete(&mut a)?, nfs::OK);
+    server.hand_over()?;
+    let early = open_now(&mut a, &held_b, (BOTH, DENY_NONE), b"w")?;
+    assert_eq!(early, rfc::GRACE, "the successor did not wait for b");
+    server.hand_over()?;
+    take_back(&mut b, &held_b)?;
+    assert_eq!(reclaim_complete(&mut b)?, nfs::OK);
+    // Grace is over, with both of them holding what they took back.
+    let writer = open_now(&mut a, &held_b, (BOTH, DENY_NONE), b"w")?;
+    assert_eq!(writer, rfc::SHARE_DENIED);
+    if server.stop(folder)? != "clean" {
+        return fail("not stopped clean");
     }
     Ok(())
 }
