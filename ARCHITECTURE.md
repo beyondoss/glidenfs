@@ -19,7 +19,7 @@ restart.
 ### Starting it
 
 ```text
-glidenfs --control SOCKET --ids BASE[:COUNT] [--recovery] --attested [--owners]
+glidenfs --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners]
 ```
 
 The server starts as root and, before anyone can connect, gives up all it does
@@ -698,13 +698,29 @@ witnesses and 64 MiB of sessions; connections, witnesses and
 an RPC reply, so a mount that meets it waits; it is counted as
 `connections_refused`. Accept errors pause that listener for 100 ms.
 
-**Memory has no limit of its own.** The server makes no cgroup: whatever cgroup
-the launcher starts it in bounds all volumes together, and running out kills
-all of them. Measured for one volume: 360 MiB with 20,000 lock owners and
-130,939 opens, 430 MiB with 1,087 connections as well. Nothing bounds the sum
-over volumes: sessions are capped a volume, not a process. The ids owners'
-logs keep for what they made add at most 96 MiB (see *The server's side of
-giving back*).
+**What bounds the sum over volumes.** The server makes no cgroup: whatever
+cgroup the launcher starts it in bounds all volumes together. Under it the
+server keeps three pools of its own, so that one volume cannot take what
+another needs (`glidenfs/src/account.rs`; the decision is
+`glidenfs_kernels::budget::lease`, Verus):
+
+| Pool | Size | A volume's floor | What draws on it |
+| --- | --- | --- | --- |
+| State memory | `--memory MIB`, else a quarter of the machine's | 512 KiB, and 1 MiB for its record of removed names | clients, sessions and their replay bytes, stateids, ranges, handles |
+| Descriptors | what the descriptor plan leaves for objects | 11 for itself, 16 handles and 8 more, 4 data | pins, opens' data descriptors, owners' files |
+| Buffers | half of `--memory` | 2 MiB | request and reply buffers |
+
+A volume takes its floors at `ADD`, or is refused (`REFUSED ADD A P full`).
+Above them it draws on what is free, all or nothing, and gives it back. With
+nothing left State makes nothing new and answers NFS4ERR_DELAY; CLOSE, LOCKU,
+DESTROY_SESSION and expiry go on. Refusals are counted
+(`process_memory_refused`, `process_descriptors_refused`,
+`process_buffers_refused`). The pools bound what they count and no more: small
+buffers are never refused, one operation can add up to 256 KiB past what was
+drawn, a LOCKU that splits a range is not gated, and a State resumed at a
+restart is taken as it is. The ids owners' logs keep for what they made add at
+most 96 MiB a volume and are not pooled (see *The server's side of giving
+back*). The server turns transparent huge pages off for itself.
 
 A write that is not synced starts its 8 MiB window's writeback once it reaches
 the window's end. Without that a fast writer fills the server's memory with dirty
@@ -844,7 +860,8 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   connections. Its connections stop being read at 64 MiB lent; one with nothing outstanding
   still gets a small request, so no connection is starved. Large buffers are
   never lent past the 64 MiB. Returned buffers the pool keeps add at most
-  another 64 MiB.
+  another 16 MiB. All volumes together draw on the buffer pool above 2 MiB
+  each.
 * **A waiting connection holds no buffer.** A connection takes its two only once a
   record is arriving, so silent connections cost the others nothing, however
   many an export holds.
@@ -862,8 +879,7 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   controller message, not a signal.
 * **Threads** are the loop's: one that waits, one for each request that is running,
   and one timer, none for a connection or an idle volume.
-* **Memory.** Each volume lends at most 64 MiB of request buffers. See above for
-  what bounds the sum.
+* **Memory.** See *What bounds the sum over volumes* above.
 * **Descriptors.** See [Descriptors](#descriptors).
   A connection holds its socket and nothing else.
 
@@ -1152,14 +1168,17 @@ storage owner's responsibility.
 ## What an idle volume costs
 
 A volume is 11 descriptors and its `Export`; it has no thread and no process of
-its own. 1,000 volumes added one by one to one server on a c8i.4xlarge (16
-CPUs, Linux 6.12): 4 threads, 134,008 KiB resident (about 134 KiB a volume,
-start included), 11,014 descriptors, added in 104.5 s including a
-`glidenfs add` each, and stopped by SIGTERM in 0.41 s
-([`proof.py`](verify/one/proof.py)). A 2-CPU virtual machine gave 19.6 MiB and
-25 s for the same script; the difference is not yet explained. The ext4 mount,
-its loop device, the kernel's objects and the storage under it are not in the
-figure.
+its own. The server turns transparent huge pages off for itself: with them,
+1,000 idle volumes held 121,380 KiB of which 102,400 KiB were huge pages; with
+them off, the same server on the same c8i.4xlarge (16 CPUs, Linux 6.12) held
+19,860 KiB (measured by switching the machine's setting; the number of
+allocator arenas and of CPUs changed little). An earlier run of 1,000 volumes
+added one by one, before that change, gave 134,008 KiB, 11,014 descriptors,
+104.5 s to add including a `glidenfs add` each, and 0.41 s for SIGTERM to stop
+them ([`proof.py`](verify/one/proof.py)). Adding one takes about 0.1 s, most of
+it the ext4 remount in `glidenfs add` and the server's fsyncs, so it follows
+the disk and the number of CPUs. The ext4 mount, its loop device, the kernel's
+objects and the storage under it are not in the figures.
 
 ## Filehandles
 
@@ -1239,12 +1258,13 @@ everything below, held at once, fits the limit.
 | Running requests (lookups, reopens, directory handles, staged files) | set aside | 12,672: six for each of 1,088 readers and 1,024 workers |
 | Resident objects, one pinned descriptor each | | 131,073 |
 | OPEN data descriptors (the data slots) | as many as resident objects | 131,073 |
-| Owners' files, with `--owners` (**not set aside**) | 128 an owner: 64 written and not yet synced (`touched::HELD`), 64 kept (`KEPT`) | 8,192 one client, 131,072 an export |
+| Owners' files, with `--owners` | from the volume's data descriptors: 64 an owner written and not yet synced (`touched::HELD`), 64 kept (`KEPT`) | 8,192 one client, 131,072 an export |
 
-The last row is not in the kernel's plan, so its proof does not cover it. Only
-an owner with a grant holds such files, one client has at most 64 grants and so
-owners with one, and an export 1,024. A limit that does not have them on top of
-the rest can run out: the change that opens the file is then not run.
+The last row draws on the data descriptors. Without one, a file found for an
+owner is not kept, and an owner's written files are written out first, so that
+it holds one, which nothing is charged for. Only an owner with a grant holds
+such files, one client has at most 64 grants and so owners with one, and an
+export 1,024.
 
 The limit is the process's, so all volumes share it. A volume that does not
 fit is refused at `ADD` (`full`). Above the minimum, connections,
