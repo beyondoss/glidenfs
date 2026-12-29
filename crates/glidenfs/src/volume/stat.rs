@@ -2,6 +2,7 @@
 //! through its pin (GETATTR) or by name under a directory's pin (READDIR).
 use super::*;
 use crate::status::{ACCESS, WRONG_TYPE};
+use glidenfs_kernels::identity::NOBODY;
 
 #[derive(Clone, Copy)]
 pub(super) struct Stat {
@@ -25,8 +26,8 @@ impl From<&Metadata> for Stat {
             len: m.len(),
             ino: m.ino(),
             nlink: m.nlink(),
-            uid: m.uid(),
-            gid: m.gid(),
+            uid: shown(m.uid()),
+            gid: shown(m.gid()),
             rdev: (fs::major(m.rdev()), fs::minor(m.rdev())),
             blocks: m.blocks(),
             atime: (m.atime(), m.atime_nsec()),
@@ -34,6 +35,12 @@ impl From<&Metadata> for Stat {
             ctime: (m.ctime(), m.ctime_nsec()),
         }
     }
+}
+
+/// The owner or group a client is told for the id a file shows: the volume's,
+/// else "nobody", as a user namespace shows an id it does not map.
+pub(super) fn shown(host: u32) -> u32 {
+    disk::identity::volume_id(host).unwrap_or(NOBODY)
 }
 
 /// The mount of the directory behind `dir`.
@@ -60,8 +67,8 @@ pub(super) fn named(who: &AsCaller<'_>, dir: &File, mount: u64, name: &[u8]) -> 
         len: x.stx_size,
         ino: x.stx_ino,
         nlink: u64::from(x.stx_nlink),
-        uid: x.stx_uid,
-        gid: x.stx_gid,
+        uid: shown(x.stx_uid),
+        gid: shown(x.stx_gid),
         rdev: (x.stx_rdev_major, x.stx_rdev_minor),
         blocks: x.stx_blocks,
         atime: time(x.stx_atime),

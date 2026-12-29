@@ -243,7 +243,7 @@ impl<'a> Setup<'a> {
             // Under the lock: no other server is writing them.
             crate::volume::discard_records(&root.private)?;
         }
-        let settings = (root.opener, root.owned);
+        let settings = root.owned;
         let export = self.attach(locked, settings, &root.private, &group, saved)?;
         self.listeners.push((listen()?, export, group.access));
         Ok(())
@@ -278,10 +278,7 @@ impl<'a> Setup<'a> {
     fn attach(
         &mut self,
         locked: crate::volume::LockedRoot,
-        (opener, owned): (
-            Option<crate::volume::Opener>,
-            Option<crate::identity::Owned>,
-        ),
+        owned: Option<crate::identity::Owned>,
         private: &File,
         group: &Group<'_>,
         saved: Option<&Token>,
@@ -294,9 +291,6 @@ impl<'a> Setup<'a> {
             self.flags.recovery,
             shares,
         )?;
-        if let Some(opener) = opener {
-            volume.use_opener(opener);
-        }
         // Before the recovery records, which are compared under the policy.
         if let Some(owned) = owned {
             volume.serve_as(owned);

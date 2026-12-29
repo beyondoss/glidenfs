@@ -1,0 +1,13 @@
+verus: refused
+tests: the_window_holds_no_id_but_its_own
+--- a/crates/kernels/src/identity.rs
++++ b/crates/kernels/src/identity.rs
+@@ -417,7 +417,7 @@
+         proof {
+             use_type_invariant(self);
+         }
+-        if host >= self.base && host - self.base < self.count {
++        if host >= self.base && host - self.base <= self.count {
+             Some(host - self.base)
+         } else {
+             None

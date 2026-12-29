@@ -8,9 +8,14 @@
 //! and keeps it until a token names another. A switch that fails part way ends
 //! the process. In the unconfined fixture server (never a release build) every
 //! token is the process's own identity and `run` makes no system call.
+//!
+//! A token names ids of the volume; a confined process is in the host's user
+//! namespace and every volume's mount is idmapped by one [`Window`], so the
+//! thread takes, and every file shows, the host id of each. [`host_id`] and
+//! [`volume_id`] are the only translations.
 use glidenfs_kernels::{
     claim::PortPolicy,
-    identity::{Credentials, PRIVATE, Policy},
+    identity::{Credentials, PRIVATE, Policy, Window},
     switch::{PLAN, Record, STEPS, Step},
 };
 use rustix::thread::{
@@ -19,9 +24,9 @@ use rustix::thread::{
 };
 use std::{cell::RefCell, io, sync::OnceLock};
 
-/// What a confined process keeps inside its namespace, effective in a thread
-/// at effective uid 0: becoming a caller, and acting on files whoever in the
-/// window owns them.
+/// What a confined process keeps, effective in a thread that is the volume's
+/// root (or the host's, between identities): becoming a caller, acting on
+/// files whoever in the window owns them, and opening one by its handle.
 pub(crate) const KEPT: CapabilitySet = CapabilitySet::SETUID
     .union(CapabilitySet::SETGID)
     .union(CapabilitySet::CHOWN)
@@ -42,22 +47,23 @@ pub(crate) struct Owned {
 }
 
 /// The id window of a confined process, set when it starts to act as owners.
-static WINDOW: OnceLock<u32> = OnceLock::new();
+static WINDOW: OnceLock<Window> = OnceLock::new();
 
-/// From here on every token switches the thread that uses it, among the ids
-/// `0..window`. Called once, by a confined process while it has one thread.
-pub(crate) fn act_as_owners(window: u32) -> io::Result<()> {
+/// From here on every token switches the thread that uses it, among the host
+/// ids of `window`. Called once, by a confined process before it serves a
+/// volume.
+pub(crate) fn act_as_owners(window: Window) -> io::Result<()> {
     if WINDOW.set(window).is_err() {
         return Err(io::Error::other("this process already acts as owners"));
     }
     Ok(())
 }
 
-/// The volume's user and group ids are `0..ids()`: the namespace's window,
-/// and all but "leave unchanged" where there is none.
+/// The volume's user and group ids are `0..ids()`: the window's, and all but
+/// "leave unchanged" where there is none.
 pub(crate) fn ids() -> u32 {
-    if let Some(&window) = WINDOW.get() {
-        return window;
+    if let Some(window) = WINDOW.get() {
+        return window.count();
     }
     // An unconfined fixture server has every id, unless a test gives it fewer.
     #[cfg(any(test, feature = "fixture"))]
@@ -75,12 +81,29 @@ pub(crate) fn confined() -> bool {
     WINDOW.get().is_some()
 }
 
-/// Who owns the files that are the server's alone.
+/// The id to give the kernel for the volume's user or group `id`; `None`, so
+/// that nothing is done, for one the volume does not have.
+pub(crate) fn host_id(id: u32) -> Option<u32> {
+    match WINDOW.get() {
+        Some(window) => window.to_host(id),
+        None => (id != u32::MAX).then_some(id),
+    }
+}
+
+/// The volume's user or group an id a file shows stands for; `None` for one
+/// that is none of them.
+pub(crate) fn volume_id(host: u32) -> Option<u32> {
+    match WINDOW.get() {
+        Some(window) => window.from_host(host),
+        None => Some(host),
+    }
+}
+
+/// Who owns the files that are the server's alone, as their status shows it.
 pub(crate) fn private_uid() -> u32 {
-    if confined() {
-        PRIVATE
-    } else {
-        rustix::process::geteuid().as_raw()
+    match WINDOW.get() {
+        Some(window) => window.private_host(),
+        None => rustix::process::geteuid().as_raw(),
     }
 }
 
@@ -147,8 +170,9 @@ impl<'a> AsCaller<'a> {
     }
 
     /// Whether a chmod by this caller leaves the setgid of an object of
-    /// `group`: the kernel's own question (the group is one of the thread's,
-    /// or it has CAP_FSETID), asked of this thread.
+    /// `group`, as the object's status shows it: the kernel's own question
+    /// (the group is one of the thread's, or it has CAP_FSETID), asked of
+    /// this thread.
     pub(crate) fn chmod_keeps_setgid(&self, group: u32) -> rustix::io::Result<bool> {
         self.run_keeping_setgid(|| {
             Ok(rustix::process::getegid().as_raw() == group
@@ -196,8 +220,9 @@ fn set_fsetid(effective: bool) -> rustix::io::Result<()> {
     set_capabilities(None, sets)
 }
 
-/// At effective uid 0 alone: the effective set confinement left, without
-/// CAP_FSETID. One system call, on the path of a switch.
+/// Where the thread is the host's root or the volume's: the effective set
+/// confinement left, without CAP_FSETID. One system call, on the path of a
+/// switch.
 fn without_raised() -> rustix::io::Result<()> {
     set_capabilities(
         None,
@@ -272,9 +297,12 @@ impl Thread {
         let Some(switch) = self.record.enter(wanted) else {
             return;
         };
+        let Some(window) = WINDOW.get() else {
+            die(&"an identity switch without a window");
+        };
         let mut done = 0;
         for step in PLAN {
-            if let Err(e) = take(step, switch.wanted()) {
+            if let Err(e) = take(*window, step, switch.wanted()) {
                 die(&format_args!("identity switch failed at {step:?}: {e}"));
             }
             done += 1;
@@ -284,10 +312,11 @@ impl Thread {
     }
 }
 
-/// One system call of a switch, of this thread alone: libc's wrappers would
-/// change every thread. The real and saved ids stay 0, so effective uid 0 can
-/// be taken back.
-fn take(step: Step, wanted: &Credentials) -> rustix::io::Result<()> {
+/// One step of a switch, of this thread alone: libc's wrappers would change
+/// every thread. The real and saved ids stay the host's 0, so effective uid 0
+/// can be taken back. An id the volume does not have fails the step.
+fn take(window: Window, step: Step, wanted: &Credentials) -> rustix::io::Result<()> {
+    let host = |id| window.thread_id(id).ok_or(rustix::io::Errno::INVAL);
     match step {
         // Coming back to effective uid 0 the kernel makes every permitted
         // capability effective again, CAP_FSETID with them.
@@ -301,12 +330,21 @@ fn take(step: Step, wanted: &Credentials) -> rustix::io::Result<()> {
                 return Err(rustix::io::Errno::INVAL);
             };
             for (to, from) in set.iter_mut().zip(&wanted.groups) {
-                *to = Gid::from_raw(*from);
+                *to = Gid::from_raw(host(*from)?);
             }
             set_thread_groups(set)
         }
-        Step::Gid => set_thread_res_gid(Gid::ROOT, Gid::from_raw(wanted.gid), Gid::ROOT),
-        Step::Uid => set_thread_res_uid(Uid::ROOT, Uid::from_raw(wanted.uid), Uid::ROOT),
+        Step::Gid => set_thread_res_gid(Gid::ROOT, Gid::from_raw(host(wanted.gid)?), Gid::ROOT),
+        Step::Uid => {
+            set_thread_res_uid(Uid::ROOT, Uid::from_raw(host(wanted.uid)?), Uid::ROOT)?;
+            // The volume's root is not the host's: leaving effective uid 0
+            // cleared the effective set, and root of the volume has it.
+            if wanted.uid == 0 {
+                without_raised()
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 

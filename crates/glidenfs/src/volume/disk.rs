@@ -28,31 +28,13 @@ pub(super) mod server;
 pub(super) mod staging;
 
 pub(crate) use crate::identity::{self, AsCaller, AsPrivate, AsServer};
-use glidenfs_kernels::identity::NOBODY;
 
-/// In a confined process every file in the export belongs to ids of its window:
-/// no other id can be a caller's, and the dropped groups of a request can then
-/// own nothing here. An id the namespace does not map shows as 65534, like a
-/// real one, but even the server may not write its file.
-pub(super) fn owned_ids(pin: &File, m: &Metadata) -> io::Result<()> {
-    if !identity::confined() {
-        return Ok(());
-    }
-    let inside = |id: u32| id < identity::ids();
-    // Asked as the server, whoever the thread last was: a user who may not
-    // write a file of the real 65534 is refused by its mode, not by its ids.
-    let unmapped = (m.uid() == NOBODY || m.gid() == NOBODY)
-        && AsServer::server()
-            .run(|| {
-                fs::accessat(
-                    fs::CWD,
-                    proc_path(pin).as_str(),
-                    fs::Access::WRITE_OK,
-                    AtFlags::EACCESS,
-                )
-            })
-            .is_err();
-    if inside(m.uid()) && inside(m.gid()) && !unmapped {
+/// In a confined process every file in the export belongs to ids of the
+/// volume: no other id can be a caller's, and the dropped groups of a request
+/// can then own nothing here. The server's private id is none of them, and
+/// neither is the overflow id a file of an unmapped one shows.
+pub(super) fn owned_ids(m: &Metadata) -> io::Result<()> {
+    if identity::volume_id(m.uid()).is_some() && identity::volume_id(m.gid()).is_some() {
         return Ok(());
     }
     Err(io::Error::other(format!(
@@ -149,61 +131,4 @@ fn open_dir(dir: &File) -> Result<File> {
         Mode::empty(),
         RESOLVE,
     )?))
-}
-
-#[allow(clippy::disallowed_methods, reason = "a test makes its own files")]
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{identity::act_as_owners, testing::Scratch};
-    use glidenfs_kernels::identity::Credentials;
-    use std::{io, os::unix::fs::PermissionsExt, process::Command};
-
-    /// Marks the child process: root, and confined as a server is.
-    const CHILD: &str = "GLIDENFS_NOBODY_CHILD";
-    const NAME: &str =
-        "volume::disk::tests::a_file_of_nobody_is_known_to_a_user_who_may_not_write_it";
-
-    /// 65534 is a user like any other: what it owns is found by callers its
-    /// mode refuses, itself among them (chmod of a mode 0 file, stat by
-    /// another user).
-    #[test]
-    fn a_file_of_nobody_is_known_to_a_user_who_may_not_write_it() -> io::Result<()> {
-        if std::env::var_os(CHILD).is_none() {
-            let status = Command::new("sudo")
-                .args(["-n", "env", &format!("{CHILD}=1")])
-                .arg(std::env::current_exe()?)
-                .args(["--exact", NAME, "--nocapture"])
-                .status()?;
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(io::Error::other(format!("child: {status}")))
-            };
-        }
-        let scratch = Scratch::new()?;
-        let at = scratch.0.join("file");
-        std::fs::write(&at, b"")?;
-        std::os::unix::fs::chown(&at, Some(NOBODY), Some(NOBODY))?;
-        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444))?;
-        act_as_owners(u32::MAX)?;
-        let path = at.clone();
-        // Not this thread: the main one may not switch.
-        std::thread::spawn(move || -> io::Result<()> {
-            let pin = File::open(&path)?;
-            let metadata = pin.metadata()?;
-            for uid in [NOBODY, NOBODY - 1] {
-                let who = Credentials {
-                    uid,
-                    gid: uid,
-                    groups: Vec::new(),
-                };
-                AsCaller::caller(&who).run(|| ());
-                owned_ids(&pin, &metadata)?;
-            }
-            Ok(())
-        })
-        .join()
-        .map_err(|_| io::Error::other("panicked"))?
-    }
 }

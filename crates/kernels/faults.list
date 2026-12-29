@@ -206,3 +206,6 @@ owner_removed_folder_placed
 owner_taken_name_not_looked_again
 mut_inflight_owner_shares_cap
 mut_inflight_parks_unbounded
+mut_window_takes_private_id
+mut_window_reads_one_past
+mut_window_over_overflow_id

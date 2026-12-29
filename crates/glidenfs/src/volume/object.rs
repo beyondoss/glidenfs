@@ -17,7 +17,7 @@ pub(super) const NATIVE: usize = 8;
 /// The length of every handle: the ext4 handle and its check.
 pub(super) const HANDLE_BYTES: usize = NATIVE + 8;
 /// `FILEID_INO32_GEN`: the type of an ext4 handle.
-const EXT4_HANDLE: i32 = 1;
+pub(super) const EXT4_HANDLE: i32 = 1;
 
 /// The handle of what `file` pins.
 pub(crate) fn of(key: &[u8; 32], file: &File) -> io::Result<ObjectId> {

@@ -91,7 +91,12 @@ pub(crate) fn confine(namespace: impl AsFd, parent: Pid, settings: Settings) -> 
     // caller makes.
     let window = window()?;
     let owned = settings.owned(window)?;
-    act_as_owners(window)?;
+    // A process in a user namespace has no window of host ids: this server
+    // serves no volume with owners. One process in the host namespace does.
+    act_as_owners(
+        glidenfs_kernels::identity::Window::new(0, window)
+            .ok_or_else(|| io::Error::other("no window of host ids"))?,
+    )?;
     rustix::process::umask(rustix::fs::Mode::empty());
     // While it still may: no namespace below this one.
     for kind in NAMESPACES {

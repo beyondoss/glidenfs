@@ -120,7 +120,7 @@ impl Volume {
     /// The identity of what `file` pins.
     pub(super) fn identify(&self, file: File) -> Result<Pinned> {
         let metadata = Self::metadata(&file)?;
-        if let Err(e) = disk::owned_ids(&file, &metadata) {
+        if let Err(e) = disk::owned_ids(&metadata) {
             self.outside.bump("object_outside_ids", &e);
             return Err(ACCESS);
         }

@@ -54,6 +54,12 @@ pub(in crate::volume) fn chown(
     owner: Option<u32>,
     group: Option<u32>,
 ) -> rustix::io::Result<()> {
+    // EINVAL, the kernel's own answer for an id its namespace does not map.
+    let host = |id: Option<u32>| match id {
+        Some(id) => identity::host_id(id).map(Some).ok_or(Errno::INVAL),
+        None => Ok(None),
+    };
+    let (owner, group) = (host(owner)?, host(group)?);
     who.run_keeping_setgid(|| {
         fs::chownat(
             pin,
