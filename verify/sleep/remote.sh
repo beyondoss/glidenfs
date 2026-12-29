@@ -2,7 +2,8 @@
 # On a throwaway machine, as the user of gnfs-aws-run.sh: tools, the release builds, the guest's root disk, then the exam.
 #   remote.sh [exam arguments...]   (exam.py --help)
 # Needs, not in the repository: kit/{firecracker,vmlinux-x86_64}. GlideFS is the release named below, fetched and checked here.
-# Faults: SLEEP_PLANT="early-release late-store accept" also builds a launcher with each patch of faults/.
+# Faults: SLEEP_PLANT="early-release late-store accept server-kept-state" also builds, with each patch of faults/, a launcher,
+# or a server when the name starts with `server-`.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 export PATH=$PATH:/usr/sbin:/sbin DEBIAN_FRONTEND=noninteractive
@@ -19,7 +20,11 @@ mkdir -p "$out" "$here/bin"
 cp /work/target/release/glidenfs "$here/bin/"
 cp /work/target/release/glidenfs-sleep-launcher "$here/bin/launcher"
 for plant in ${SLEEP_PLANT:-}; do
-  (cd "$here/../.." && patch -p1 -s <"verify/sleep/faults/$plant.patch" && cargo build -q --release -p glidenfs-sleep-launcher && cp /work/target/release/glidenfs-sleep-launcher "$here/bin/launcher-$plant" && patch -p1 -R -s <"verify/sleep/faults/$plant.patch")
+  case $plant in
+    server-*) package=glidenfs built=glidenfs name=glidenfs-$plant ;;
+    *) package=glidenfs-sleep-launcher built=glidenfs-sleep-launcher name=launcher-$plant ;;
+  esac
+  (cd "$here/../.." && patch -p1 -s <"verify/sleep/faults/$plant.patch" && cargo build -q --release -p $package && cp /work/target/release/$built "$here/bin/$name" && patch -p1 -R -s <"verify/sleep/faults/$plant.patch")
 done
 curl -fsSL --retry 5 -o "$here/bin/glidefs" "https://github.com/beyondoss/glidefs/releases/download/$glidefs_version/glidefs-linux-ublk-amd64"
 echo "$glidefs_sha256  $here/bin/glidefs" | sha256sum -c --quiet -

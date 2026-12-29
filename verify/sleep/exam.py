@@ -3,7 +3,7 @@
 
 Each case stands alone, uses the launcher of launcher/ (which runs kernels::sleep) and prints one line per check:
 `RESULT CASE NAME PASS|FAIL what was compared`. Exit status 1 if any check failed. Cases: see CASES at the end."""
-import os, re, signal, sys, threading, time, traceback
+import os, re, signal, sys, threading, time, traceback, statistics
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves it out
 from bench import (HOST, STRANGER, WORK, Async, Bench, Mount, attempt, check, digest, kill_servers, server_pids,
                    null_call, read, result, serving, sh, sha, ungate, wait_for, FAILED)
@@ -561,6 +561,12 @@ SLEEPS = 2048       # at least this many in `many`
 SAMPLE_EVERY = 64   # sleeps between two looks at GlideFS's memory
 LATER_KIB = 65536   # the most its second half may add: 64 KiB a sleep
 CACHE_GB = 0.0625   # GlideFS's memory cache in `many`: small, so that it is full long before the run is half over
+# The server's memory with every volume asleep. It was "under 2 MiB above the first such reading", written when no
+# server process was left at rest. One process now serves every volume and stays: its allocator keeps what a burst of
+# wakes took (676 KiB of 60 MiB held was in use after 2559 sleeps), so what is asked is that it does not climb, and
+# that it is small.
+CLIMB_KIB = 2048     # the most the second half of the rounds may add to the first, after one warm-up round
+RESTING_KIB = 65536  # the most it may hold in any such reading, with 256 volumes
 
 
 class Growth:
@@ -590,7 +596,9 @@ def many(b, plant, cycles, count=256):
     b.gfs.memory_gb = CACHE_GB
     b.gfs.start()
     vols = [b.volume(attach=False) for _ in range(count)]
-    L = b.launcher(vols, plant=plant)
+    # A fault named `server-...` is in the server, any other in the launcher.
+    server = plant if plant and plant.startswith("server-") else None
+    L = b.launcher(vols, plant=None if server else plant, binary=f"glidenfs-{server}" if server else "glidenfs")
     growth = Growth(b, L)
 
     def all_asleep(since=0, limit=900):
@@ -601,7 +609,7 @@ def many(b, plant, cycles, count=256):
         all_asleep()
         start = holdings(b)
         b.rec("holdings", at="first all asleep", **start)
-        times = {}
+        times, resting = {}, []
         hows = ["at-once", "one-by-one"] + ["at-once"] * (SLEEPS // count - 1)
         for how in hows:
             mark, t = L.mark(), time.monotonic()
@@ -615,10 +623,19 @@ def many(b, plant, cycles, count=256):
             all_asleep(mark)
             for v in vols:
                 never_leaves_attached(L, v)
+            time.sleep(5)  # the last closes end
+            resting.append(sum(map(anon_kib, server_pids())))
         points = growth.stop()
         end = holdings(b)
         b.rec("holdings", at="after", **end)
         b.rec("glidefs_anon_by_sleeps", cache_gb=CACHE_GB, points=points)
+        b.rec("server_anon_by_rounds", kib=resting)
+        rounds = resting[1:]  # the first is the warm-up
+        half = len(rounds) // 2
+        climb = statistics.median(rounds[-half:]) - statistics.median(rounds[:half])
+        check(climb < CLIMB_KIB and max(resting) < RESTING_KIB,
+              f"the server's memory at rest, KiB by round {resting}: the second half's median is {climb} above the first's "
+              f"(limit {CLIMB_KIB}), the most {max(resting)} (limit {RESTING_KIB})")
         slept = growth.slept
         check(slept >= SLEEPS, f"only {slept} sleeps")
         same = ("server_processes", "server_fds", "mounts")
@@ -629,12 +646,13 @@ def many(b, plant, cycles, count=256):
         b.rec("growth_kib", **grown)
         # Peak against peak: it rises while volumes are attached and falls back.
         later = max(kib for n, kib in points if n >= slept // 2) - max(kib for n, kib in points if n < slept // 2)
-        check(grown["server_anon"] < 2048 and grown["slab"] < 65536 and later < LATER_KIB,
+        # GlideFS's peak is noisy: 12 MiB in one run, 78 MiB in another on the same code.
+        check(grown["slab"] < 65536 and later < LATER_KIB,
               f"memory grew: {grown} KiB; GlideFS's peak rose {later} KiB in the second half of {slept} sleeps")
         return (f"{slept} sleeps; all woken in {times} s; grown KiB {grown}; GlideFS's peak anonymous memory rose {later} KiB "
-                f"in the second half (limit {LATER_KIB})")
+                f"in the second half (limit {LATER_KIB}); the server's at rest by round {resting}")
     attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over {SLEEPS} sleeps: processes, mounts and the "
-            f"server's descriptors equal to the first all-asleep, GlideFS's descriptors not above it; the server's anonymous memory +<2 MiB, slab +<64 MiB; GlideFS's (cache {CACHE_GB} GiB) "
+            f"server's descriptors equal to the first all-asleep, GlideFS's descriptors not above it; the server's anonymous memory at rest climbs <{CLIMB_KIB // 1024} MiB from the first half of the rounds to the second and stays under {RESTING_KIB // 1024} MiB, slab +<64 MiB; GlideFS's (cache {CACHE_GB} GiB) "
             f"peak rises <{LATER_KIB // 1024} MiB from the first half of the sleeps to the second", run)
 
 
