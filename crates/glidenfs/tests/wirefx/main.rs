@@ -13,9 +13,13 @@
     reason = "test client over the shared wire helpers"
 )]
 
+#[path = "../properties/generators/mod.rs"]
+mod generators;
 #[path = "../lock_rfc/ops.rs"]
 mod ops;
 mod server;
+#[path = "../properties/settings.rs"]
+mod settings;
 #[path = "../properties/wire.rs"]
 mod wire;
 
@@ -29,6 +33,7 @@ mod launched;
 mod launcher;
 mod limited;
 mod ports;
+mod random_handover;
 mod readonly;
 mod restored;
 mod resume;
