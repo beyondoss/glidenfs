@@ -40,7 +40,7 @@ glidenfs add --control SOCKET --ids BASE[:COUNT] ADDRESS PORT ROOT GRANT \
 It runs as root, checks the window holds no host user or group, checks the
 volume root and that its file system keeps what it acknowledges, sets the
 reserve, makes two idmapped mounts (`v000` and `private`, util-linux 2.39 or
-later), and sends them to the server with the `ADD` line, as descriptors. It
+later), and sends them to the server as descriptors of the `ADD` message. It
 prints the server's answer and exits, 0 only for `READY`. The server checks the
 descriptors itself and refuses (`invalid`) a mount that is not the root of a
 detached `nodev,nosuid` mount, is not owned inside the window, is on another
@@ -141,20 +141,36 @@ request.
 
 ### The control socket
 
-One command a line; every client is told every line. No read or write of a
-client waits on it: a client is given 1 s in all to take what a line could not
-hand it at once, then dropped, so a launcher reads as lines come. A volume is named
-`ADDRESS PORT`, as two may share a port. A new client is first told the state
-of every volume: `SERVING A P` and its `IDLE` or `BUSY`, or `DOWN A P`. A volume
-still opening or stopping is told when it gets there.
+A Unix `SOCK_SEQPACKET` socket, mode 0600: only root connects. **One command
+is one message, and one answer or event is one message.** A message is the words
+below, separated by single spaces, with no newline; the descriptors of a command
+travel in its own message (`SCM_RIGHTS`). The kernel keeps the borders, so the
+server assembles nothing and holds no descriptor between messages.
 
-| Line | Meaning |
+Every client is told everything said and picks out the volumes it asked about.
+A volume is named `ADDRESS PORT`, as two may share a port. A new client is first
+told the state of every volume: `SERVING A P` and its `IDLE` or `BUSY`, or
+`DOWN A P`. A volume still opening or stopping is told when it gets there.
+
+The one control thread never waits for a client. What a client's socket has no
+room for is kept for it; one that takes none of it for 1 s, or for which more
+than 1 MiB waits, is dropped, and stderr says so. It loses nothing by
+connecting again. Only at exit does the server wait, up to 1 s in all, for
+clients to take the last `STOPPED` lines. At most 64 clients at once.
+
+A message that is no command is answered `REFUSED MESSAGE REASON` to its sender
+alone, its descriptors are closed, and the sender stays: `truncated` (longer
+than any command), `descriptors` (a `STOP` with one, or more than were read:
+over two, or the server has no descriptor free), `invalid` (not a command).
+
+| Message | Meaning |
 | --- | --- |
-| `ADD A P ROOT GRANT [restored] [resume=TOKEN] [squash] [any-port] [identity=..]` (in) | Start one more volume, sent in one message with its two descriptors (`glidenfs add` writes it). `GRANT` is the whole peer list: what is said at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
+| `ADD A P ROOT GRANT [restored] [resume=TOKEN] [squash] [any-port] [identity=..]` (in) | Start one more volume, with its two descriptors (`glidenfs add` sends it). `GRANT` is the whole peer list: what is said at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
 | `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full` (no descriptors left), `invalid` (stderr says why), `listen` (the address is taken). |
-| `LISTEN A P` (in) | Optional: the launcher's own listening socket for the next `ADD` of `A P`, one descriptor sent with the line. See [a restart nobody waits for](#a-restart-nobody-waits-for). |
+| `LISTEN A P` (in) | Optional: the launcher's own listening socket for the next `ADD` of `A P`, one descriptor in the same message. See [a restart nobody waits for](#a-restart-nobody-waits-for). |
 | `REFUSED LISTEN A P` (out) | The descriptor is not a socket listening on exactly `A P`, or too many wait; stderr says which. |
 | `STOP A P` (in) | End this volume alone. |
+| `REFUSED MESSAGE REASON` (out) | To the sender alone: see above. |
 | `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make a volume busy. |
 | `READY A P` (out) | It serves; once, not per reopening. |
 | `SERVING A P` (out) | To a client that connects: the volume serves. Not `READY`, which answers the `ADD` that client may be about to send. |

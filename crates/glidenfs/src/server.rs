@@ -3,7 +3,6 @@
 //! both to [`volumes::Volumes`]; connections and requests run on the event
 //! loop ([`rpc::Loop`]).
 mod access;
-pub(crate) mod commands;
 mod confine;
 mod control;
 #[cfg(feature = "fixture")]
@@ -27,7 +26,7 @@ use std::{
     ffi::OsString,
     io::{self, PipeReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, OwnedFd},
     path::Path,
     sync::{
         Arc,
@@ -67,7 +66,7 @@ const TURN: Timespec = Timespec {
 pub(crate) fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners], or a control line",
+        "expected --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners], or a control command",
     )
 }
 
@@ -247,6 +246,9 @@ impl Serving {
                     control.say(&said);
                 }
             }
+            if let Some(control) = &mut control {
+                control.flush();
+            }
             #[cfg(any(test, feature = "fixture"))]
             if opening {
                 if let Some(e) = self.volumes.failed() {
@@ -264,6 +266,10 @@ impl Serving {
                 break Err(e);
             }
         };
+        // The last `STOPPED` of each volume may still be waiting for room.
+        if let Some(control) = control {
+            control.drain();
+        }
         // A request on a dead disk keeps its thread; the process leaves
         // without it.
         self.event_loop.shutdown(drain_deadline());
@@ -277,25 +283,31 @@ impl Serving {
         control: Option<&mut control::Control>,
         signalled: Option<&OwnedFd>,
     ) -> io::Result<()> {
-        let mut control = control;
-        if let Some(control) = control.as_deref_mut() {
-            control.reap();
-        }
-        let own: Vec<BorrowedFd<'_>> = std::iter::once(self.woken.as_fd())
-            .chain(signalled.map(AsFd::as_fd))
-            .collect();
-        let ready: Vec<bool> = {
-            let mut fds: Vec<_> = own
+        let ready: Vec<control::Source> = {
+            let own = std::iter::once(self.woken.as_fd())
+                .chain(signalled.map(AsFd::as_fd))
+                .map(|fd| (None, fd, PollFlags::IN));
+            let theirs = control
                 .iter()
-                .copied()
-                .chain(control.iter().flat_map(|c| c.descriptors()))
-                .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
-                .collect();
+                .flat_map(|c| c.polled())
+                .map(|(source, fd, flags)| (Some(source), fd, flags));
+            let (sources, mut fds): (Vec<_>, Vec<_>) = own
+                .chain(theirs)
+                .map(|(source, fd, flags)| (source, PollFd::from_borrowed_fd(fd, flags)))
+                .unzip();
             match poll(&mut fds, Some(&TURN)) {
-                Ok(_) => fds.iter().map(|fd| !fd.revents().is_empty()).collect(),
+                Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => return Ok(()),
                 Err(e) => return Err(e.into()),
             }
+            // Room to write alone is taken by the flush at the top of the loop.
+            let to_read = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+            sources
+                .into_iter()
+                .zip(&fds)
+                .filter(|(_, fd)| fd.revents().intersects(to_read))
+                .filter_map(|(source, _)| source)
+                .collect()
         };
         // What woke is all taken at the top of the loop.
         let mut drain = [0; 64];
@@ -303,20 +315,18 @@ impl Serving {
         let Some(control) = control else {
             return Ok(());
         };
-        let listener = own.len();
-        for at in 0..ready.len().saturating_sub(listener.saturating_add(1)) {
-            if ready.get(listener.saturating_add(1).saturating_add(at)) == Some(&true) {
-                for (line, fds) in control.read(at) {
-                    self.volumes.command(line, fds);
-                    for said in self.volumes.said() {
-                        control.say(&said);
+        for source in ready {
+            match source {
+                control::Source::Client(client) => {
+                    if let Some((line, fds)) = control.read(client) {
+                        self.volumes.command(line, fds);
+                        for said in self.volumes.said() {
+                            control.say(&said);
+                        }
                     }
                 }
+                control::Source::Listener => control.accept(&self.volumes.now()),
             }
-        }
-        if ready.get(listener) == Some(&true) {
-            control.reap();
-            control.accept(&self.volumes.now());
         }
         Ok(())
     }

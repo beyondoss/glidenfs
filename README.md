@@ -60,7 +60,7 @@ Then mount from the client:
 sudo mount -t nfs4 -o vers=4.1,port=2049,proto=tcp,sec=sys,hard SERVER_IP:/v000 /mnt
 ```
 
-Every flag, the launcher protocol and failure handling: [starting it](ARCHITECTURE.md#starting-it).
+Every flag, the launcher protocol and failure handling: [starting it](ARCHITECTURE.md#starting-it). A launcher of your own talks to the [control socket](ARCHITECTURE.md#the-control-socket): `SOCK_SEQPACKET`, one command a message.
 
 ## Snapshots and forks
 

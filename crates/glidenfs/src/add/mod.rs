@@ -1,6 +1,6 @@
 //! `glidenfs add`: what needs the host's privilege for one volume, done by a
 //! command that ends. It checks the volume root, sets its reserve, makes its
-//! two idmapped mounts, sends them to the running server with the `ADD` line
+//! two idmapped mounts, sends them to the running server with the `ADD` command
 //! and prints the answer. The server itself never holds `CAP_SYS_ADMIN`
 //! (onep/privilege.md, ARCHITECTURE.md).
 // It looks up the host's paths: it is root's own command, and serves no one.
@@ -14,13 +14,17 @@ use crate::{
     handover,
     server::protocol::{Add, Line, window},
 };
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use std::{
     ffi::OsString,
     fs::File,
-    io::{self, BufRead, BufReader},
-    os::{fd::AsFd, unix::net::UnixStream},
+    io,
+    os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
 };
+
+/// More than any message the server says: a name and a saved token.
+const ANSWER_MAX: usize = 512;
 
 /// `glidenfs add --control SOCKET --ids BASE[:COUNT] ADDRESS PORT ROOT GRANT
 /// [restored] [resume=TOKEN] [SETTING]...`: returns once the server has said
@@ -56,20 +60,19 @@ pub(crate) fn run(args: &[OsString]) -> io::Result<()> {
         return Err(io::Error::other("glidenfs add must run as root"));
     }
     let [tree, private] = prepare(window, &add)?;
-    let stream = UnixStream::connect(Path::new(socket))?;
-    handover::send(
-        &stream,
-        format!("{line}\n").as_bytes(),
-        &[tree.as_fd(), private.as_fd()],
+    let server = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
     )?;
-    answer(stream, &add)
+    rustix::net::connect(&server, &SocketAddrUnix::new(Path::new(socket))?)?;
+    handover::send(&server, line.as_bytes(), &[tree.as_fd(), private.as_fd()])?;
+    answer(&server, &add)
 }
 
 /// The checks of the host, then the reserve, then the mounts.
-fn prepare(
-    window: glidenfs_kernels::identity::Window,
-    add: &Add,
-) -> io::Result<[std::os::fd::OwnedFd; 2]> {
+fn prepare(window: glidenfs_kernels::identity::Window, add: &Add) -> io::Result<[OwnedFd; 2]> {
     let root = PathBuf::from(&add.root);
     mounts::require_util_linux()?;
     ids::require_free(window.base(), window.count())?;
@@ -86,21 +89,28 @@ fn prepare(
     )
 }
 
-/// Print the first line the server says of this volume.
-fn answer(stream: UnixStream, add: &Add) -> io::Result<()> {
+/// Print the first answer the server gives of this volume.
+fn answer(server: &OwnedFd, add: &Add) -> io::Result<()> {
     let (address, port) = add.name;
     let ready = format!("READY {address} {port}");
     let refused = format!("REFUSED ADD {address} {port} ");
+    // Said to the sender alone, so it is this command's.
+    let unread = "REFUSED MESSAGE ";
     let down = format!("DOWN {address} {port}");
-    for said in BufReader::new(stream).lines() {
-        let said = said?;
+    let mut buffer = [0; ANSWER_MAX];
+    loop {
+        let len = handover::message(server, &mut buffer)?.len;
+        if len == 0 {
+            return Err(io::Error::other("the server closed the control socket"));
+        }
+        let said =
+            std::str::from_utf8(buffer.get(..len).unwrap_or_default()).map_err(io::Error::other)?;
         if said == ready {
             return crate::server::say(format_args!("{said}"));
         }
-        if said == down || said.starts_with(&refused) {
+        if said == down || said.starts_with(&refused) || said.starts_with(unread) {
             crate::server::say(format_args!("{said}"))?;
             return Err(io::Error::other("the volume is not served"));
         }
     }
-    Err(io::Error::other("the server closed the control socket"))
 }

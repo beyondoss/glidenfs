@@ -31,11 +31,11 @@ for _ in $(seq 100); do grep -qx READY "$dir/ready" && break; sleep 0.2; done
 for word in " direct" ""; do
     python3 -I - "$sock" "ADD $ip 20490 $dir/root $ip$word" >"$dir/answer" <<'PY'
 import socket, sys
-control = socket.socket(socket.AF_UNIX)
+control = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 control.settimeout(20)
 control.connect(sys.argv[1])
-control.sendall(sys.argv[2].encode() + b"\n")
-print(control.makefile().readline(), end="")
+control.send(sys.argv[2].encode())
+print(control.recv(65536).decode())
 PY
     check "add-a-path${word// /-}" grep -q "^REFUSED ADD $ip 20490 invalid" "$dir/answer"
 done
