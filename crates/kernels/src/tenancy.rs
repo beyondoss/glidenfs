@@ -165,6 +165,12 @@ pub fn step(t: Tenancy, event: Event) -> (r: (Tenancy, Action))
             ||| t.phase is Stopping && event == (Event::Closed { drained: true })
             ||| !t.served && event is OpenFailed
         },
+        // A panic of an instance that has not served long counts.
+        match (t.phase, event) {
+            (Phase::Serving { since }, Event::Tripped { now }) =>
+                now < since || now - since < STABLE_MS ==> r.0.trips == t.trips + 1,
+            _ => true,
+        },
         // A volume that keeps panicking is given up.
         r.1 is Open && t.phase is Reopening ==> t.trips <= REOPENS,
         // A stop is never lost: it closes what serves, or is remembered.

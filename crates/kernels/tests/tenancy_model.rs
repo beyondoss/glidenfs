@@ -126,7 +126,11 @@ impl Model for Volume {
                 n.fenced = true;
                 // Bounded, so that a kernel that never gives up is refused by a
                 // property instead of growing the state space without end.
-                n.young_trips = if w.old { 1 } else { (w.young_trips + 1).min(REOPENS + 2) };
+                n.young_trips = if w.old {
+                    1
+                } else {
+                    (w.young_trips + 1).min(REOPENS + 2)
+                };
             }
             _ => {}
         }
