@@ -91,8 +91,8 @@ pub(crate) fn invalid(what: &'static str) -> std::io::Error {
 }
 
 mod descriptors;
+use glidenfs_wire::unix as handover;
 mod dirty;
-mod handover;
 mod identity;
 mod nfs;
 mod owner;

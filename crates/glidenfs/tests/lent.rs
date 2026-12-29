@@ -451,7 +451,7 @@ fn worker(dir: &Path) -> io::Result<()> {
     let staged = pid.with_extension("new");
     fs::write(&staged, std::process::id().to_string())?;
     fs::rename(staged, pid)?;
-    mounts.wait()
+    mounts.wait(false)
 }
 
 /// A mount of the server at `dir/name`, its workers supervised.

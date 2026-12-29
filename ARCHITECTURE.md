@@ -2666,6 +2666,21 @@ version made is refused, loudly. Under systemd: `Restart=on-failure`,
 `NotifyAccess=main` and `FileDescriptorStoreMax=` of three for each mount. Any
 init that offers the same two words will do.
 
+**Control socket** ([`control.rs`](crates/client/src/control.rs)):
+`glidenfs-client serve SOCKET` is told its mounts over it, one
+`SOCK_SEQPACKET` message a command and one an answer, as the server's is
+([`unix.rs`](crates/wire/src/unix.rs)). `add` and `remove` are idempotent, each
+on a thread of its own, so one that waits for its server holds up no other.
+
+**Upgrade.** Under systemd a restart of the service is the upgrade: the new
+binary starts with what is stored. With no store,
+`serve SOCKET --take-over` asks the running client for every mount: it sends
+each one's three descriptors, the new one says it holds them, the old one says
+it serves no more and ends, and the new one serves once the socket to it has
+ended. Who serves is decided by the server's own handover kernel
+([`handover.rs`](crates/kernels/src/handover.rs)); any failure before the
+commit leaves the old one serving. No mount or add is under way meanwhile.
+
 The root folder is for `syncfs` (below). A process killed while it waits for an
 answer of its own cannot die, and with the device kept no successor would be
 started to answer, so it is opened once, as the mount is made, before anything

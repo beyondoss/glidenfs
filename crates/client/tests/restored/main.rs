@@ -68,7 +68,7 @@ fn worker(name: &str) -> io::Result<()> {
             snapshots: mount::Snapshots::Told(page.into()),
         },
     })?;
-    mounts.wait()
+    mounts.wait(false)
 }
 
 /// Mount at `/tmp/<name>` and keep a worker of it running.

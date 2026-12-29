@@ -13,7 +13,11 @@ mod server;
 
 #[path = "../../client/tests/manager/mod.rs"]
 mod manager;
-use glidenfs_client::{mount, mounts, nfs::Route};
+use glidenfs_client::{
+    control::{self, Command as Ask},
+    mount, mounts,
+    nfs::Route,
+};
 use rustix::{
     mount::{UnmountFlags, unmount},
     process::{Pid, Signal, kill_process},
@@ -35,6 +39,7 @@ const DIR: &str = "GNFS_MOUNTS_DIR";
 const SERVER: &str = "GNFS_MOUNTS_SERVER";
 const COUNT: &str = "GNFS_MOUNTS_COUNT";
 const WRITER: &str = "GNFS_MOUNTS_WRITER";
+const TAKE: &str = "GNFS_MOUNTS_TAKE";
 const KILLS: u32 = 20;
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -57,8 +62,12 @@ fn client() -> io::Result<()> {
     let count: usize = variable(COUNT)?.parse().map_err(io::Error::other)?;
     fs::write(dir.join("pid.new"), std::process::id().to_string())?;
     fs::rename(dir.join("pid.new"), dir.join("pid"))?;
-    let specs = (0..count).map(|n| mounts::Spec {
-        target: target(&dir, n),
+    mounts::serve((0..count).map(|n| spec(&dir, server, n)).collect())
+}
+
+fn spec(dir: &Path, server: SocketAddr, n: usize) -> mounts::Spec {
+    mounts::Spec {
+        target: target(dir, n),
         settings: mount::Settings {
             route: Route {
                 server,
@@ -71,8 +80,13 @@ fn client() -> io::Result<()> {
             boot_id: mount::BOOT_ID.into(),
             snapshots: mount::Snapshots::Never,
         },
-    });
-    mounts::serve(specs.collect())
+    }
+}
+
+/// The product's process told its mounts over the control socket.
+fn controlled() -> io::Result<()> {
+    let dir = PathBuf::from(variable(DIR)?);
+    control::serve(&dir.join("control"), std::env::var_os(TAKE).is_some())
 }
 
 /// Write, `fsync` and read back files in a folder of its own until told to
@@ -81,7 +95,7 @@ fn writer() -> io::Result<()> {
     let dir = PathBuf::from(variable(DIR)?);
     let mount: usize = variable(WRITER)?.parse().map_err(io::Error::other)?;
     let folder = target(&dir, mount).join(format!("w{mount}"));
-    fs::create_dir(&folder)?;
+    fs::create_dir_all(&folder)?;
     let mut done = File::create(dir.join(format!("done{mount}")))?;
     for i in 0_u32.. {
         let path = folder.join(format!("f{i}"));
@@ -241,6 +255,57 @@ fn killed_without_a_store(dir: &Path, server: &Server) -> io::Result<()> {
     Ok(())
 }
 
+/// Mounts are added and removed over the socket, and a newer process takes
+/// them all over under load: no program sees it.
+fn upgraded(dir: &Path, server: &Server) -> io::Result<()> {
+    const MOUNTS: usize = 3;
+    const UPGRADES: u32 = 10;
+    folders(dir, MOUNTS)?;
+    let socket = dir.join("control");
+    let mut process = again("controlled", dir)?.spawn()?;
+    until("listening", || socket.exists())?;
+    for n in 0..MOUNTS {
+        let add = Ask::Add(Box::new(spec(dir, server.address(), n)));
+        control::ask(&socket, &add)?;
+        // Twice is once.
+        control::ask(&socket, &add)?;
+    }
+    check(|| "not mounted".into(), mounted(dir, MOUNTS))?;
+    let mut writers = (0..MOUNTS)
+        .map(|n| again("writer", dir)?.env(WRITER, n.to_string()).spawn())
+        .collect::<io::Result<Vec<Child>>>()?;
+    let mut longest = Duration::ZERO;
+    for upgrade in 0..UPGRADES {
+        let before: Vec<u64> = (0..MOUNTS).map(|n| done(dir, n)).collect();
+        until(&format!("writes before upgrade {upgrade}"), || {
+            (0..MOUNTS).zip(&before).all(|(n, at)| done(dir, n) > *at)
+        })?;
+        let began = Instant::now();
+        let next = again("controlled", dir)?.env(TAKE, "1").spawn()?;
+        check(
+            || "the old process did not end".into(),
+            process.wait()?.success(),
+        )?;
+        longest = longest.max(began.elapsed());
+        process = next;
+    }
+    File::create(dir.join("stop"))?;
+    for writer in &mut writers {
+        let status = writer.wait()?;
+        check(|| "a program saw an upgrade".into(), status.success())?;
+    }
+    for n in 0..MOUNTS {
+        control::ask(&socket, &Ask::Remove(target(dir, n)))?;
+    }
+    check(|| "still mounted".into(), !mounted(dir, 1))?;
+    process.kill()?;
+    process.wait()?;
+    println!(
+        "MOUNTS control socket: {UPGRADES} upgrades under load, no error, at most {longest:?}"
+    );
+    Ok(())
+}
+
 /// What `count` idle mounts cost the one process.
 fn idle(dir: &Path, server: &Server, count: usize) -> io::Result<()> {
     folders(dir, count)?;
@@ -276,6 +341,7 @@ fn parent() -> io::Result<()> {
     };
     killed_with_a_store(&each("store")?, &server)?;
     killed_without_a_store(&each("bare")?, &server)?;
+    upgraded(&each("upgrade")?, &server)?;
     for count in [1, 10] {
         idle(&each(&format!("idle{count}"))?, &server, count)?;
     }
@@ -289,6 +355,7 @@ fn main() -> io::Result<()> {
     }
     match std::env::var(ROLE).as_deref() {
         Ok("client") => client(),
+        Ok("controlled") => controlled(),
         Ok("writer") => writer(),
         Ok("parent") => parent(),
         _ => {
