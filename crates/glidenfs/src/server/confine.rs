@@ -7,7 +7,7 @@ use crate::identity::{KEPT, RAISED, act_as_owners};
 use glidenfs_kernels::identity::Window;
 use nix::sched::{CloneFlags, unshare};
 use rustix::mount::{
-    MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_change, mount_remount, unmount,
+    MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind, mount_change, mount_remount, unmount,
 };
 use rustix::thread::{
     CapabilitySet, CapabilitySets, Gid, Uid, remove_capability_from_bounding_set,
@@ -80,14 +80,21 @@ const NR_AT: u32 = 0;
 const ARCH_AT: u32 = 4;
 const FIRST_ARGUMENT_AT: u32 = 16;
 
-/// Where the empty root is made: a directory every Linux has. The mount is in
-/// a namespace of the server's own and hides nothing from the host.
-const EMPTY: &str = "/proc";
+/// Where the empty root is made: a directory every Linux has, and none of
+/// those bound into it. The mount is in a namespace of the server's own and
+/// hides nothing from the host.
+const EMPTY: &str = "/tmp";
+/// Where the empty root has what it keeps of the host.
+pub(crate) const HOST: &str = "/host";
+/// What the durability check of a volume reads (`volume::storage`): device
+/// names and ext4 options.
+const KEPT_OF_HOST: [&str; 2] = ["/sys/dev/block", "/proc/fs/ext4"];
 
 /// Leave the host's files: a mount namespace of this thread's own whose root
 /// is an empty read-only directory with nothing in it but a `/proc` of
 /// processes alone, for `/proc/self`. Volumes arrive as detached mounts, so
-/// nothing is looked up by a path of the host after this.
+/// nothing is looked up by a path of the host after this but what
+/// [`KEPT_OF_HOST`] names, read-only.
 pub(super) fn isolate() -> io::Result<()> {
     unshare(CloneFlags::CLONE_NEWNS)?;
     mount_change(
@@ -96,9 +103,16 @@ pub(super) fn isolate() -> io::Result<()> {
     )?;
     let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
     mount("tmpfs", EMPTY, "tmpfs", flags, None)?;
-    let proc = std::path::Path::new(EMPTY).join("proc");
-    rustix::fs::mkdir(&proc, rustix::fs::Mode::RUSR | rustix::fs::Mode::XUSR)?;
+    let empty = std::path::Path::new(EMPTY);
+    let proc = empty.join("proc");
+    make_directory(&proc)?;
     mount("proc", &proc, "proc", flags, Some(c"subset=pid"))?;
+    for kept in KEPT_OF_HOST {
+        let at = format!("{EMPTY}{HOST}{kept}");
+        make_directory(std::path::Path::new(&at))?;
+        mount_bind(kept, &at)?;
+        mount_remount(&*at, flags | MountFlags::BIND | MountFlags::RDONLY, "")?;
+    }
     rustix::process::chdir(EMPTY)?;
     // The old root ends up over the new one, where it is detached.
     rustix::process::pivot_root(".", ".")?;
@@ -106,6 +120,12 @@ pub(super) fn isolate() -> io::Result<()> {
     rustix::process::chdir("/")?;
     mount_remount("/", flags | MountFlags::BIND | MountFlags::RDONLY, "")?;
     Ok(())
+}
+
+/// `path` and what is above it, under the empty root.
+fn make_directory(path: &std::path::Path) -> io::Result<()> {
+    #[allow(clippy::disallowed_methods, reason = "the server's own empty root")]
+    std::fs::create_dir_all(path)
 }
 
 /// Drop this thread, and every one made from it, to what serving needs, with

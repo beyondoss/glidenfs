@@ -68,13 +68,23 @@ fn ordered(options: &str) -> Result<(), NotDurable> {
     }
 }
 
+/// Where a confined server has the two directories of the host that say what
+/// an ext4 was mounted with.
+fn host() -> &'static str {
+    if crate::identity::confined() {
+        crate::server::HOST
+    } else {
+        ""
+    }
+}
+
 /// The options in force on the ext4 of device `id` (a "major:minor" id).
 fn ext4_options(id: &str) -> io::Result<String> {
     #[allow(
         clippy::disallowed_methods,
         reason = "a fact about the host, not the export"
     )]
-    let device = std::fs::read_link(format!("/sys/dev/block/{id}"))?;
+    let device = std::fs::read_link(format!("{}/sys/dev/block/{id}", host()))?;
     let name = device
         .file_name()
         .and_then(|name| name.to_str())
@@ -83,7 +93,7 @@ fn ext4_options(id: &str) -> io::Result<String> {
         clippy::disallowed_methods,
         reason = "a fact about the host, not the export"
     )]
-    let options = std::fs::read_to_string(format!("/proc/fs/ext4/{name}/options"));
+    let options = std::fs::read_to_string(format!("{}/proc/fs/ext4/{name}/options", host()));
     options
 }
 
@@ -116,13 +126,6 @@ fn device_options(mountinfo: &str, dev: &str) -> Vec<String> {
 /// Fail before READY unless the export's store can persist acknowledged writes.
 pub(crate) fn require_durable(file: &File) -> io::Result<()> {
     let st = fs::fstatfs(file)?;
-    // A confined server has neither the host's mount table nor `/sys`:
-    // `glidenfs add` asked for the options, and this asks what the descriptor
-    // itself says.
-    if crate::identity::confined() {
-        let kind = st.f_type.cast_unsigned();
-        return verdict(kind, []).map_err(io::Error::other);
-    }
     let dev = file.metadata()?.dev();
     let id = format!("{}:{}", fs::major(dev), fs::minor(dev));
     #[allow(

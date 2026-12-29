@@ -5,6 +5,7 @@
 mod access;
 pub(crate) mod commands;
 mod confine;
+pub(crate) use confine::HOST;
 mod control;
 #[cfg(feature = "fixture")]
 mod fault;
