@@ -63,6 +63,11 @@ pub(crate) const CONNECTION_LARGE_BUFFERS: usize = 8;
 /// A thread with nothing to do for this long leaves, if another waits.
 pub(crate) const WORKER_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A parked thread not chosen to wait for this long leaves. Under
+/// [`WORKER_QUIET`], the period of the lease tick: each tick hands the wait to
+/// the last parked thread, which would otherwise never leave.
+pub(crate) const PARKED_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Threads of the event loop, at most: 64 volumes stuck with every request
 /// they may have in flight.
 pub(crate) const MAX_THREADS: usize = 4096;

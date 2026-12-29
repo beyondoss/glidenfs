@@ -1,12 +1,15 @@
 //! The event loop: one `epoll` set for every connection and listener of every
-//! volume, the threads that wait in it, and one timer thread.
+//! volume, the threads that serve it, and one timer thread.
 //!
-//! A thread that wakes takes one thing and, before it works, sees that another
-//! waits: threads are made on demand, at most [`MAX_THREADS`], and all but one
-//! leave after a quiet second. A connection holds no thread. Sockets are armed
+//! One idle thread waits on the set ([`idle`]). A thread that wakes takes one
+//! thing, hands the wait to another and, before it works, sees that one is
+//! idle: threads are made on demand, at most [`MAX_THREADS`], and all but one
+//! leave when not needed. A connection holds no thread. Sockets are armed
 //! one-shot; whatever else wants a connection looked at (a callback, room in
 //! its budget, a deadline, a stop) puts its name in a queue the same threads
 //! serve.
+mod idle;
+
 use super::{
     conn::{Conn, Member},
     served::Volume,
@@ -15,7 +18,7 @@ use super::{
 use crate::rpc::after;
 use crate::{
     export::Export,
-    limits::{MAX_THREADS, RESERVED_THREADS, WORKER_QUIET},
+    limits::{MAX_THREADS, PARKED_QUIET, RESERVED_THREADS, WORKER_QUIET},
     report::{die, report},
     sync::{Rank, Ranked, lock_io},
 };
@@ -93,6 +96,8 @@ pub(crate) struct Loop {
     tokens: AtomicU64,
     /// Threads in, or on their way to, the wait.
     waiting: AtomicUsize,
+    /// Which of those waits on the set, and the others.
+    idle: idle::Idle,
     live: Ranked<usize>,
     ended: Condvar,
     timers: Ranked<Timers>,
@@ -125,6 +130,7 @@ impl Loop {
             entries: Ranked::vital(Rank::Shared, HashMap::new()),
             tokens: AtomicU64::new(FIRST_TOKEN),
             waiting: AtomicUsize::new(0),
+            idle: idle::Idle::new(),
             live: Ranked::vital(Rank::Shared, 0),
             ended: Condvar::new(),
             timers: Ranked::vital(Rank::Shared, Timers::default()),
@@ -375,13 +381,29 @@ impl Loop {
         }
     }
 
+    /// Whether an idle thread may leave: all but the last do. One step, so
+    /// that two which give up together leave one.
+    fn spare(&self) -> bool {
+        self.waiting
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n > 1).then(|| n.saturating_sub(1))
+            })
+            .is_ok()
+    }
+
     /// A thread's life: it is counted in `waiting` here.
     fn work(self: Arc<Self>) {
         let quiet = Timespec::try_from(WORKER_QUIET).ok();
         while !self.quit.load(Ordering::Acquire) {
+            if !self.idle.lead(PARKED_QUIET, || self.spare()) {
+                return self.left();
+            }
             let mut events = [MaybeUninit::<epoll::Event>::uninit(); 1];
-            let event = match epoll::wait(&self.epoll, &mut events, quiet.as_ref()) {
-                Ok((got, _)) => got.first().map(|e| (e.data.u64(), e.flags)),
+            let waited = epoll::wait(&self.epoll, &mut events, quiet.as_ref())
+                .map(|(got, _)| got.first().map(|e| (e.data.u64(), e.flags)));
+            self.idle.pass();
+            let event = match waited {
+                Ok(event) => event,
                 Err(Errno::INTR) => continue,
                 Err(e) => {
                     report(format_args!("event loop: {e}"));
@@ -389,14 +411,7 @@ impl Loop {
                 }
             };
             let Some((token, flags)) = event else {
-                // Quiet: all but the last leave. One step, so that two which
-                // give up together leave one.
-                let another = self
-                    .waiting
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                        (n > 1).then(|| n.saturating_sub(1))
-                    });
-                if another.is_ok() {
+                if self.spare() {
                     return self.left();
                 }
                 continue;
