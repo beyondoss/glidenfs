@@ -58,8 +58,6 @@ const VERSION: u32 = 3;
 const MAGIC: [u8; 8] = *b"GNFSSLOT";
 /// Magic, version, slots, max_write.
 const PREFIX: usize = 20;
-/// Where the count of servers that have mapped the file is.
-const SERVED: u64 = 24;
 /// Where the number of slots ever made ready is: no request is past them, so
 /// no more are looked at.
 const REACHED: usize = 32;
@@ -205,20 +203,6 @@ fn check(file: BorrowedFd<'_>, config: Config) -> io::Result<()> {
         config.slots,
         config.max_write
     )))
-}
-
-/// How many servers have got as far as serving.
-pub(super) fn served(file: &OwnedFd) -> io::Result<u64> {
-    let mut count = [0; 8];
-    rustix::io::pread(file, &mut count, SERVED)?;
-    Ok(u64::from_ne_bytes(count))
-}
-
-/// Count this server. One runs at a time, so nothing counts beside it.
-pub(super) fn serving(file: &OwnedFd) -> io::Result<()> {
-    let count = served(file)?.wrapping_add(1);
-    rustix::io::pwrite(file, &count.to_ne_bytes(), SERVED)?;
-    Ok(())
 }
 
 /// The sole right to the buffers: an exclusive lock on an open of the file of

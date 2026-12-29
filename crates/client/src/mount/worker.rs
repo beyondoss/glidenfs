@@ -1,5 +1,5 @@
-//! The two processes of a mount: [`attach`] makes what the supervisor holds,
-//! [`work`] is a worker from it, and may die at any instant.
+//! One mount: [`attach`] makes what outlives a process, [`work`] serves it,
+//! and may be ended at any instant.
 use super::Mount;
 use crate::{
     cache,
@@ -9,7 +9,7 @@ use crate::{
     log,
     nfs::{self, Client, Route},
     owner::Owner,
-    platform::{self, Counter, Platform, Snapshots, VmClock},
+    platform::{Counter, Platform, Snapshots, VmClock},
     ring::{self, Ring},
     tree::Tree,
 };
@@ -20,14 +20,11 @@ use glidenfs_kernels::ownership::{
 use std::{
     fs::File,
     io,
-    os::unix::fs::FileExt,
+    os::{fd::BorrowedFd, unix::fs::FileExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-
-/// How long [`unserved`] answers what has queued.
-const DRAIN: Duration = Duration::from_secs(1);
 
 /// What a mount's tables hold at most. Only what is used takes memory.
 const GEOMETRY: Geometry = Geometry {
@@ -85,11 +82,11 @@ fn medium(device: &Device) -> io::Result<Arc<dyn Medium>> {
     Ok(Arc::new(Reserved { file, base }))
 }
 
-/// Mount at `target` and lay out what outlives the workers.
+/// Mount at `target` and lay out what outlives a process.
 pub fn attach(target: &Path) -> io::Result<Device> {
     let device = fuse::attach(target, FUSE)?;
     let (_, base) = device.reserved(FUSE)?;
-    let end = platform_at(base).saturating_add(platform::PAGE as u64);
+    let end = spec_at(base).saturating_add(SPEC);
     device.reserve(FUSE, end - base)?;
     Kept::create(medium(&device)?, GEOMETRY)?;
     Ok(device)
@@ -102,11 +99,19 @@ fn platform_at(base: u64) -> u64 {
         .next_multiple_of(1 << 16)
 }
 
-/// How the process holding `device` tells its workers of sleeps and copies.
-/// Taken before [`crate::supervisor::supervise`], which takes the device.
-pub fn platform(device: &Device) -> io::Result<Platform> {
-    let (memory, base) = device.reserved(FUSE)?;
-    Platform::open(&memory, platform_at(base))
+/// Where in the memory file the mount's own description is, after the page.
+pub(crate) fn spec_at(base: u64) -> u64 {
+    platform_at(base).saturating_add(1 << 16)
+}
+
+/// The most bytes of it.
+const SPEC: u64 = 1 << 16;
+
+/// How `device`'s mount is told of sleeps and copies.
+/// `memory` is the mount's memory file, which its service manager keeps.
+pub fn platform(memory: BorrowedFd<'_>) -> io::Result<Platform> {
+    let memory = File::from(memory.try_clone_to_owned()?);
+    Platform::open(&memory, platform_at(Device::kept_base(FUSE)?))
 }
 
 fn counter(snapshots: &Snapshots) -> Counter {
@@ -136,17 +141,49 @@ fn first_owner(mount: ring::Mount) -> OwnerId {
     OwnerId(id)
 }
 
-/// Serve the mount of `device` until it is unmounted or something fails; the
-/// successor is the recovery.
-pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
+/// Why [`work`] ended before its mount was unmounted.
+#[derive(Debug)]
+pub enum Failed {
+    /// Nothing was served yet: it may be tried again.
+    Starting(io::Error),
+    /// Something failed while serving, and the mount is to end.
+    Serving(io::Error),
+}
+
+/// Serve the mount of `device` until it is unmounted or something fails.
+/// `serving` is called once what a program asks is answered.
+pub fn work(
+    device: &Arc<Device>,
+    settings: &Settings,
+    serving: impl FnOnce(),
+) -> Result<(), Failed> {
+    let mount = start(device, settings)?;
+    serving();
+    fuse::serve(device, FUSE, Arc::clone(&mount)).map_err(Failed::Serving)?;
+    mount.leave();
+    Ok(())
+}
+
+/// The mount as a process takes it up: its session, its log and its folder.
+fn start(device: &Arc<Device>, settings: &Settings) -> Result<Arc<Mount>, Failed> {
+    let (client, owned, borrows, owner) = connect(device, settings).map_err(Failed::Starting)?;
+    // What fails from here on has threads of its own behind it, and is not
+    // tried again.
+    finish(device, settings, client, owned, borrows, owner).map_err(Failed::Serving)
+}
+
+/// The session with the server, and what is kept read back.
+fn connect(
+    device: &Device,
+    settings: &Settings,
+) -> io::Result<(Arc<Client>, Arc<Owner>, bool, OwnerId)> {
     ring::folder(&settings.ring)?;
-    let kept = Kept::open(medium(&device)?, GEOMETRY)?;
+    let kept = Kept::open(medium(device)?, GEOMETRY)?;
     let name = kept.mount()?;
     let owner = ring::identity(&settings.ring, first_owner(name))?;
     let mut ring = Ring::open(&settings.ring, owner)?;
     let booted = ring::Booted::of(&settings.ring, &settings.boot_id, name, ring.latest_boot())?;
     ring.booted(booted);
-    let platform = platform(&device)?;
     let counter = counter(&settings.snapshots);
     let borrows = !matches!(counter, Counter::Unreadable);
     let mut fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, booted.number);
@@ -170,18 +207,13 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
         patience: settings.patience,
         unanswered: unanswered.iter().copied().map(nfs::Unique).collect(),
     };
-    // Up: what it waits for from here on is the server, however long.
-    fuse::up(&device)?;
     let clock = glidenfs_kernels::ownership::holder::Clock {
         now: Default::default(),
         generation: fresh.generation,
     };
     let owned = Owned::open(&kept, ring, fresh, clock)?;
     let unworded = counter.again(owned.holder().generation) != owned.holder().generation;
-    let client = match Client::connect_while(config, held, unworded) {
-        Ok(client) => client,
-        Err(e) => return unserved(&device, io::Error::other(e)),
-    };
+    let client = Client::connect_while(config, held, unworded).map_err(io::Error::other)?;
     let client = Arc::new(client);
     let owner_state = Arc::new(Owner::new(owned, tree)?.counting(counter));
     owner_state.resume(name, unanswered.iter().copied());
@@ -189,29 +221,26 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     // is over, and so is what it had at the server.
     let held = unanswered.into_iter().map(CrossId).collect();
     owner_state.event(Event::Unanswered { held }, owner_state.clock())?;
+    Ok((client, owner_state, borrows, owner))
+}
+
+/// The mount over its session, its link and its folder.
+fn finish(
+    device: &Arc<Device>,
+    settings: &Settings,
+    client: Arc<Client>,
+    owner_state: Arc<Owner>,
+    borrows: bool,
+    owner: OwnerId,
+) -> io::Result<Arc<Mount>> {
+    let name = Kept::open(medium(device)?, GEOMETRY)?.mount()?;
+    let platform = platform(device.descriptors().1)?;
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
-    let notifier = fuse::Notifier::new(&device)?;
-    let mount = Mount::new(client, owner_state, name, notifier)?;
+    let notifier = fuse::Notifier::new(device)?;
+    let mount = Mount::new(client, owner_state, name, notifier, device)?;
     mount.hears(platform, borrows, settings.ring.clone());
     mount.lend(settings.route, owner)?;
     mount.listen()?;
-    if let Err(e) = mount.find_root(&folder) {
-        return unserved(&device, e);
-    }
-    fuse::serve(device, FUSE, Arc::clone(&mount))?;
-    mount.leave();
-    Ok(())
-}
-
-/// The server gave no session, or no folder to mount, within the patience: what
-/// programs have asked meanwhile gets EIO. Left queued, it would wait for the
-/// next worker, which fails the same way, for ever. Ends well once the mount is
-/// gone, so that its supervisor ends too.
-fn unserved(device: &Device, why: io::Error) -> io::Result<()> {
-    log(format_args!("what was asked of the mount gets EIO: {why}"));
-    if fuse::refuse(device, FUSE, DRAIN)? {
-        Err(why)
-    } else {
-        Ok(())
-    }
+    mount.find_root(&folder)?;
+    Ok(mount)
 }

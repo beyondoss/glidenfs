@@ -55,7 +55,7 @@ enum Probe {
 
 /// One connection's part of the callback paths, as the next instance takes it
 /// up: an outstanding call keeps its XID, so its reply is still matched.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CarriedLinks {
     xid: u32,
     links: Vec<CarriedLink>,

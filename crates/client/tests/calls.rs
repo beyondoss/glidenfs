@@ -4,8 +4,10 @@
 //!
 //! Roles of this binary as in `restart.rs`: run under `sudo -n` it mounts,
 //! starts a server and makes the calls.
+#[allow(dead_code, reason = "each test uses what it needs")]
+mod guest;
 use glidenfs_client::fuse::{
-    self, Call, Config, Device, Filesystem, Lock, LockKind, Request, flag,
+    self, Call, Config, Filesystem, Lock, LockKind, Request, flag,
     reply::{self, Dirents, Space, Stat},
 };
 use glidenfs_wire::attr::Time;
@@ -156,10 +158,10 @@ impl Filesystem for Recorder {
 }
 
 fn server() -> io::Result<()> {
-    let device = Device::inherited()?;
+    let device = guest::inherited()?;
     let path = std::env::var_os(LOG).ok_or(io::ErrorKind::NotFound)?;
     let log = Mutex::new(File::create(path)?);
-    fuse::serve(device, CONFIG, Arc::new(Recorder { log }))
+    fuse::serve(&device, CONFIG, Arc::new(Recorder { log }))
 }
 
 fn check(what: &str, is: bool) -> io::Result<()> {
@@ -286,7 +288,7 @@ fn parent() -> io::Result<()> {
     let device = fuse::attach(&mount, CONFIG)?;
     let mut server = Command::new(std::env::current_exe()?);
     server.env(ROLE, "server").env(LOG, &log);
-    device.hand_over(&mut server)?;
+    guest::hand_over(&device, &mut server)?;
     let mut server = server.spawn()?;
     let calls = names(&mount).and_then(|()| files(&mount));
     // A RELEASE follows its `close`: wait for it to be read before the server

@@ -27,7 +27,7 @@ pub(crate) struct Listed {
 }
 
 /// Where a page starts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Mark {
     folder: usize,
     /// The directory position after the last name sent of it.
@@ -38,6 +38,7 @@ struct Mark {
 
 /// One walk of a lent folder. A page asked again is made again from where it
 /// started.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Walk {
     root: ObjectId,
     folders: Vec<ObjectId>,

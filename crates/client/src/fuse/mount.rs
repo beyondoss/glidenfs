@@ -1,7 +1,7 @@
-//! The mount and what only the process holding it does: made once, kept while
-//! servers come and go, and its settings undone when it ends.
-use super::{Config, abi};
-use crate::{haltpoll, log, syncer::Mounted};
+//! The mount and what serves it: made once, kept while processes come and go
+//! ([`crate::mounts`]), and its settings undone when it ends.
+use super::{Config, abi, folder};
+use crate::{haltpoll, log, sync::lock};
 use rustix::{
     io::Errno,
     mount::{MountFlags, UnmountFlags},
@@ -10,9 +10,9 @@ use std::{
     ffi::CString,
     fs::File,
     io,
-    os::fd::{AsFd, AsRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     path::Path,
-    process::{Command, Stdio},
+    sync::{Arc, Mutex},
 };
 
 /// What the file system is called in the mount table.
@@ -26,65 +26,80 @@ const MOUNTS: &str = "/proc/self/mountinfo";
 /// `FUSE_MIN_READ_BUFFER`: what the kernel needs to hand over INIT.
 const INIT_BUFFER: usize = 8192;
 
-/// What the parent keeps so that a server can be started, and started again.
+/// What outlives the process that serves a mount.
 pub struct Device {
     /// `/dev/fuse`, mounted.
     pub(super) fuse: OwnedFd,
     /// The request slots.
     pub(super) memory: OwnedFd,
+    /// The mount's root folder ([`folder`]), until the mount is unmounted.
+    folder: Mutex<Option<Arc<OwnedFd>>>,
     /// What the compaction setting was before [`attach`].
     compaction: Option<String>,
-    /// Halt polling raised, from [`attach`] until the drop.
+    /// Halt polling raised while this is held.
     _halt_poll: Option<haltpoll::Hold>,
-    /// Where it is mounted: known to the process that mounted it only.
-    pub(crate) mounted: Option<Mounted>,
 }
 
 impl Device {
-    /// The device and slots a parent handed over as stdin and stdout. Stdout
-    /// becomes stderr, so that nothing printed lands in the slots.
-    pub fn inherited() -> io::Result<Self> {
-        let device = Self {
-            fuse: rustix::io::dup(rustix::stdio::stdin())?,
-            memory: rustix::io::dup(rustix::stdio::stdout())?,
-            compaction: None,
-            _halt_poll: None,
-            mounted: None,
-        };
-        rustix::stdio::dup2_stdout(rustix::stdio::stderr())?;
-        Ok(device)
+    /// A mount as an earlier process left it: its device, its memory file,
+    /// its folder and the compaction setting it found.
+    pub fn kept(
+        fuse: OwnedFd,
+        memory: OwnedFd,
+        folder: Option<OwnedFd>,
+        compaction: Option<String>,
+    ) -> Self {
+        Self {
+            fuse,
+            memory,
+            folder: Mutex::new(folder.map(Arc::new)),
+            compaction,
+            _halt_poll: haltpoll::Paths::default().hold(),
+        }
     }
 
-    /// Give `server`, a command yet to be run, the device and the slots as its
-    /// stdin and stdout, where [`Device::inherited`] finds them.
-    pub fn hand_over(&self, server: &mut Command) -> io::Result<()> {
-        let pass = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
-        server.stdin(pass(&self.fuse)?).stdout(pass(&self.memory)?);
-        Ok(())
+    /// The device and the memory file, to keep for a successor.
+    pub fn descriptors(&self) -> (BorrowedFd<'_>, BorrowedFd<'_>) {
+        (self.fuse.as_fd(), self.memory.as_fd())
     }
 
-    /// The requests of earlier servers that have no answer: what
+    /// The mount's root folder, unless [`Device::let_go`] has closed it.
+    pub fn folder(&self) -> Option<Arc<OwnedFd>> {
+        lock(&self.folder).clone()
+    }
+
+    /// Close the folder of a mount that is in no mount table any more: it
+    /// alone kept the file system, whose end the readers then see.
+    pub fn let_go(&self) {
+        lock(&self.folder).take();
+    }
+
+    /// What the compaction setting was before the mount.
+    pub fn compaction(&self) -> Option<&str> {
+        self.compaction.as_deref()
+    }
+
+    /// The requests of earlier processes that have no answer: what
     /// [`serve`](super::serve) will hand out again.
     pub fn unanswered(&self, config: Config) -> io::Result<Vec<u64>> {
         super::slots::held(&self.memory, config)
     }
 
-    /// Have `bytes` more of the memory file outlive the servers, for what
-    /// the caller keeps there. Once, before any server starts.
+    /// Have `bytes` more of the memory file outlive the process, for what the
+    /// caller keeps there. Once, before the mount is served.
     pub fn reserve(&self, config: Config, bytes: u64) -> io::Result<()> {
         super::slots::reserve(&self.memory, config, bytes).map(drop)
+    }
+
+    /// Where in a memory file of `config` the reserved bytes start.
+    pub fn kept_base(config: Config) -> io::Result<u64> {
+        super::slots::reserved(config)
     }
 
     /// The memory file, and where in it the reserved bytes start.
     pub fn reserved(&self, config: Config) -> io::Result<(File, u64)> {
         let file = File::from(self.memory.try_clone()?);
         Ok((file, super::slots::reserved(config)?))
-    }
-
-    /// How many servers have got as far as serving: what tells a supervisor
-    /// that a start worked.
-    pub fn served(&self) -> io::Result<u64> {
-        super::slots::served(&self.memory)
     }
 }
 
@@ -101,12 +116,14 @@ impl Drop for Device {
     }
 }
 
-/// Mount at `target`, make the slots and answer the kernel's INIT. The caller
-/// then opens nothing on the mount: a successor it starts would close that
-/// file while it has no server, and both would wait for ever. Needs
-/// CAP_SYS_ADMIN. Stops compaction moving locked memory, for the whole
-/// machine, until the [`Device`] is dropped.
+/// Mount at `target`, make the slots, answer the kernel's INIT and open the
+/// root folder. Needs CAP_SYS_ADMIN. Stops compaction moving locked memory,
+/// for the whole machine, until the [`Device`] is dropped.
 pub fn attach(target: &Path, config: Config) -> io::Result<Device> {
+    // A mount left by a process that had nowhere to keep it answers nothing.
+    if matches!(rustix::fs::stat(target), Err(Errno::NOTCONN)) {
+        detach(target)?;
+    }
     let fuse: OwnedFd = File::options()
         .read(true)
         .write(true)
@@ -127,17 +144,22 @@ pub fn attach(target: &Path, config: Config) -> io::Result<Device> {
         MountFlags::NOSUID | MountFlags::NODEV,
         options.as_c_str(),
     )?;
-    let mut device = Device {
-        fuse,
-        memory,
-        compaction: None,
-        _halt_poll: haltpoll::Paths::default().hold(),
-        mounted: None,
-    };
+    let mut device = Device::kept(fuse, memory, None, None);
     device.compaction = stop_compaction();
-    init(&device.fuse, config)?;
-    // Only now: the INIT reply caps the read-ahead it was offered.
-    device.mounted = Some(read_ahead(target)?);
+    let made = init(&device.fuse, config).and_then(|()| {
+        // Only now: the INIT reply caps the read-ahead it was offered.
+        read_ahead(target)?;
+        folder::open(&device.fuse, target, config)
+    });
+    match made {
+        Ok(folder) => device.folder = Mutex::new(Some(Arc::new(folder))),
+        Err(e) => {
+            if let Err(e) = detach(target) {
+                log(format_args!("a mount half made stays: {e}"));
+            }
+            return Err(e);
+        }
+    }
     Ok(device)
 }
 
@@ -178,18 +200,32 @@ fn init(fuse: &OwnedFd, config: Config) -> io::Result<()> {
     Ok(abi::reply(fuse.as_fd(), &mut out, unique, 0, &reply)?)
 }
 
-/// Set the read-ahead of the mount at `target`, and say what is there.
-fn read_ahead(target: &Path) -> io::Result<Mounted> {
-    let target = std::path::absolute(target)?;
+/// Set the read-ahead of the mount at `target`.
+fn read_ahead(target: &Path) -> io::Result<()> {
     let table = std::fs::read_to_string(MOUNTS)?;
-    let device = device_of(&table, &target.to_string_lossy())
+    let device = device_in(&table, &std::path::absolute(target)?)
         .ok_or_else(|| io::Error::other("the mount is not in the mount table"))?;
     std::fs::write(
         format!("/sys/class/bdi/{device}/read_ahead_kb"),
         READ_AHEAD_KIB.to_string(),
-    )?;
-    let device = device.to_owned();
-    Ok(Mounted { target, device })
+    )
+}
+
+/// The `major:minor` of the mount at `target` in the mount table now.
+pub(crate) fn device_at(target: &Path) -> io::Result<Option<String>> {
+    let table = std::fs::read_to_string(MOUNTS)?;
+    Ok(device_in(&table, &std::path::absolute(target)?).map(str::to_owned))
+}
+
+/// Whether a mount of the file system `device` is in `table`, anywhere.
+pub(crate) fn listed(table: &str, device: &str) -> bool {
+    table
+        .lines()
+        .any(|line| line.split(' ').nth(2) == Some(device))
+}
+
+fn device_in<'a>(table: &'a str, target: &Path) -> Option<&'a str> {
+    device_of(table, &target.to_string_lossy())
 }
 
 /// The `major:minor` of the last mount at `target` in a `mountinfo` table:

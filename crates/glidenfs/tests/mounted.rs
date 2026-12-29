@@ -24,7 +24,9 @@ mod port;
 #[path = "client/server.rs"]
 mod server;
 
-use glidenfs_client::{fuse, mount, nfs::Route, probe, supervisor};
+#[path = "../../client/tests/manager/mod.rs"]
+mod manager;
+use glidenfs_client::{fuse, mount, mounts, nfs::Route, probe, service::Store};
 use server::Server;
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 use std::{
@@ -538,7 +540,6 @@ fn served_long(dir: &Path) -> io::Result<Option<String>> {
 }
 
 fn worker(dir: &Path) -> io::Result<()> {
-    let device = fuse::Device::inherited()?;
     let _first = COUNTED.set(dir.to_path_buf());
     probe::watch(|point, _| {
         if let Some(dir) = COUNTED.get() {
@@ -548,15 +549,15 @@ fn worker(dir: &Path) -> io::Result<()> {
             }
         }
     });
-    fs::write(dir.join("pid.new"), std::process::id().to_string())?;
-    fs::rename(dir.join("pid.new"), dir.join("pid"))?;
     let server: SocketAddr = std::env::var(SERVER)
         .ok()
         .and_then(|s| s.parse().ok())
         .ok_or(io::ErrorKind::InvalidInput)?;
-    mount::work(
-        device,
-        &mount::Settings {
+    let mounts = mounts::Mounts::new(Store::from_env())?;
+    mounts.adopt()?;
+    mounts.add(mounts::Spec {
+        target: dir.join("mnt"),
+        settings: mount::Settings {
             route: Route {
                 server,
                 privileged_port: false,
@@ -568,7 +569,11 @@ fn worker(dir: &Path) -> io::Result<()> {
             boot_id: mount::BOOT_ID.into(),
             snapshots: mount::Snapshots::Never,
         },
-    )
+    })?;
+    // Only now: who reads it looks at the mount.
+    fs::write(dir.join("pid.new"), std::process::id().to_string())?;
+    fs::rename(dir.join("pid.new"), dir.join("pid"))?;
+    mounts.wait()
 }
 
 /// Run `command` on the mount, killing the worker all along if asked: how
@@ -925,25 +930,32 @@ type Supervised = thread::JoinHandle<io::Result<()>>;
 fn mounted(dir: &Path, target: &Path, address: SocketAddr) -> io::Result<Supervised> {
     fs::create_dir_all(target)?;
     let supervisor = {
-        let (dir, target) = (dir.to_owned(), target.to_owned());
+        let dir = dir.to_owned();
         thread::spawn(move || {
-            let device = mount::attach(&target)?;
-            let (memory, _) = device.reserved(mount::FUSE)?;
-            MEMORY
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((dir.clone(), memory));
             let said = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(dir.join("said"))?;
-            let next = || {
-                let mut command = again("worker")?;
-                command.env(DIR, &dir).env(SERVER, address.to_string());
-                command.stderr(said.try_clone()?);
-                Ok(command)
-            };
-            supervisor::supervise(device, mount::FUSE, next, |_| {})
+            let mut seen = false;
+            manager::keep_running(
+                &dir,
+                || {
+                    let mut command = again("worker")?;
+                    command.env(DIR, &dir).env(SERVER, address.to_string());
+                    Ok((command, Some(said.try_clone()?)))
+                },
+                |kept| {
+                    let memory = kept.iter().find(|(n, _)| n.ends_with("-memory"));
+                    let file = memory.and_then(|(_, fd)| fd.try_clone().ok());
+                    if let (false, Some(memory)) = (seen, file) {
+                        seen = true;
+                        MEMORY
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((dir.clone(), memory.into()));
+                    }
+                },
+            )
         })
     };
     let began = Instant::now();
@@ -961,7 +973,7 @@ fn unmounted(target: &Path, supervisor: Supervised) -> io::Result<()> {
     fuse::detach(target)?;
     supervisor
         .join()
-        .map_err(|_| io::Error::other("the supervisor panicked"))?
+        .map_err(|_| io::Error::other("the manager panicked"))?
 }
 
 /// The model's program for `seconds` while a second mount reads its folder all

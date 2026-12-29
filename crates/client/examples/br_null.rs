@@ -74,5 +74,5 @@ fn main() -> io::Result<()> {
     let null = Null {
         made: AtomicU64::new(0),
     };
-    fuse::serve(device, mount::FUSE, Arc::new(null))
+    fuse::serve(&device, mount::FUSE, Arc::new(null))
 }

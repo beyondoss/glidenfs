@@ -10,7 +10,14 @@ use crate::{
     core::ObjectId,
     sync::{Rank, Ranked},
 };
-use std::{collections::HashMap, fs::File, io, ops::Deref, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io,
+    ops::Deref,
+    os::fd::{AsFd, BorrowedFd},
+    sync::Arc,
+};
 
 /// The most files held open for one owner. A write to one more writes these
 /// out first.
@@ -59,6 +66,28 @@ impl Written {
         Ok(())
     }
 
+    pub(crate) fn descriptor(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+
+    /// Whether a sync is still to be told of a failed write-out.
+    pub(super) fn unheard(&self) -> io::Result<bool> {
+        self.lost
+            .lock()
+            .map(|lost| *lost)
+            .map_err(|_poisoned| io::Error::other("a written file's lock"))
+    }
+
+    /// The same open file description in the server that took over, charged
+    /// anew.
+    pub(super) fn adopted(file: File, lost: bool, charge: Data) -> Arc<Self> {
+        Arc::new(Self {
+            file,
+            lost: Ranked::new(Rank::Leaf, lost),
+            _charge: charge,
+        })
+    }
+
     /// The owner's sync has failed for what was lost.
     pub(super) fn told(&self) {
         if let Ok(mut lost) = self.lost.lock() {
@@ -103,6 +132,11 @@ impl Touched {
 
     pub(super) fn hold(&mut self, id: ObjectId, file: Arc<Written>, at: u64) {
         self.0.insert(id, Held { file, at });
+    }
+
+    /// Each file with the position of its last write.
+    pub(super) fn held(&self) -> impl Iterator<Item = (ObjectId, u64, &Arc<Written>)> {
+        self.0.iter().map(|(id, held)| (*id, held.at, &held.file))
     }
 
     pub(super) fn full(&self) -> bool {

@@ -58,9 +58,27 @@ the tests use it without root.
 
 A new binary takes over from the running one, and no client can tell: it is the
 same instance going on, so there is no grace period, no `NFS4ERR_BADSESSION`
-and nothing resent. Start it with the running server's command line and
-`--handoff-from SOCKET.handoff` in front, where `SOCKET` is the control socket
-(mode 0600, root or the server's own user). It confines itself as at any start.
+and nothing resent. `glidenfs upgrade`, given the running server's arguments,
+starts the new binary as `glidenfs --handoff-from SOCKET.handoff ...`, where
+`SOCKET` is the control socket (the door is mode 0600, root or the server's own
+user), and returns 0 once it serves. The successor confines itself as at any
+start. The server cannot start its successor itself: it can run no program.
+
+Under systemd ([`deploy/glidenfs.service`](deploy/glidenfs.service)) that
+command is `ExecReload=`, so `systemctl reload glidenfs` is the upgrade and the
+successor is in the unit's cgroup. A server started from nothing says `READY=1`;
+after a commit the old server says `MAINPID=` of its successor before it exits
+([`server/service.rs`](crates/glidenfs/src/server/service.rs)), and systemd
+follows that process and restarts it on failure. The unit needs
+`NotifyAccess=exec`: with `main`, systemd gives the reload command no socket,
+and the second upgrade ends the unit. An old server killed between its commit
+and that message takes the unit down with it, to be started again.
+[`verify/service/upgrade.sh`](verify/service/upgrade.sh) runs the unit under a
+real systemd: five reloads under a writing client, a refused one, and a kill.
+[`verify/service/handover.py`](verify/service/handover.py) does to the confined
+server what a lab cannot make it do by chance: a volume on a frozen file system
+(given up after 5 s, the old server goes on), `kill -9` of either side at every
+step, and 30 handovers while volumes are added, stopped and put to sleep.
 
 What moves, by `SCM_RIGHTS` and one memfd: the listeners, the control socket
 and its clients, each volume's two mounts and the descriptor that holds its
@@ -69,11 +87,24 @@ record it had read and the replies not yet sent, every descriptor State holds
 (with what it has been told of writeback errors), and State itself: clients,
 sessions, slots with their cached replies, opens, locks, the callback paths,
 the write verifier and the clock. Lease time does not pass while the server is
-stopped.
+stopped. A grace period that runs goes on, with who has reclaimed.
+
+Where folders are lent (`--owners`), ownership moves too
+([`owner/takeover.rs`](crates/glidenfs/src/owner/takeover.rs)): the table of
+grants and logs, waiting recalls and requests, what each owner's log made and
+the batch under its mark, the applied positions, the connection each owner is
+on, and the files an owner wrote that no sync covers, each with its descriptor
+and any writeback error it has not been told of. A holder says no HELLO again,
+claims nothing back, and no change of its log runs twice or is lost. What is
+only looked up again is left behind, as after a restart: descriptors kept
+between changes, folder chains and the indexes of lent folders.
 
 Exactly one server serves at any moment.
 [`handover`](crates/kernels/src/handover.rs) decides it, and its
 [model](crates/kernels/tests/handover.rs) crashes either side at every step:
+
+The successor takes the volumes up on a thread of their own: a volume that
+recovers reads its files as their owner, which its main thread never does.
 
 1. The old server stops every connection between two records and waits for
    what runs. If it does not end within 5 s, the handover is abandoned.
@@ -86,10 +117,8 @@ Exactly one server serves at any moment.
 Any failure before the commit leaves the old server serving with everything,
 and it says `handover ABORTED` with the reason. It refuses a successor started
 with another command line or carrying another layout (`VERSION` in
-`server/takeover.rs`), while a volume is opening or closing, during a grace
-period, and with `--owners`: folders lent to owners are not handed over yet, so
-such a server is upgraded by a restart. The successor logs how long the old
-server had been stopped.
+`server/takeover.rs`), and while a volume is opening or closing. The successor
+logs how long the old server had been stopped.
 
 Measured over 30 handovers in a row under load on 2 cores (release build,
 `pauses_of_handovers_under_load`), p50 / p95 / max: 1 / 2 / 2 ms with 1 volume,
@@ -819,7 +848,7 @@ The launcher gives the server's cgroup `memory.high` below `memory.max`
 
 No connection has a thread. One [`rpc::Loop`](crates/glidenfs/src/rpc/event.rs) a process
 holds one `epoll` set with every connection of every volume in it, each armed one-shot, the
-threads that serve that set, and one timer thread.
+threads that wait on that set, and one timer thread.
 
 * A connection's reading side is one owned value: the role (session bindings, callback
   path), what has arrived and the record it is assembling
@@ -831,11 +860,7 @@ threads that serve that set, and one timer thread.
   callback to send and room in the connection's budget come through the same set
   (`EPOLLOUT`, or the loop's own queue). Deadlines are the timer thread's.
 * A thread that takes an event makes another first if none is left waiting, so one is
-  always idle. One idle thread waits on the set; the others are parked and it wakes the
-  last of them to take its place ([`idle.rs`](crates/glidenfs/src/rpc/event/idle.rs)):
-  threads that all waited on the set spent most of their time on its lock in the kernel.
-  A parked thread goes after half a second unchosen, the waiting one after a second
-  without an event, and the last idle one stays. At most
+  always waiting; it goes after a second without work, except the last. At most
   `MAX_THREADS` = 4,096, of which requests may hold all but `RESERVED_THREADS` = 64.
   Once requests hold half of those, a volume starts no request past 4 of its own
   ([`inflight::short`](crates/kernels/src/inflight.rs)), so volumes whose disks
@@ -1926,7 +1951,7 @@ change counts as applied only once it has run and as saved only once it is
 durable. The [model](crates/kernels/tests/ownership_model/main.rs) runs these
 functions; what it leaves out is listed in the module's header.
 
-A worker's link dies with it, so its successor learns what was lent from the
+A client process's link dies with it, so its successor learns what was lent from the
 answer to its HELLO. What that answer means is the kernel's
 (`holder::welcome`): a server short of what was saved there is a loss;
 otherwise the position is taken, then each listed grant the holder does not
@@ -1947,11 +1972,11 @@ the log ([`history.rs`](crates/client/src/link/history.rs),
   a page that would not is sent once the replies are read.
 * A handle is trusted from the server instance that gave it. HELLO says the
   instance; after another, the handles of creates not yet durable count as not
-  read (`window::forgets_handle`), as do all of them in a new worker, and the
+  read (`window::forgets_handle`), as do all of them in a new process, and the
   ring is not let go past the first.
 * A create that an entry names by id stays in the ring until that entry is
   durable: FIND needs the places the ring gives, and a new boot's memory holds
-  no handle. A worker shows in its tree only what its own boot logged.
+  no handle. A process shows in its tree only what its own boot logged.
 * After HELLO and before any APPLY the holder asks FIND for each of those,
   folders first: the places its log gave the object, newest first, and the
   handle it had. A page is at most 1,024 items and 512 KiB. What is found in a
@@ -1961,7 +1986,7 @@ the log ([`history.rs`](crates/client/src/link/history.rs),
   is no longer waited for: a skip after a restart carries no handle. A new
   boot has no node of what the old one made and keeps what is said of it beside
   the tree, for the entries that still name it by id. That is memory alone, so
-  a second new worker asks again.
+  a second new process asks again.
 * A server that read the log from its disk also says where its mark stands.
   The holder runs `redo::repeat` and `redo::step` over its own name entries and
   sends each APPLY with what they say (`Redo`): run, skip, look first and
@@ -2103,7 +2128,7 @@ lent a name in it.
 **A crossing is named by the program's request number.** A request asked again
 finds its record, goes to the server with the same number and gets the answer
 the server saved; it is not decided anew. The record ends when the request is
-answered, however, or is put off with nothing of it running. A new worker ends
+answered, however, or is put off with nothing of it running. A new process ends
 the records of requests the FUSE memory no longer holds and keeps the others
 (`Event::Unanswered`); a new guest boot drops them all. One still waiting for
 changes the server does not hold when they are lost never goes: EIO.
@@ -2128,7 +2153,7 @@ decided again: what it waits for may be a folder lent to the holder itself,
 asked for before the crossing and given after it. A request of which a call has
 already run cannot be made again (LINK's LOOKUP, the CLOSE of a file made by
 name): its crossing is kept but names nothing (`Event::Ran`), so the folder can
-go back while it waits where it is, and a successor of the worker still sends it
+go back while it waits where it is, and a successor process still sends it
 to the server. A request the server may
 still be running keeps its crossing until its answer is known. However long it
 takes, a put-off call is not given up, as by a hard mount; a signal ends one
@@ -2141,18 +2166,18 @@ server has the log and then goes to it. No program is told: ENOSPC is the
 volume's to say. No grant is asked for while the log cannot take the longest
 entry, so the mount works as plain NFS until there is room. What the log holds
 stays and is sent. The owner id and boot number are written over themselves; a
-worker that finds no block for them starts anyway, and the mount is plain NFS:
+process that finds no block for them starts anyway, and the mount is plain NFS:
 it says no HELLO and borrows nothing until both are on disk (tried every second,
 said and counted as `boot_unrecorded_total`). A number the server heard is thus
 never taken again by a later mount. What an earlier boot logged waits too.
 The two names of a log, its owner and boot files, are synced with their folder
-when a worker takes the log up (never per call): under another owner or an older
+when a process takes the log up (never per call): under another owner or an older
 boot number the server would refuse what the log still has to send. An emptied
 owner file is read back from the log.
 
 **An id set aside is remembered until the server has its grants back.** It is
 written beside the new id in the owner file, in one write. A successor of the
-worker says HELLO under it first, learns its grants from the answer and releases
+process says HELLO under it first, learns its grants from the answer and releases
 them: the NFS client that carries the id lives on, so nothing else ends them
 until whoever waits has sat out a lease.
 
@@ -2222,7 +2247,7 @@ that went. A `fsync` waiting when the loss came fails only for such a file or
 folder. Where it cannot be known, everything open is taken: the server is short
 of what it had made durable, or a change in the log cannot be read. Also lost:
 a file made here whose handle was never heard, and every earlier open when the
-worker died between the loss and sparing them.
+process died between the loss and sparing them.
 
 **A lost change of a closed file is told later, once** (Linux's rule for a
 failed write back). Each file with a change the server does not hold when it is
@@ -2468,7 +2493,7 @@ recovers at once; none waits for another.
   found done still counts in the batch since the mark (`redo::batches`), or a
   second restart would make a later one again.
 * The ownership model's restart runs that step at the holder and then the
-  server's apply, with a successor worker and a second restart part way
+  server's apply, with a successor process and a second restart part way
   through.
 * A call from a client that has said no HELLO on the connection is refused
   STALE_CLIENTID.
@@ -2571,9 +2596,9 @@ The counter is loaded again inside the holder's lock before each local answer,
 and compared before each record is written to the server. The platform speaks
 through [`Platform`](crates/client/src/platform.rs), which the process holding
 the mount takes before it supervises: `prepare_sleep(patience)` and
-`woke(copy)` write a word into a page of the memory file, on which a worker's
-thread sleeps (a futex). A word a dead worker had not finished is its
-successor's, and a sleep stands, in every worker and link, until `woke`. The
+`woke(copy)` write a word into a page of the memory file, on which a mount's
+thread sleeps (a futex). A word a dead process had not finished is its
+successor's, and a sleep stands, in every process and link, until `woke`. The
 server lends a sleeper nothing until WOKE, or a HELLO from a later boot number
 than the one it slept in: a sandbox booted or mounted again says no WOKE. A
 changed counter with no word for 5 s is a copy. The guest kernel is told to
@@ -2623,16 +2648,46 @@ full grant. The server still refuses one past its count.
 
 ## The client's mount
 
-**A worker that serves the mount may die at any instant, so nothing it alone
-knows matters.** A change in a lent folder happens when its entry is whole in the
-log on disk, and everything else a successor needs is in a memory file that the
-[supervisor](crates/client/src/supervisor.rs) keeps. Whatever is only in the
-worker's memory is rebuilt from those two and from the server.
+**One process serves every mount of a sandbox, and may die at any instant, so
+nothing it alone knows matters.** A change in a lent folder happens when its
+entry is whole in the log on disk, and everything else a successor needs is in
+a memory file that the service manager keeps. Whatever is only in the process's
+memory is rebuilt from those two and from the server.
+
+### One process
+
+There is no parent, supervisor or worker. Of each mount the service manager
+keeps three descriptors ([`service.rs`](crates/client/src/service.rs),
+`FDSTORE=1`): the device, the memory file (which also holds the mount's own
+description) and the mount's root folder. A process started with them
+([`mounts.rs`](crates/client/src/mounts.rs)) serves every mount on, whether the
+last one was killed or is being replaced by a newer binary. A layout another
+version made is refused, loudly. Under systemd: `Restart=on-failure`,
+`NotifyAccess=main` and `FileDescriptorStoreMax=` of three for each mount. Any
+init that offers the same two words will do.
+
+The root folder is for `syncfs` (below). A process killed while it waits for an
+answer of its own cannot die, and with the device kept no successor would be
+started to answer, so it is opened once, as the mount is made, before anything
+is stored: on a clone of the mount that is in no mount table, so no `umount` is
+busy, by a thread whose table of descriptors does not hold the device
+([`folder.rs`](crates/client/src/fuse/folder.rs)). A mount that leaves the mount
+table has its folder closed, the store's copy first, which ends its file system;
+what it holds is then sent and given back.
+
+| Failure | What happens |
+|---|---|
+| The process dies, with a store | the next takes every mount up: a program sees a pause, no error |
+| The process dies, with no store | every mount ends (`ENOTCONN`); the next mounts again, and sends what the logs hold. What `fsync` acknowledged is at the server or in the log: not lost |
+| One mount fails or panics | that mount is aborted, its stored descriptors dropped, and said (`mount_ended_total`); the others go on |
+| The server is gone as a mount is added | the add fails and nothing is left mounted |
+| The server is gone as a mount is taken up again | what is asked of it gets EIO, tried again every 10 s; the others go on |
+| Death while the three are being stored | that mount is let go and said |
 
 | Part | What it holds | Where |
 |---|---|---|
 | [`mount/`](crates/client/src/mount/mod.rs) | each request of the guest kernel: put to the holder's kernel, then answered by the server or here ([`own/`](crates/client/src/mount/own/mod.rs)) | memory |
-| [`kept/`](crates/client/src/kept/mod.rs) | what outlives a worker: the holder, the node records, the NFS session, opens and locks | memory file |
+| [`kept/`](crates/client/src/kept/mod.rs) | what outlives a process: the holder, the node records, the NFS session, opens and locks | memory file |
 | [`ring/`](crates/client/src/ring/mod.rs) | the log of changes not yet durable at the server | the guest's disk |
 | [`tree/`](crates/client/src/tree/mod.rs) | the objects the guest kernel knows: ids, names, attributes with the log laid over them | records kept, names in memory |
 | [`holder/`](crates/client/src/holder/mod.rs) | the ownership kernels over `kept/` and `ring/` | |
@@ -2660,7 +2715,7 @@ A file made in a lent folder therefore changes number once after it is closed:
 `tail -F` of one sees it replaced, and prints it again from the start.
 
 A call that has to wait (for the server, for the log to be durable, for a lock)
-is parked: it holds no reader, slot or worker, and is made again, and decided
+is parked: it holds no reader, slot or thread, and is made again, and decided
 again, when what it waits for may have come.
 
 **Telling the kernel to forget** can write dirty pages back, which sends WRITE
@@ -2679,11 +2734,8 @@ the very call that needs the give-back may hold. So the wait takes no lock
 ([`syncer.rs`](crates/client/src/syncer.rs)): `syncfs` of the mount starts the
 writeback of every dirty page, then `WritebackTmp` in `/proc/meminfo`, which
 counts the pages of every unanswered FUSE write, is waited for to be 0. The
-supervisor makes the `syncfs`, asked over a socket, because opening the mount's
-folder is a request and a worker waiting on its own cannot be killed. The
-requests of that open are answered by the worker and reach no server. They are
-known by the id of the supervisor's thread, only while that sync is out: Linux
-gives the id of an ended thread to another, which may be a program's.
+`syncfs` is made on the folder kept since the mount was made: it asks nothing
+of the mount.
 
 For a file that is not lent it is waited for before every lock call but one for
 a write lock: an unlock, and a read lock, also a first one with nothing held, as
@@ -2699,9 +2751,7 @@ unmapping. Meanwhile every other call under it waits,
 and what the guest kernel still holds is answered and logged under it, so it is
 sent before the RETURN: a page written back, and a change of length of a file
 something has open, for which the kernel holds that file's write backs. A
-`close` (FLUSH) is answered too, and every call of the thread that makes the
-`syncfs` (the `getattr` of the mount's folder, which a grant may be over): what
-is waited for needs them.
+`close` (FLUSH) is answered too: what is waited for needs it.
 
 That wait is given up, and the write follows its grant to the server, only when
 it cannot be answered here: the grant or the disk has no room for it, or a change
@@ -2711,10 +2761,10 @@ of length of an open file reaches past the grant. It is counted and logged
 | Failure | What happens |
 |---|---|
 | A write failed | it is answered: the program's `fsync` or `close` says it |
-| The writeback cannot be started (no supervisor, the mount gone from its target or another mounted over it) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits_total`) and logged |
+| The writeback cannot be started (`syncfs` fails) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits_total`) and logged |
 | Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Another FUSE file system that answers no write holds it up too |
 | A write back cannot be answered here | the grant goes back without the wait and the page reaches the server after it: counted and logged |
-| The worker dies meanwhile | its successor is asked to drain again |
+| The process dies meanwhile | its successor is asked to drain again |
 
 **Who holds which lock.** Taken in this order, never the other way.
 
@@ -2767,7 +2817,7 @@ them for the programs of one machine; here the mount does
 - F_GETLK asks the mount's own holders first, then the server. It names the
   lowest lock in the way, touching runs of one kind joined, with the process
   that took it. Another sandbox's lock has pid 0, as on Linux, and so does one
-  taken before a restart of the client's worker. For a file that is not lent,
+  taken before a restart of the client's process. For a file that is not lent,
   neither it nor a waiting F_SETLKW takes the owner's lock.
 - F_SETLKW fails with EDEADLK where the wait would close a circle of this
   mount's owners. A circle through another sandbox is not seen, as on Linux.
@@ -2834,14 +2884,6 @@ them for the programs of one machine; here the mount does
   `max_background` (64) background requests are out. It says a lock is held
   that is about to end, never the reverse. Another sandbox
   can see it too, until the CLOSE reaches the server.
-- **A mount put over this one.** With another file system mounted over the
-  target, the client cannot start the writeback of its own mount (`syncfs`
-  needs a file that is open for it). Then a lent file's unlock fails with `EIO`,
-  the lock still held, and a give-back waits until the lease is over (`syncfs`
-  would answer for the other file system: `EXDEV`). It is loud
-  (`recall_waits_total`, the log) and bounded by the lease, after which what was
-  not sent is lost and said; no `fsync` answer is broken by it. It takes a
-  mount the sandbox made itself.
 - **No swap file.** `swapon` of a file on the mount fails with `EINVAL`
   ("swapfile has holes"): FUSE has no `swap_activate`, and its `bmap` answers 0
   for a mount with no block device (`mm/page_io.c`,
@@ -2858,14 +2900,14 @@ data, lent or not, as with the Linux client on NFSv4.1.
 
 ## Client FUSE transport
 
-`crates/client` mounts `/dev/fuse` in one process and serves it from another,
-so the serving process can be killed at any instant and no program on the mount
-sees it. The parent keeps the device and a memory file; each request is read
-straight into a slot of that file, where a successor finds it. [The
+`crates/client` mounts `/dev/fuse` and serves it in one process that may be
+killed at any instant without a program seeing an error. The service manager
+keeps the device and a memory file; each request is read straight into a slot
+of that file, where a successor finds it. [The
 mount](#the-clients-mount) is the file system on it. `fuse::Call` and `fuse::reply` are the requests and
 answers as values; `tests/calls.rs` sends each request through a real mount. `src/fuse/mod.rs` states the three conditions the kernel
 needs (pre-faulted, locked, not moved by compaction) and what a file system
-must keep elsewhere; `tests/restart.rs` kills the server 2,000 times under
+must keep elsewhere; `tests/restart.rs` kills the process 2,000 times under
 compaction (needs root).
 
 A write that waits keeps its own buffer, so waiting writes use one 1 MiB buffer
@@ -2893,8 +2935,8 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   written down before OPEN is sent; a successor closes one that has no reply
   and that nobody waits for.
 * **The client's name** at the server (co_ownerid) is the same for the life of
-  the mount. It is the log's owner id as the first worker found it, kept in the
-  memory that survives a worker: after a loss the log gets a new id, and a
+  the mount. It is the log's owner id as the first process found it, kept in the
+  memory that survives a process: after a loss the log gets a new id, and a
   client under a new name would be given none of its opens back after a server
   restart. Its verifier is the mount's too: the next mount of the same log ends
   whatever an earlier one left at the server. With one verifier for a whole
@@ -2942,7 +2984,7 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   the kernel finds the end under the inode's lock, so no sandbox's append lands
   over another's. NFS has no word for it, and a client that asked the length
   first and wrote there lost appends to whoever wrote between. It is not
-  repeatable: a lost session with no reply, or a worker that died with one on
+  repeatable: a lost session with no reply, or a process that died with one on
   the way, fails it with `Indeterminate` rather than add the bytes twice. In a
   lent folder the holder is the only writer and picks the offset itself. One
   append over the server's `maxwrite` goes in parts; if the server takes one and

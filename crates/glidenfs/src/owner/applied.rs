@@ -111,16 +111,16 @@ pub(crate) struct Handed {
 pub(crate) struct Made {
     /// id -> (the position that made it, the object), of the creates inside
     /// the window ([`Self::applied`]).
-    created: HashMap<u64, (u64, ObjectId)>,
+    pub(super) created: HashMap<u64, (u64, ObjectId)>,
     /// Files whose last name went while open, by the id that keeps each.
-    kept: HashMap<u64, ObjectId>,
-    held: HashSet<ObjectId>,
+    pub(super) kept: HashMap<u64, ObjectId>,
+    pub(super) held: HashSet<ObjectId>,
     /// What ADOPT has handed over under each live grant.
-    handed: HashSet<Handed>,
+    pub(super) handed: HashSet<Handed>,
     /// The kept files an earlier instance left have been taken up.
     pub(crate) restored: bool,
     /// The name changes run since the mark.
-    batch: Batch,
+    pub(super) batch: Batch,
 }
 
 impl Made {

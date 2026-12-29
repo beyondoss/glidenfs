@@ -3,11 +3,12 @@
 //! [`mount`] is the file system a program sees. A file it is not lent is read
 //! and written at the server; in a lent folder the answer is made here and each
 //! change goes to a log that is sent later. The process that serves it can be
-//! killed at any instant and replaced without a program seeing an error.
+//! killed at any instant and replaced without a program seeing an error, if the
+//! service manager keeps its descriptors.
 //!
-//! Under it: [`fuse`] and [`supervisor`] (the transport and the process that
-//! keeps a worker running), [`nfs`] (the NFSv4.1 client, for our server only),
-//! [`kept`] (what outlives a worker), [`ring`] (the log), [`tree`] (the
+//! Under it: [`mounts`] (the one process, and what of each mount the service
+//! manager keeps for its successor), [`fuse`] (the transport), [`nfs`] (the NFSv4.1 client, for our server only),
+//! [`kept`] (what outlives a process), [`ring`] (the log), [`tree`] (the
 //! objects the guest kernel knows), [`holder`] and [`owner`] (the ownership
 //! kernels over the log), [`link`] (the line that sends it) and [`cache`] (what
 //! the guest kernel may answer without us).
@@ -18,6 +19,7 @@ pub mod holder;
 pub mod kept;
 pub mod link;
 pub mod mount;
+pub mod mounts;
 pub mod nfs;
 pub mod notices;
 pub mod owner;
@@ -25,7 +27,7 @@ pub mod platform;
 pub mod privileges;
 pub mod probe;
 pub mod ring;
-pub mod supervisor;
+pub mod service;
 mod sync;
 mod syncer;
 pub mod tree;

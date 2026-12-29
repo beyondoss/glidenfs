@@ -51,6 +51,10 @@ name = "mounted"
 harness = false
 
 [[test]]
+name = "mounts"
+harness = false
+
+[[test]]
 name = "lent"
 harness = false
 

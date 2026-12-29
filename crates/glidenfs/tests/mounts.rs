@@ -1,0 +1,307 @@
+//! The client's one process over several mounts, against the real server:
+//! killed under load with a descriptor store no program sees an error; without
+//! one its mounts end and a restart mounts again, and nothing that `fsync`
+//! acknowledged is lost either way. Then what idle mounts cost. Needs root.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
+#![cfg(feature = "fixture")]
+
+#[path = "wirefx/port.rs"]
+mod port;
+#[path = "client/server.rs"]
+#[allow(dead_code, reason = "no mount here restarts its server")]
+mod server;
+
+#[path = "../../client/tests/manager/mod.rs"]
+mod manager;
+use glidenfs_client::{mount, mounts, nfs::Route};
+use rustix::{
+    mount::{UnmountFlags, unmount},
+    process::{Pid, Signal, kill_process},
+};
+use server::Server;
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    net::SocketAddr,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
+};
+
+const ROLE: &str = "GNFS_MOUNTS_ROLE";
+const DIR: &str = "GNFS_MOUNTS_DIR";
+const SERVER: &str = "GNFS_MOUNTS_SERVER";
+const COUNT: &str = "GNFS_MOUNTS_COUNT";
+const WRITER: &str = "GNFS_MOUNTS_WRITER";
+const KILLS: u32 = 20;
+const PATIENCE: Duration = Duration::from_secs(60);
+
+fn check(what: impl FnOnce() -> String, held: bool) -> io::Result<()> {
+    held.then_some(()).ok_or_else(|| io::Error::other(what()))
+}
+
+fn variable(name: &str) -> io::Result<String> {
+    std::env::var(name).map_err(io::Error::other)
+}
+
+fn target(dir: &Path, mount: usize) -> PathBuf {
+    dir.join(format!("mnt{mount}"))
+}
+
+/// The product's process over `COUNT` mounts.
+fn client() -> io::Result<()> {
+    let dir = PathBuf::from(variable(DIR)?);
+    let server: SocketAddr = variable(SERVER)?.parse().map_err(io::Error::other)?;
+    let count: usize = variable(COUNT)?.parse().map_err(io::Error::other)?;
+    fs::write(dir.join("pid.new"), std::process::id().to_string())?;
+    fs::rename(dir.join("pid.new"), dir.join("pid"))?;
+    let specs = (0..count).map(|n| mounts::Spec {
+        target: target(&dir, n),
+        settings: mount::Settings {
+            route: Route {
+                server,
+                privileged_port: false,
+                stall: Duration::from_secs(20),
+            },
+            folder: vec![b"v000".to_vec()],
+            ring: dir.join(format!("ring{n}")),
+            patience: PATIENCE,
+            boot_id: mount::BOOT_ID.into(),
+            snapshots: mount::Snapshots::Never,
+        },
+    });
+    mounts::serve(specs.collect())
+}
+
+/// Write, `fsync` and read back files in a folder of its own until told to
+/// stop: the first error ends it.
+fn writer() -> io::Result<()> {
+    let dir = PathBuf::from(variable(DIR)?);
+    let mount: usize = variable(WRITER)?.parse().map_err(io::Error::other)?;
+    let folder = target(&dir, mount).join(format!("w{mount}"));
+    fs::create_dir(&folder)?;
+    let mut done = File::create(dir.join(format!("done{mount}")))?;
+    for i in 0_u32.. {
+        let path = folder.join(format!("f{i}"));
+        let mut file = File::create(&path)?;
+        file.write_all(&contents(mount, i))?;
+        file.sync_all()?;
+        drop(file);
+        check(
+            || format!("{} reads other bytes", path.display()),
+            fs::read(&path)? == contents(mount, i),
+        )?;
+        done.write_all(b".")?;
+        if dir.join("stop").exists() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn contents(mount: usize, i: u32) -> Vec<u8> {
+    format!("mount {mount} file {i}\n").repeat(100).into_bytes()
+}
+
+fn again(role: &str, dir: &Path) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.env(ROLE, role).env(DIR, dir);
+    Ok(command)
+}
+
+fn client_command(dir: &Path, server: SocketAddr, count: usize) -> io::Result<Command> {
+    let mut command = again("client", dir)?;
+    command
+        .env(SERVER, server.to_string())
+        .env(COUNT, count.to_string());
+    Ok(command)
+}
+
+fn mounted(dir: &Path, count: usize) -> bool {
+    let Ok(above) = fs::metadata(dir).map(|m| m.dev()) else {
+        return false;
+    };
+    (0..count).all(|n| fs::metadata(target(dir, n)).is_ok_and(|m| m.dev() != above))
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) -> io::Result<()> {
+    let began = Instant::now();
+    while !done() {
+        check(|| format!("never: {what}"), began.elapsed() < PATIENCE)?;
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn folders(dir: &Path, count: usize) -> io::Result<()> {
+    (0..count).try_for_each(|n| fs::create_dir_all(target(dir, n)))
+}
+
+fn pid(dir: &Path) -> io::Result<Pid> {
+    let text = fs::read_to_string(dir.join("pid"))?;
+    let pid = text.parse().ok().and_then(Pid::from_raw);
+    pid.ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+fn done(dir: &Path, mount: usize) -> u64 {
+    fs::metadata(dir.join(format!("done{mount}"))).map_or(0, |m| m.len())
+}
+
+/// Unmount all, plainly: the client keeps no mount busy.
+fn unmount_all(dir: &Path, count: usize) -> io::Result<()> {
+    (0..count).try_for_each(|n| {
+        unmount(target(dir, n), UnmountFlags::empty())
+            .map_err(|e| io::Error::other(format!("umount of mount {n}: {e}")))
+    })
+}
+
+fn killed_with_a_store(dir: &Path, server: &Server) -> io::Result<()> {
+    const MOUNTS: usize = 3;
+    folders(dir, MOUNTS)?;
+    let address = server.address();
+    let manager = thread::spawn({
+        let dir = dir.to_owned();
+        move || {
+            manager::keep_running(
+                &dir,
+                || Ok((client_command(&dir, address, MOUNTS)?, None)),
+                |_| {},
+            )
+        }
+    });
+    until("mounted", || mounted(dir, MOUNTS))?;
+    let mut writers = (0..MOUNTS)
+        .map(|n| again("writer", dir)?.env(WRITER, n.to_string()).spawn())
+        .collect::<io::Result<Vec<Child>>>()?;
+    for kill in 0..KILLS {
+        let before: Vec<u64> = (0..MOUNTS).map(|n| done(dir, n)).collect();
+        until(&format!("writes after kill {kill}"), || {
+            (0..MOUNTS).zip(&before).all(|(n, at)| done(dir, n) > *at)
+        })?;
+        kill_process(pid(dir)?, Signal::KILL)?;
+    }
+    File::create(dir.join("stop"))?;
+    for writer in &mut writers {
+        let status = writer.wait()?;
+        check(|| "a program saw the kills".into(), status.success())?;
+    }
+    let files: u64 = (0..MOUNTS).map(|n| done(dir, n)).sum();
+    for n in 0..MOUNTS {
+        for i in 0..u32::try_from(done(dir, n)).map_err(io::Error::other)? {
+            let at = server.root().join(format!("v000/w{n}/f{i}"));
+            // A lent folder's file is at the server once its `fsync` is.
+            check(
+                || format!("{} is not at the server", at.display()),
+                fs::read(&at)? == contents(n, i),
+            )?;
+        }
+    }
+    // One goes, the others are served on; with the last the process ends.
+    unmount(target(dir, 0), UnmountFlags::empty())?;
+    check(
+        || "another mount stopped answering".into(),
+        fs::read(target(dir, 1).join("w1/f0"))? == contents(1, 0),
+    )?;
+    (1..MOUNTS).try_for_each(|n| unmount(target(dir, n), UnmountFlags::empty()))?;
+    manager
+        .join()
+        .map_err(|_| io::Error::other("the manager panicked"))??;
+    println!("MOUNTS with a store: {KILLS} kills, {files} files fsynced, no error");
+    Ok(())
+}
+
+fn killed_without_a_store(dir: &Path, server: &Server) -> io::Result<()> {
+    folders(dir, 1)?;
+    let start = || client_command(dir, server.address(), 1)?.spawn();
+    let mut process = start()?;
+    until("mounted", || mounted(dir, 1))?;
+    let path = target(dir, 0).join("synced");
+    let mut file = File::create(&path)?;
+    file.write_all(b"kept")?;
+    file.sync_all()?;
+    drop(file);
+    process.kill()?;
+    process.wait()?;
+    check(
+        || "a mount with no process answered".into(),
+        fs::metadata(&path).is_err(),
+    )?;
+    let mut process = start()?;
+    until("mounted again", || {
+        fs::read(&path).is_ok_and(|read| read == b"kept")
+    })?;
+    unmount_all(dir, 1)?;
+    check(
+        || "the client did not end".into(),
+        process.wait()?.success(),
+    )?;
+    println!("MOUNTS without a store: ended with the process, mounted again, nothing lost");
+    Ok(())
+}
+
+/// What `count` idle mounts cost the one process.
+fn idle(dir: &Path, server: &Server, count: usize) -> io::Result<()> {
+    folders(dir, count)?;
+    let began = Instant::now();
+    let mut process = client_command(dir, server.address(), count)?.spawn()?;
+    until("mounted", || mounted(dir, count))?;
+    let added = began.elapsed();
+    thread::sleep(Duration::from_secs(5));
+    let status = fs::read_to_string(format!("/proc/{}/status", process.id()))?;
+    let field = |name: &str| {
+        let line = status.lines().find(|l| l.starts_with(name));
+        line.map_or("", |l| l.trim_start_matches(name).trim())
+    };
+    println!(
+        "MOUNTS idle={count} threads={} rss={} locked={} mounted_in={added:?}",
+        field("Threads:"),
+        field("VmRSS:"),
+        field("VmLck:")
+    );
+    unmount_all(dir, count)?;
+    check(
+        || "the client did not end".into(),
+        process.wait()?.success(),
+    )
+}
+
+fn parent() -> io::Result<()> {
+    let server = Server::lending("mounts")?;
+    let base = server.root().with_extension("mounts");
+    let each = |name: &str| {
+        let dir = base.join(name);
+        fs::create_dir_all(&dir).map(|()| dir)
+    };
+    killed_with_a_store(&each("store")?, &server)?;
+    killed_without_a_store(&each("bare")?, &server)?;
+    for count in [1, 10] {
+        idle(&each(&format!("idle{count}"))?, &server, count)?;
+    }
+    fs::remove_dir_all(base)
+}
+
+fn main() -> io::Result<()> {
+    // No named tests: a runner that lists finds none, and nothing runs.
+    if std::env::args().any(|arg| arg == "--list") {
+        return Ok(());
+    }
+    match std::env::var(ROLE).as_deref() {
+        Ok("client") => client(),
+        Ok("writer") => writer(),
+        Ok("parent") => parent(),
+        _ => {
+            // Fails, never skips, where there is no sudo.
+            let kept = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME"]
+                .into_iter()
+                .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
+            let status = Command::new("sudo")
+                .args(["-n", "env", &format!("{ROLE}=parent")])
+                .args(kept)
+                .arg(std::env::current_exe()?)
+                .status()?;
+            check(|| format!("the test ended: {status}"), status.success())
+        }
+    }
+}

@@ -13,20 +13,19 @@ mod waits;
 mod worker;
 
 pub use crate::platform::{Platform, Snapshots, VMCLOCK};
-pub use worker::{BOOT_ID, FUSE, Settings, attach, platform, work};
+pub(crate) use worker::spec_at;
+pub use worker::{BOOT_ID, FUSE, Failed, Settings, attach, platform, work};
 
 use caller::Caller;
 
 use crate::{
-    cache,
-    fuse::{self, Call, Header, Notifier, Request, reply},
+    fuse::{self, Call, Device, Header, Notifier, Request, reply},
     log,
     nfs::{self, Client, Cred, Unique},
     owner::Owner,
     probe::{self, Point},
     ring,
     sync::lock,
-    syncer,
     tree::{self, Handle, ROOT},
 };
 use glidenfs_kernels::ownership::{NodeId, holder::WriteBack};
@@ -199,6 +198,7 @@ impl Mount {
         owner: Arc<Owner>,
         mount: ring::Mount,
         notifier: Notifier,
+        device: &Arc<Device>,
     ) -> io::Result<Arc<Self>> {
         client.follow_losses(owner.losses());
         owner.follow(Arc::clone(&client));
@@ -270,7 +270,7 @@ impl Mount {
                 None => mount.answered(header),
             }
         })?;
-        let pages = pages::Pages::start(&notifier, &later)?;
+        let pages = pages::Pages::start(device, &notifier, &later)?;
         let twice = || io::Error::other("started twice");
         mount.later.set(later).map_err(|_| twice())?;
         mount.pages.set(pages).map_err(|_| twice())?;
@@ -330,10 +330,6 @@ impl Mount {
             request.fail(Errno::NOSYS);
             return self.answered(header);
         };
-        if let Some(reply) = self.of_a_sync(header.pid, &call) {
-            request.reply(&reply);
-            return self.answered(header);
-        }
         let ran = || self.ran(unique);
         let mut asked = Asked {
             node: NodeId(header.nodeid),
@@ -346,10 +342,6 @@ impl Mount {
                 .for_program(waiter(&request)),
         };
         let write_back = match &call {
-            // What the wait for writes itself asks: opening the mount's folder
-            // to sync it looks its attributes up. A grant over that folder is
-            // waiting for the answer.
-            _ if self.by_a_sync(header.pid) => Some(WriteBack::Back),
             Call::Write {
                 writeback: true, ..
             } => Some(WriteBack::Back),
@@ -453,25 +445,6 @@ impl Mount {
                     later.after(pause(tries), told, waiting, free);
                 }
             }
-        }
-    }
-
-    /// Whether the caller `pid` is a thread that syncs the mount for us.
-    fn by_a_sync(&self, pid: u32) -> bool {
-        let pages = self.pages.get();
-        pages.is_some_and(|p| p.asking.is_asking(pid))
-    }
-
-    /// The answer to a request that opening the folder for `syncfs` made
-    /// (`syncer.rs`): it asks nothing of anybody.
-    fn of_a_sync(&self, pid: u32, call: &Call<'_>) -> Option<Vec<u8>> {
-        let asked_by_us = || self.by_a_sync(pid);
-        match *call {
-            Call::Open { .. } if asked_by_us() => {
-                Some(reply::opened(syncer::HANDLE, cache::OPEN_FLAGS).to_vec())
-            }
-            Call::Release { handle, .. } if handle == syncer::HANDLE => Some(Vec::new()),
-            _ => None,
         }
     }
 

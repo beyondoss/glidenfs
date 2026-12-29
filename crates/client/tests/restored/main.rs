@@ -10,7 +10,9 @@
 #[path = "../guest/mod.rs"]
 mod guest;
 
-use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
+#[path = "../manager/mod.rs"]
+mod manager;
+use glidenfs_client::{mount, mounts, nfs::Route, service::Store};
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Write},
@@ -43,16 +45,17 @@ fn worker(name: &str) -> io::Result<()> {
         .map_err(io::Error::other)?
         .parse()
         .map_err(io::Error::other)?;
-    let device = fuse::Device::inherited()?;
     fs::write(format!("/tmp/pid-{name}"), std::process::id().to_string())?;
     let page = if name == "none" {
         "/dev/no-vmclock"
     } else {
         mount::VMCLOCK
     };
-    mount::work(
-        device,
-        &mount::Settings {
+    let mounts = mounts::Mounts::new(Store::from_env())?;
+    mounts.adopt()?;
+    mounts.add(mounts::Spec {
+        target: PathBuf::from(format!("/tmp/{name}")),
+        settings: mount::Settings {
             route: Route {
                 server,
                 privileged_port: true,
@@ -64,19 +67,32 @@ fn worker(name: &str) -> io::Result<()> {
             boot_id: mount::BOOT_ID.into(),
             snapshots: mount::Snapshots::Told(page.into()),
         },
-    )
+    })?;
+    mounts.wait()
 }
 
 /// Mount at `/tmp/<name>` and keep a worker of it running.
 fn mounted(name: &'static str) -> io::Result<mount::Platform> {
     let target = PathBuf::from(format!("/tmp/{name}"));
     fs::create_dir_all(&target)?;
-    let device = mount::attach(&target)?;
-    let platform = mount::platform(&device)?;
+    let (heard, platform) = mpsc::channel();
     thread::spawn(move || {
-        let served = supervisor::supervise(device, mount::FUSE, || again(name), |_| {});
-        println!("the supervisor of {name} ended: {served:?}");
+        let mut heard = Some(heard);
+        let served = manager::keep_running(
+            Path::new("/tmp"),
+            || Ok((again(name)?, None)),
+            |kept| {
+                let memory = kept.iter().find(|(n, _)| n.ends_with("-memory"));
+                if let (Some((_, memory)), Some(to)) = (memory, heard.as_ref()) {
+                    // Nobody listens once it has its page.
+                    let _ = to.send(mount::platform(memory.as_fd()));
+                    heard = None;
+                }
+            },
+        );
+        println!("the manager of {name} ended: {served:?}");
     });
+    let platform = platform.recv().map_err(io::Error::other)??;
     Ok(platform)
 }
 

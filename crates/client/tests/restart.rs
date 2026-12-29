@@ -127,14 +127,14 @@ impl Filesystem for Toy {
 }
 
 fn server() -> io::Result<()> {
-    let device = Device::inherited()?;
+    let device = guest::inherited()?;
     let path = PathBuf::from(std::env::var_os(BACKING).ok_or(io::ErrorKind::NotFound)?);
     let backing = OpenOptions::new().read(true).write(true).open(&path)?;
     let recovered = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path.with_file_name("recovered"))?;
-    fuse::serve(device, CONFIG, Arc::new(Toy { backing, recovered }))
+    fuse::serve(&device, CONFIG, Arc::new(Toy { backing, recovered }))
 }
 
 fn again(role: &str) -> io::Result<Command> {
@@ -146,7 +146,7 @@ fn again(role: &str) -> io::Result<Command> {
 fn start(device: &Device, backing: &Path) -> io::Result<Child> {
     let mut server = again("server")?;
     server.env(BACKING, backing);
-    device.hand_over(&mut server)?;
+    guest::hand_over(device, &mut server)?;
     server.spawn()
 }
 

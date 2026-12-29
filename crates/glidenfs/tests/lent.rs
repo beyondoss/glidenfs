@@ -17,6 +17,8 @@ mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "lent/handed.rs"]
+mod handed;
 #[path = "lent/handles.rs"]
 mod handles;
 #[path = "lent/kept.rs"]
@@ -47,7 +49,9 @@ mod unanswered;
 #[path = "lent/waiting.rs"]
 mod waiting;
 
-use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
+#[path = "../../client/tests/manager/mod.rs"]
+mod manager;
+use glidenfs_client::{fuse, mount, mounts, nfs::Route, service::Store};
 use glidenfs_wire::owner::{PROGRAM, procedure};
 use rustix::process::{Pid, Signal, kill_process};
 use server::{IDS, Server};
@@ -417,18 +421,15 @@ fn worker(dir: &Path) -> io::Result<()> {
     // With the test gone nothing would end this process, and its output pipe
     // with it.
     rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
-    let device = fuse::Device::inherited()?;
     let name = variable("GNFS_LENT_MOUNT")?;
-    let pid = dir.join(format!("pid-{name}"));
-    let staged = pid.with_extension("new");
-    fs::write(&staged, std::process::id().to_string())?;
-    fs::rename(staged, pid)?;
     let server: SocketAddr = variable(SERVER)?.parse().map_err(io::Error::other)?;
     rare::watch();
     let boot = dir.join(format!("boot-{name}"));
-    mount::work(
-        device,
-        &mount::Settings {
+    let mounts = mounts::Mounts::new(Store::from_env())?;
+    mounts.adopt()?;
+    mounts.add(mounts::Spec {
+        target: dir.join(&name),
+        settings: mount::Settings {
             route: Route {
                 server,
                 privileged_port: false,
@@ -444,7 +445,13 @@ fn worker(dir: &Path) -> io::Result<()> {
             },
             snapshots: mount::Snapshots::Never,
         },
-    )
+    })?;
+    // Only now: who reads it looks at the mount.
+    let pid = dir.join(format!("pid-{name}"));
+    let staged = pid.with_extension("new");
+    fs::write(&staged, std::process::id().to_string())?;
+    fs::rename(staged, pid)?;
+    mounts.wait()
 }
 
 /// A mount of the server at `dir/name`, its workers supervised.
@@ -463,24 +470,22 @@ fn mounted_saying(
     server: SocketAddr,
     said: Option<File>,
 ) -> io::Result<JoinHandle<io::Result<()>>> {
-    let target = dir.join(name);
-    fs::create_dir_all(&target)?;
+    fs::create_dir_all(dir.join(name))?;
     let dir = dir.to_path_buf();
     let serving = thread::spawn({
         let dir = dir.clone();
         move || {
-            let device = mount::attach(&target)?;
-            let next = || {
-                let mut command = again("worker")?;
-                command.env(DIR, &dir).env(SERVER, server.to_string());
-                command.env("GNFS_LENT_MOUNT", name);
-                if let Some(said) = &said {
-                    command.stderr(said.try_clone()?);
-                }
-                Ok(command)
-            };
-            supervisor::supervise(device, mount::FUSE, next, |_| {})?;
-            Ok(())
+            manager::keep_running(
+                &dir,
+                || {
+                    let mut command = again("worker")?;
+                    command.env(DIR, &dir).env(SERVER, server.to_string());
+                    command.env("GNFS_LENT_MOUNT", name);
+                    let said = said.as_ref().map(File::try_clone).transpose()?;
+                    Ok((command, said))
+                },
+                |_| {},
+            )
         }
     });
     let began = Instant::now();
@@ -631,6 +636,13 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     while let Ok(chunk) = record(&mut from) {
         while cut.exists() {
             thread::sleep(Duration::from_millis(50));
+        }
+        let hello = [(16, PROGRAM), (24, procedure::HELLO)];
+        if hello
+            .iter()
+            .all(|(at, word)| chunk.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
+        {
+            note(cut, "hellos");
         }
         if slow.exists() {
             thread::sleep(SLOWED);
@@ -819,6 +831,7 @@ const SHARDS: [&[&str]; 4] = [
         "longwrite",
         "restarted",
         "guestfull",
+        "handed",
     ],
 ];
 
@@ -1030,6 +1043,9 @@ fn parent() -> io::Result<()> {
         rare::run(&dir, "names", server.id())?;
         unmounted(&dir, "k", k)?;
     }
+    if wanted("handed") {
+        handed::run()?;
+    }
     if wanted("handles") {
         handles::run(&dir, &server)?;
     }
@@ -1177,7 +1193,12 @@ fn main() -> io::Result<()> {
                 "RUSTUP_TOOLCHAIN",
             ]
             .into_iter()
-            .chain(["GNFS_LENT_ONLY", "GNFS_LENT_SHARD", "GNFS_LOCKED_ONLY"])
+            .chain([
+                "GNFS_LENT_ONLY",
+                "GNFS_LENT_SHARD",
+                "GNFS_LOCKED_ONLY",
+                "GLIDENFS_HANDED_VOLUMES",
+            ])
             .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
             let status = Command::new("sudo")
                 .args(["-n", "env", &format!("{ROLE}=parent")])
