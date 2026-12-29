@@ -60,6 +60,10 @@ pub(crate) fn export(volume: Volume) -> Result<Export> {
 
 /// An export whose sessions may hold `bytes`.
 pub(crate) fn export_with_replay(volume: Volume, bytes: usize) -> Result<Export> {
+    // The server's first step. The descriptor limit is one for the whole test
+    // process, whose tests run side by side: under the default 1,024 they meet
+    // `EMFILE`, which is answered DELAY.
+    crate::descriptors::plan()?;
     Ok(Export::new(volume, bytes, crate::export::Start::fresh())?)
 }
 
