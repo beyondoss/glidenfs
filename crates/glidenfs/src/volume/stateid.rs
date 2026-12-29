@@ -46,9 +46,10 @@ impl StateId {
             0 => {}
             u64::MAX => other = [0xff; 12],
             serial => {
-                let (nonce, rest) = other.split_at_mut(boot.len());
-                nonce.copy_from_slice(&boot);
-                rest.copy_from_slice(&serial.to_be_bytes());
+                let bytes = boot.into_iter().chain(serial.to_be_bytes());
+                for (to, from) in other.iter_mut().zip(bytes) {
+                    *to = from;
+                }
             }
         }
         Self { seq: id.seq, other }

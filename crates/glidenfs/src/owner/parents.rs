@@ -1,15 +1,15 @@
 //! Which folder each file was last found in, so that a request on a file's
 //! handle can be placed. Bounded; what is not remembered is not known, which
 //! takes back everything lent (`ownership::parents`).
-use crate::{core::ObjectId, sync::lock};
+use crate::{
+    core::ObjectId,
+    sync::{Rank, Ranked, RankedRw, lock},
+};
 use glidenfs_kernels::ownership::{
     GrantId, Node, OwnerId,
     parents::{Since, running_at},
 };
-use std::{
-    collections::HashMap,
-    sync::{Mutex, RwLock},
-};
+use std::collections::HashMap;
 
 /// The most files remembered: about 40 bytes each.
 const FILES: usize = 1 << 18;
@@ -42,14 +42,14 @@ struct Map {
 }
 
 pub(crate) struct Parents {
-    map: RwLock<Map>,
+    map: RankedRw<Map>,
     most: usize,
 }
 
 impl Default for Parents {
     fn default() -> Self {
         Self {
-            map: RwLock::default(),
+            map: RankedRw::new(Rank::OwnerParents, Map::default()),
             most: FILES,
         }
     }
@@ -89,7 +89,7 @@ impl Parents {
         if let Ok(mut map) = self.map.write() {
             map.folders.remove(&file);
             map.chains.clear();
-            map.forgotten += 1;
+            map.forgotten = map.forgotten.saturating_add(1);
             let stamp = map.forgotten;
             match changed {
                 Changed::Folder => map.folders_moved = stamp,
@@ -124,7 +124,7 @@ impl Parents {
     pub(crate) fn folder_moved(&self) {
         if let Ok(mut map) = self.map.write() {
             map.chains.clear();
-            map.forgotten += 1;
+            map.forgotten = map.forgotten.saturating_add(1);
             map.folders_moved = map.forgotten;
         }
     }
@@ -168,9 +168,16 @@ type Folders = HashMap<ObjectId, Vec<(GrantId, ObjectId)>>;
 /// or linked it there, or its own LOOKUP found it. It answers only whether the
 /// owner's change may run (`ownership::parents::reach`), never where another
 /// client's request lands. An entry counts under its grant only.
-#[derive(Default)]
 pub(crate) struct Reached {
-    owners: Mutex<HashMap<OwnerId, Folders>>,
+    owners: Ranked<HashMap<OwnerId, Folders>>,
+}
+
+impl Default for Reached {
+    fn default() -> Self {
+        Self {
+            owners: Ranked::new(Rank::OwnerReached, HashMap::new()),
+        }
+    }
 }
 
 impl Reached {
@@ -202,7 +209,7 @@ impl Reached {
         self.with(owner, file, |folders| {
             folders.retain(|held| *held != at);
             if folders.len() >= NAMES {
-                folders.remove(0);
+                folders.drain(..1);
             }
             folders.push(at);
         });
@@ -212,7 +219,7 @@ impl Reached {
     pub(crate) fn unnamed(&self, owner: OwnerId, file: ObjectId, folder: ObjectId) {
         self.with(owner, file, |folders| {
             if let Some(i) = folders.iter().position(|(_, held)| *held == folder) {
-                folders.remove(i);
+                folders.drain(i..=i);
             }
         });
     }

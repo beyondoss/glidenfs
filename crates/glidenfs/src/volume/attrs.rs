@@ -45,7 +45,8 @@ impl<'a> Bitmap<'a> {
         let n = x.word()?;
         let mut bits = 0;
         for i in 0..n.min(4) {
-            bits |= u128::from(x.word()?) << (32 * i);
+            let word = u128::from(x.word()?);
+            bits |= word.checked_shl(i.saturating_mul(32)).unwrap_or(0);
         }
         // discard: TryFromIntError carries no information; the size is the caller's
         let words = usize::try_from(n.saturating_sub(4)).map_err(|_| BAD_XDR)?;
@@ -78,7 +79,10 @@ pub(super) fn exclusive_mask(x: &mut Input<'_>) -> Result<u128> {
         .ok_or(INVAL)
 }
 pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
-    let n = (128 - bits.leading_zeros()).div_ceil(32).max(1);
+    let n = 128u32
+        .saturating_sub(bits.leading_zeros())
+        .div_ceil(32)
+        .max(1);
     out.word(n);
     for _ in 0..n {
         // discard: TryFromIntError carries no information; the size is the caller's
@@ -143,7 +147,7 @@ fn equal(mut bits: u128, current: &[u8], expected: &[u8]) -> Result<bool> {
     let mut same = true;
     while bits != 0 {
         let attr = bits.trailing_zeros();
-        bits &= bits - 1;
+        bits &= bits.wrapping_sub(1);
         let (_, wire) = Attribute::from_number(attr)
             .and_then(Attribute::get)
             .ok_or(ATTRNOTSUPP)?;
@@ -254,7 +258,7 @@ impl Files<'_> {
         let mut stats = None;
         while bits != 0 {
             let attr = bits.trailing_zeros();
-            bits &= bits - 1;
+            bits &= bits.wrapping_sub(1);
             let (get, _) = Attribute::from_number(attr)
                 .and_then(Attribute::get)
                 .ok_or(NOTSUPP)?;
@@ -275,7 +279,8 @@ impl Files<'_> {
                     Some(id) => out.opaque(id)?,
                     None => {
                         out.opaque(&[0; object::HANDLE_BYTES])?;
-                        deferred = Some(out.0.len() - object::HANDLE_BYTES..out.0.len());
+                        let from = out.0.len().saturating_sub(object::HANDLE_BYTES);
+                        deferred = Some(from..out.0.len());
                     }
                 },
                 Get::Fileid => out.quad(if pseudo { PSEUDO_FILEID } else { m.ino }),
@@ -311,11 +316,9 @@ impl Files<'_> {
                 Get::Charset => out.word(1),
             }
         }
-        out.patch(
-            size,
-            // discard: TryFromIntError carries no information; the size is the caller's
-            u32::try_from(out.0.len() - size - 4).map_err(|_| BAD_XDR)?,
-        )?;
+        let length = out.0.len().checked_sub(size.saturating_add(4));
+        let length = length.and_then(|length| u32::try_from(length).ok());
+        out.patch(size, length.ok_or(BAD_XDR)?)?;
         Ok(deferred)
     }
 }

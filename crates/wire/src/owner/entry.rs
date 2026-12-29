@@ -185,14 +185,11 @@ impl Change<'_> {
     /// them.
     pub fn name_bytes(&self) -> u64 {
         let length = match *self {
-            Self::Create { name, new, .. } => {
-                name.0.len()
-                    + match new {
-                        New::Symlink { target } => target.0.len(),
-                        New::File {} | New::Folder {} | New::Fifo {} | New::Socket {} => 0,
-                    }
-            }
-            Self::Rename { old, new, .. } => old.0.len() + new.0.len(),
+            Self::Create { name, new, .. } => name.0.len().saturating_add(match new {
+                New::Symlink { target } => target.0.len(),
+                New::File {} | New::Folder {} | New::Fifo {} | New::Socket {} => 0,
+            }),
+            Self::Rename { old, new, .. } => old.0.len().saturating_add(new.0.len()),
             Self::Link { name, .. } | Self::Remove { name, .. } => name.0.len(),
             Self::Write { .. } | Self::Setattr { .. } | Self::Drop { .. } | Self::Skipped {} => 0,
         };

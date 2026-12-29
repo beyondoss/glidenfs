@@ -1,6 +1,7 @@
 //! Per-export OPEN data descriptors.
 use super::*;
 use crate::status::DELAY;
+use crate::sync::{Rank, Ranked};
 use glidenfs_kernels::io_check::Approvals;
 use std::sync::{Weak, atomic::AtomicUsize};
 
@@ -9,7 +10,7 @@ use std::sync::{Weak, atomic::AtomicUsize};
 pub(super) struct Slots {
     free: Arc<AtomicUsize>,
     limit: usize,
-    shared: Mutex<HashMap<(Key, u32), Weak<Descriptor>>>,
+    shared: Ranked<HashMap<(Key, u32), Weak<Descriptor>>>,
     refused: crate::report::Counter,
 }
 
@@ -38,7 +39,7 @@ pub(crate) struct Descriptor {
     made_read_only: bool,
     /// The yeses the kernel gave about I/O through this descriptor (real
     /// owners). They die with the opens that hold it.
-    pub(super) approved: Mutex<Approvals>,
+    pub(super) approved: Ranked<Approvals>,
     _charge: Charge,
 }
 
@@ -53,7 +54,7 @@ impl Descriptor {
         Arc::new(Self {
             file,
             made_read_only: false,
-            approved: Mutex::default(),
+            approved: Ranked::new(Rank::Leaf, Approvals::default()),
             _charge: Charge::Pin,
         })
     }
@@ -62,7 +63,7 @@ impl Descriptor {
         Arc::new(Self {
             file,
             made_read_only: false,
-            approved: Mutex::default(),
+            approved: Ranked::new(Rank::Leaf, Approvals::default()),
             _charge: Charge::Witness(permit),
         })
     }
@@ -86,7 +87,7 @@ impl Slots {
         Self {
             free: Arc::new(AtomicUsize::new(limit)),
             limit,
-            shared: Mutex::default(),
+            shared: Ranked::new(Rank::Leaf, HashMap::new()),
             refused: crate::report::Counter::new(),
         }
     }
@@ -120,7 +121,7 @@ impl Slots {
         let descriptor = Arc::new(Descriptor {
             file,
             made_read_only,
-            approved: Mutex::default(),
+            approved: Ranked::new(Rank::Leaf, Approvals::default()),
             _charge: Charge::Open(Slot(self.free.clone())),
         });
         // Closed descriptors leave their entries: at most `limit` are live.

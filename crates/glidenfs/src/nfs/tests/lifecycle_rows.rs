@@ -396,7 +396,7 @@ fn a_request_differing_only_past_the_kept_bytes_is_a_false_retry() -> Result<()>
     // Both digests: the CPU's choice, then the one without carry-less multiply.
     for fallback in [false, true] {
         let mut f = Fixture::new()?;
-        assert!(!fallback || f.export.core.use_fallback_digest_for_test());
+        assert!(!fallback || f.export_mut()?.core.use_fallback_digest_for_test());
         let session = f.slotted(1)?;
         let send = |last: u32| -> Result<u32> {
             let mut x = Output::default();
@@ -448,7 +448,7 @@ fn every_sequence_reports_restart_reclaim_needed_until_the_global_reclaim_comple
     let mut by = who("alice");
     let mut before = Fixture::new()?;
     let book = before.root.clone();
-    before.export.recover_from(&book)?;
+    before.export_mut()?.recover_from(&book)?;
     fs::write(before.root.join("item"), b"data")?;
     let (_, held_before) = before.confirmed_as(&mut by, b"holder")?;
     assert_eq!(before.reclaim_complete_as(&mut by, held_before)?, OK);
@@ -467,7 +467,7 @@ fn every_sequence_reports_restart_reclaim_needed_until_the_global_reclaim_comple
 
     // The restart: a new registry and volume over the same recovery book.
     let mut after = Fixture::new()?;
-    after.export.recover_from(&book)?;
+    after.export_mut()?.recover_from(&book)?;
     let (_, held) = after.confirmed_as(&mut by, b"holder")?;
     let (_, stranger) = after.confirmed_as(&mut by, b"stranger")?;
     let flags = |f: &Fixture, id, serial, ops: &[&[u32]]| -> Result<u32> {

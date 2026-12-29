@@ -27,7 +27,7 @@ const AROUND: usize = 8192;
 /// The bytes a list in a reply may take without growing the buffer under it,
 /// which is counted at its first size.
 pub(super) fn room(out: &Output) -> usize {
-    out.0.capacity().max(BUFFER) - AROUND
+    out.0.capacity().max(BUFFER).saturating_sub(AROUND)
 }
 
 /// Whether `number` is a procedure an owner may call.
@@ -208,6 +208,7 @@ pub(crate) fn call(
 
 /// A page of handles is at most 40 bytes an item, so that it fits a small
 /// buffer and is never asked again for want of one.
+#[allow(clippy::disallowed_macros, reason = "the compiler evaluates it")]
 const _: () = assert!(wire::FINDS * 40 <= BUFFER - AROUND);
 
 fn found_reply(out: &mut Output, found: &[Option<ObjectId>]) -> Coded<()> {

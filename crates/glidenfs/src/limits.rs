@@ -60,11 +60,13 @@ pub(crate) const EXPORT_LARGE_BYTES: usize = 32 << 20;
 /// MiB in flight fills a 10 Gbit/s link; a client reading ahead asks for more.
 pub(crate) const CONNECTION_LARGE_BUFFERS: usize = 8;
 
-/// Worker threads of one export, at most.
-pub(crate) const EXPORT_WORKERS: usize = 64;
-
-/// A worker with no request for this long leaves.
+/// A thread with nothing to do for this long leaves, if another waits.
 pub(crate) const WORKER_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Worker threads of one server process, shared equally by its exports.
-pub(crate) const PROCESS_WORKERS: usize = glidenfs_kernels::handle::PROCESS_WORKERS;
+/// Threads of the event loop, at most: 64 volumes stuck with every request
+/// they may have in flight.
+pub(crate) const MAX_THREADS: usize = 4096;
+
+/// Of those, the ones no NFS request takes: waiting, ownership calls, accepts
+/// and lease ticks.
+pub(crate) const RESERVED_THREADS: usize = 64;

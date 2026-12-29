@@ -1,6 +1,7 @@
 //! One export's request and reply buffers, lent out and returned on drop, in
 //! two sizes: small ones for everything, large ones only for a transfer that
 //! does not fit a small one. A leaf.
+use crate::sync::{Rank, Ranked};
 use crate::{
     limits::{
         BUFFER, CONNECTION_LARGE_BUFFERS, EXPORT_BUFFER_BYTES, EXPORT_LARGE_BYTES, LARGE_BUFFER,
@@ -11,7 +12,7 @@ use crate::{
 use std::{
     ops::{Deref, DerefMut},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -19,9 +20,16 @@ use std::{
 /// Large buffers lent at once, at most.
 pub(crate) const LARGE_BUFFERS: usize = EXPORT_LARGE_BYTES / LARGE_BUFFER;
 
-#[derive(Default)]
 pub(crate) struct Buffers {
-    pool: Mutex<Pool>,
+    pool: Ranked<Pool>,
+}
+
+impl Default for Buffers {
+    fn default() -> Self {
+        Self {
+            pool: Ranked::new(Rank::Shared, Pool::default()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -39,13 +47,19 @@ struct Lent {
 
 impl Lent {
     fn bytes(&self) -> usize {
-        self.small * BUFFER + self.large * LARGE_BUFFER
+        self.small
+            .saturating_mul(BUFFER)
+            .saturating_add(self.large.saturating_mul(LARGE_BUFFER))
     }
 }
 
 impl Pool {
     fn free_bytes(&self) -> usize {
-        self.small.len() * BUFFER + self.large.len() * LARGE_BUFFER
+        Lent {
+            small: self.small.len(),
+            large: self.large.len(),
+        }
+        .bytes()
     }
 }
 
@@ -68,7 +82,7 @@ impl Buffers {
     pub(crate) fn take(self: &Arc<Self>) -> Buffer {
         // A poisoned pool is reported by `lock`; a new buffer serves as well.
         let spare = lock(&self.pool).ok().and_then(|mut pool| {
-            pool.lent.small += 1;
+            pool.lent.small = pool.lent.small.saturating_add(1);
             pool.small.pop()
         });
         Buffer {
@@ -90,12 +104,12 @@ impl Buffers {
         } else {
             0
         };
-        let full = pool.lent.large + kept >= LARGE_BUFFERS
-            || pool.lent.bytes() + LARGE_BUFFER > EXPORT_BUFFER_BYTES;
+        let full = pool.lent.large.saturating_add(kept) >= LARGE_BUFFERS
+            || pool.lent.bytes().saturating_add(LARGE_BUFFER) > EXPORT_BUFFER_BYTES;
         if full {
             return None;
         }
-        pool.lent.large += 1;
+        pool.lent.large = pool.lent.large.saturating_add(1);
         share.0.fetch_add(1, Ordering::Relaxed);
         let spare = pool.large.pop();
         Some(spare.unwrap_or_else(|| Vec::with_capacity(LARGE_BUFFER)))
@@ -119,14 +133,14 @@ impl Buffers {
         };
         let size = if let Some(share) = large {
             share.0.fetch_sub(1, Ordering::Relaxed);
-            pool.lent.large -= 1;
+            pool.lent.large = pool.lent.large.saturating_sub(1);
             LARGE_BUFFER
         } else {
-            pool.lent.small -= 1;
+            pool.lent.small = pool.lent.small.saturating_sub(1);
             BUFFER
         };
         // One that grew past its size is freed: nothing larger is ever kept.
-        if bytes.capacity() > size || pool.free_bytes() + size > EXPORT_BUFFER_BYTES {
+        if bytes.capacity() > size || pool.free_bytes().saturating_add(size) > EXPORT_BUFFER_BYTES {
             return;
         }
         bytes.clear();

@@ -1,0 +1,13 @@
+verus: refused
+tests: the_parked_request_over_the_cap_is_not_parked every_call_is_answered_without_the_park_timeout
+--- a/crates/kernels/src/inflight.rs
++++ b/crates/kernels/src/inflight.rs
+@@ -125,7 +125,7 @@
+         r.1 ==> r.0 == (Held { parked: (h.parked + 1) as u32, ..h }),
+         !r.1 ==> r.0 == h,
+ {
+-    if h.parked < caps.parked {
++    if h.parked < caps.requests {
+         (Held { parked: h.parked + 1, ..h }, true)
+     } else {
+         (h, false)

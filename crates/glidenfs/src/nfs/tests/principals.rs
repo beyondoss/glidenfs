@@ -305,7 +305,7 @@ fn ti15_another_principal_cannot_destroy_a_client_id() -> Result<()> {
 fn cl35_a_failed_withdrawal_fails_loudly_and_leaves_the_client() -> Result<()> {
     let mut f = Fixture::new()?;
     let root = f.root.clone();
-    f.export.recover_from(&root)?;
+    f.export_mut()?.recover_from(&root)?;
     let mut alice = who("alice");
     let (client, session) = f.confirmed_as(&mut alice, b"owner")?;
     assert_eq!(f.reclaim_complete_as(&mut alice, session)?, OK);

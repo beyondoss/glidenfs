@@ -264,7 +264,7 @@ fn fh_expire_type_describes_the_handles_the_export_really_gives() -> Result<()> 
     let ext4 = crate::volume::ext4::Ext4::new()?;
     let persistent = Fixture {
         root: e.base.join("scratch"),
-        export: crate::testing::export(ext4.attach()?)?,
+        export: crate::testing::export(ext4.attach()?)?.into(),
         disk: None,
     };
     let mut q = persistent.caller(true)?;
@@ -535,7 +535,7 @@ fn unlinked_handle_expires_after_last_link() -> Result<()> {
 fn restarted(e: &Escape, name: &str) -> Result<(Fixture, Peer)> {
     let f = Fixture {
         root: e.base.join(name),
-        export: crate::testing::export(Volume::new(&e.f.root)?)?,
+        export: crate::testing::export(Volume::new(&e.f.root)?)?.into(),
         disk: None,
     };
     let p = f.caller(true)?;

@@ -109,7 +109,7 @@ fn a_failed_flush_never_commits_for_either_of_two_owners() -> Result<()> {
     fs::create_dir(&scratch)?;
     let f = Fixture {
         root: scratch,
-        export: crate::testing::export(ext4.attach()?)?,
+        export: crate::testing::export(ext4.attach()?)?.into(),
         disk: None,
     };
     let (mut a, mut b) = (Owner::new(&f)?, Owner::new(&f)?);

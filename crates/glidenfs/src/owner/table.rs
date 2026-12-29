@@ -82,7 +82,7 @@ impl Table {
             refusal::report_ends(&self.ended, &held, &self.server, cause);
         }
         if before != durable(&self.server) {
-            self.generation += 1;
+            self.generation = self.generation.saturating_add(1);
         }
         if let Reply::Flush { owner, upto } = out.reply {
             self.flushes.push((owner, upto));

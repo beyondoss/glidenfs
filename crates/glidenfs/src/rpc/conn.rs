@@ -1,0 +1,619 @@
+//! One connection, from whichever thread the event loop woke for it.
+//!
+//! Its reading side is one owned value ([`State`]): the thread that takes it
+//! is the only one that reads, authenticates and admits, so those stay in the
+//! order the requests arrive. It reads what has arrived and no more (a record
+//! still in part stays here), and before a request that may wait for the disk
+//! runs, puts the value back and arms the socket, so that the next record
+//! wakes another thread. Nothing here waits for the peer: a deadline is the
+//! loop's timer, a full socket is `EPOLLOUT`, and a wakeup is a place in the
+//! loop's queue.
+use super::{
+    Dispatched, IDLE, Job, Role, Serving,
+    dispatch::dispatch,
+    lend::{closed, push_to_owners},
+    record::{Assembler, Step},
+    served::Volume,
+    stream::{self, ReplyStream, Room, socket::Socket},
+};
+use crate::{buffers::Buffer, limits::RECORD_DEADLINE, report::report, sync::lock_io};
+use rustix::event::epoll::EventFlags;
+use std::{
+    any::Any,
+    cell::RefCell,
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+/// What a connection reads into before the bytes are a record's. Small enough
+/// to keep a few; a fragment at least this large is read straight in place.
+const INBOX: usize = 8192;
+/// How long until a connection short of buffers that others hold looks again.
+const LOOK_AGAIN: Duration = Duration::from_millis(10);
+
+thread_local! {
+    /// A thread's spare inbox: a connection holds one only while bytes it has
+    /// read wait for it.
+    static SPARE: RefCell<Option<Box<[u8; INBOX]>>> = const { RefCell::new(None) };
+}
+
+struct Inbox {
+    bytes: Box<[u8; INBOX]>,
+    at: usize,
+    end: usize,
+}
+
+impl Inbox {
+    fn new() -> Self {
+        let spare = SPARE.with(|spare| spare.borrow_mut().take());
+        Self {
+            bytes: spare.unwrap_or_else(|| Box::new([0; INBOX])),
+            at: 0,
+            end: 0,
+        }
+    }
+
+    fn unread(&self) -> &[u8] {
+        self.bytes.get(self.at..self.end).unwrap_or_default()
+    }
+
+    fn give_back(self) {
+        SPARE.with(|spare| spare.borrow_mut().replace(self.bytes));
+    }
+}
+
+/// A record that has arrived in part.
+struct Partial {
+    record: Buffer,
+    assembler: Assembler,
+    /// When all of it must have arrived.
+    by: Instant,
+    /// It waits for a large buffer: the wait is the server's own.
+    wants_large: bool,
+}
+
+/// What a read of the connection came to.
+enum Read {
+    Record(Buffer),
+    /// Nothing more has arrived.
+    Pending,
+    NoBuffer,
+}
+
+/// The reading side of a connection.
+pub(super) struct State {
+    role: Role,
+    inbox: Option<Inbox>,
+    partial: Option<Partial>,
+    /// A whole record its volume has no slot for yet.
+    held: Option<Buffer>,
+    /// When bytes last arrived: what the idle timeout counts from.
+    heard: Instant,
+    /// Why the connection is ending; it goes once nothing of it runs.
+    ending: Option<io::Result<()>>,
+    /// The earliest the timer has been asked to wake it.
+    timer: Option<Instant>,
+}
+
+struct Slot {
+    /// `None` while a thread has it, and for good once the connection ended.
+    state: Option<Box<State>>,
+    /// Something came for the connection while its state was taken.
+    woken: bool,
+    writable: bool,
+}
+
+/// The place a connection holds in its volume. Dropped after the connection's
+/// socket. The volume forgets it before the caller's permits return: the other
+/// order leaves a free permit beside a connection still counted, and a client
+/// there is room for is refused.
+pub(super) struct Member {
+    pub(super) volume: Arc<Volume>,
+    pub(super) token: u64,
+    pub(super) held: Option<Box<dyn Any + Send + Sync>>,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.volume.left(self.token);
+        drop(self.held.take());
+    }
+}
+
+pub(super) struct Conn {
+    slot: Mutex<Slot>,
+    replies: Arc<ReplyStream<Arc<Socket>>>,
+    socket: Arc<Socket>,
+    member: Member,
+}
+
+/// What the loop does with a connection after its turn.
+enum Next {
+    /// Wake it for more requests (`read`), and by `by` at the latest.
+    Arm {
+        read: bool,
+        by: Option<Instant>,
+    },
+    Run(Box<Job<Arc<Socket>>>),
+    End,
+}
+
+impl Conn {
+    pub(super) fn new(member: Member, socket: Arc<Socket>, denied: bool) -> io::Result<Arc<Self>> {
+        let replies = Arc::new(ReplyStream::new(Arc::clone(&socket)));
+        let volume = &member.volume;
+        let token = member.token;
+        let mut role = Role::new(denied);
+        let event_loop = Arc::downgrade(&volume.event_loop);
+        replies.wake().on_notify(move || {
+            if let Some(event_loop) = event_loop.upgrade() {
+                event_loop.wake(token);
+            }
+        });
+        role.bindings.back.share_wake(replies.wake());
+        push_to_owners(
+            &mut role.bindings,
+            &volume.export,
+            &replies,
+            &volume.buffers,
+        );
+        let state = State {
+            role,
+            inbox: None,
+            partial: None,
+            held: None,
+            heard: Instant::now(),
+            ending: None,
+            timer: None,
+        };
+        Ok(Arc::new(Self {
+            slot: Mutex::new(Slot {
+                state: Some(Box::new(state)),
+                woken: false,
+                writable: false,
+            }),
+            replies,
+            socket,
+            member,
+        }))
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
+    ) {
+        if let Ok(slot) = self.slot.get_mut()
+            && let Some(state) = slot.state.as_mut()
+        {
+            state.role.principal = principal;
+        }
+    }
+
+    pub(super) fn socket(&self) -> &Socket {
+        &self.socket
+    }
+
+    /// The connection was woken: by its socket (`writable`: it has room), or
+    /// by the loop's queue.
+    pub(super) fn woken(&self, writable: bool) {
+        let Some((mut state, mut writable)) = self.take(writable) else {
+            return;
+        };
+        loop {
+            let was_ending = state.ending.is_some();
+            let turn = catch_unwind(AssertUnwindSafe(|| self.turn(&mut state, writable)));
+            let next = match turn {
+                Ok(Ok(next)) => next,
+                failed => {
+                    let why = match failed {
+                        Ok(Err(e)) => Err(e),
+                        _ => {
+                            self.member.volume.fence();
+                            Ok(())
+                        }
+                    };
+                    self.end(&mut state, why);
+                    // One that cannot even end its work goes as it is.
+                    if was_ending {
+                        return self.finish(state);
+                    }
+                    writable = false;
+                    continue;
+                }
+            };
+            match next {
+                Next::Arm { read, by } => {
+                    self.schedule(&mut state, by);
+                    let Some(back) = self.put_back(state, read, false) else {
+                        return;
+                    };
+                    (state, writable) = back;
+                }
+                Next::Run(job) => {
+                    // Given up first: this thread may stay in the request
+                    // as long as its disk likes, and the next record, or a
+                    // stalled send, is another's.
+                    let stall = self.replies.expiry(self.socket.timeouts().1);
+                    let by = [stall.ok().flatten(), self.idle_by(&state)];
+                    self.schedule(&mut state, by.into_iter().flatten().min());
+                    self.put_back(state, true, true);
+                    return job.run(&self.member.volume.export);
+                }
+                Next::End => return self.finish(state),
+            }
+        }
+    }
+
+    fn take(&self, writable: bool) -> Option<(Box<State>, bool)> {
+        let mut slot = lock_io(&self.slot).ok()?;
+        let state = slot.state.take();
+        if state.is_some() {
+            // What was left for whoever came next.
+            slot.woken = false;
+        }
+        if state.is_none() {
+            slot.woken = true;
+            slot.writable |= writable;
+        }
+        let writable = state.is_some() && std::mem::take(&mut slot.writable) || writable;
+        state.map(|state| (state, writable))
+    }
+
+    /// Put the state back and arm the socket, under one lock: whoever is woken
+    /// next finds it, and arms after. The state comes back if something came
+    /// for the connection meanwhile, unless this thread has a request to run
+    /// (`runs`): then the queue hands that on too.
+    fn put_back(&self, state: Box<State>, read: bool, runs: bool) -> Option<(Box<State>, bool)> {
+        let mut slot = lock_io(&self.slot).ok()?;
+        let woken = std::mem::take(&mut slot.woken);
+        if woken && !runs {
+            return Some((state, std::mem::take(&mut slot.writable)));
+        }
+        let buffered = read && state.inbox.is_some();
+        let mut events = EventFlags::empty();
+        events.set(EventFlags::IN | EventFlags::RDHUP, read);
+        events.set(EventFlags::OUT, self.replies.stalled());
+        slot.state = Some(state);
+        #[cfg(test)]
+        if let Ok(mut hook) = self.member.volume.probe.before_arm.lock()
+            && let Some(hook) = hook.as_mut()
+        {
+            hook();
+        }
+        // With nothing to wait for it stays disarmed: a hung-up socket would
+        // otherwise wake a thread for ever.
+        if !events.is_empty()
+            && let Err(e) = self.member.volume.event_loop.arm(
+                self.socket.descriptor(),
+                self.member.token,
+                events,
+            )
+        {
+            report(format_args!("connection: cannot arm: {e}"));
+            self.socket.stop_reading();
+            self.member.volume.event_loop.wake(self.member.token);
+        }
+        // The socket says nothing of bytes already read: the queue does, for
+        // the next thread, whether or not the socket has room.
+        if buffered || woken {
+            self.member.volume.event_loop.wake(self.member.token);
+        }
+        None
+    }
+
+    fn schedule(&self, state: &mut State, by: Option<Instant>) {
+        let Some(by) = by else {
+            return;
+        };
+        // One place in the timer's queue serves until a sooner one is needed.
+        if state.timer.is_none_or(|at| by < at || at <= Instant::now()) {
+            state.timer = Some(by);
+            self.member.volume.event_loop.at(by, self.member.token);
+        }
+    }
+
+    /// When the idle timeout, or the pre-authentication deadline, is next due.
+    fn idle_by(&self, state: &State) -> Option<Instant> {
+        let idle = self.socket.timeouts().0.map(|idle| {
+            let due = state.heard + idle;
+            // One with requests running is looked at again, not ended.
+            due.max(Instant::now() + Duration::from_secs(1))
+        });
+        let preauth = self.socket.preauth_left().ok().flatten();
+        let preauth = preauth.map(|left| Instant::now() + left);
+        [idle, preauth, state.partial.as_ref().map(|p| p.by)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn end(&self, state: &mut State, why: io::Result<()>) {
+        state.held = None;
+        state.partial = None;
+        if let Some(inbox) = state.inbox.take() {
+            inbox.give_back();
+        }
+        if why.is_err() || state.ending.is_none() {
+            state.ending = Some(why);
+        }
+    }
+
+    /// What has run out of time.
+    fn expired(&self, state: &State) -> io::Result<()> {
+        self.socket.preauth_left()?;
+        self.replies.expire(self.socket.timeouts().1)?;
+        if let Some(partial) = &state.partial
+            && !partial.wants_large
+            && Instant::now() >= partial.by
+        {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, stream::Late));
+        }
+        if let Some(idle) = self.socket.timeouts().0
+            && state.heard.elapsed() >= idle
+            && state.held.is_none()
+            && self.replies.running()? == 0
+        {
+            // Bytes waiting unread are not silence.
+            if self.socket.arrived() == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    stream::Idle(idle),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn turn(&self, state: &mut State, writable: bool) -> io::Result<Next> {
+        let volume = &self.member.volume;
+        if writable {
+            self.replies.resume()?;
+        }
+        if state.ending.is_none() {
+            if volume.closing() {
+                self.end(state, Ok(()));
+            } else {
+                self.replies.failure()?;
+                self.expired(state)?;
+            }
+        }
+        let serving = Serving {
+            export: &volume.export,
+            replies: &self.replies,
+            buffers: &volume.buffers,
+            volume: Some((volume, self.member.token)),
+        };
+        if state.ending.is_none() {
+            let back = &mut state.role;
+            back.bindings
+                .back
+                .flush(&mut back.callback, &mut serving.records())?;
+        }
+        loop {
+            if state.ending.is_some() {
+                // What was admitted still finishes and is sent.
+                if self.replies.drained()? {
+                    return Ok(Next::End);
+                }
+                self.replies.expire(self.socket.timeouts().1).ok();
+                let by = self.replies.expiry(self.socket.timeouts().1)?;
+                return Ok(Next::Arm { read: false, by });
+            }
+            if volume.closing() {
+                self.end(state, Ok(()));
+                continue;
+            }
+            let record = if let Some(record) = state.held.take() {
+                record
+            } else {
+                match self.replies.room(&volume.buffers)? {
+                    Room::Free => {}
+                    Room::Full => return self.wait(state, false),
+                    Room::Starved => return self.retry(),
+                }
+                match self.read(state)? {
+                    Read::Record(record) => record,
+                    Read::Pending => return self.wait(state, true),
+                    Read::NoBuffer => return self.retry(),
+                }
+            };
+            let quiet = || -> io::Result<bool> {
+                Ok(state.inbox.is_none()
+                    && self.socket.arrived() == 0
+                    && self.replies.running()? == 0)
+            };
+            match dispatch(&serving, &mut state.role, record, quiet)? {
+                Dispatched::Done => {
+                    self.replies.failure()?;
+                    // Nothing buffered: arming looks at the socket itself, and
+                    // costs no read that finds nothing.
+                    if state.inbox.is_none() && !state.role.bindings.back.pending() {
+                        return self.wait(state, true);
+                    }
+                    let back = &mut state.role;
+                    back.bindings
+                        .back
+                        .flush(&mut back.callback, &mut serving.records())?;
+                }
+                Dispatched::Held(record) => {
+                    state.held = Some(record);
+                    return self.wait(state, false);
+                }
+                Dispatched::Run(job) => return Ok(Next::Run(job)),
+            }
+        }
+    }
+
+    fn wait(&self, state: &mut State, read: bool) -> io::Result<Next> {
+        let stall = self.replies.expiry(self.socket.timeouts().1)?;
+        let by = [stall, self.idle_by(state)].into_iter().flatten().min();
+        Ok(Next::Arm { read, by })
+    }
+
+    /// Other connections return buffers without waking this one.
+    fn retry(&self) -> io::Result<Next> {
+        Ok(Next::Arm {
+            read: false,
+            by: Some(Instant::now() + LOOK_AGAIN),
+        })
+    }
+
+    /// The next record, from what has arrived.
+    fn read(&self, state: &mut State) -> io::Result<Read> {
+        loop {
+            let partial = match &mut state.partial {
+                Some(partial) => partial,
+                None => {
+                    // A buffer is taken only for a record that is arriving.
+                    if state.inbox.is_none() && !self.receive(&mut state.inbox, &mut state.heard)? {
+                        return Ok(Read::Pending);
+                    }
+                    let unauthenticated = self.socket.preauth_left()?.is_some();
+                    let mut record = self.member.volume.buffers.take();
+                    record.0.clear();
+                    state.partial.insert(Partial {
+                        record,
+                        assembler: Assembler::new(unauthenticated),
+                        by: Instant::now() + RECORD_DEADLINE,
+                        wants_large: false,
+                    })
+                }
+            };
+            let step = if partial.wants_large {
+                Step::Large
+            } else {
+                let space = partial.assembler.space(&mut partial.record);
+                let n = if let Some(inbox) = &mut state.inbox {
+                    let unread = inbox.unread();
+                    let n = unread.len().min(space.len());
+                    if let (Some(to), Some(from)) = (space.get_mut(..n), unread.get(..n)) {
+                        to.copy_from_slice(from);
+                    }
+                    inbox.at += n;
+                    if inbox.unread().is_empty()
+                        && let Some(inbox) = state.inbox.take()
+                    {
+                        inbox.give_back();
+                    }
+                    n
+                } else if space.len() >= INBOX {
+                    match received(self.socket.read_now(space))? {
+                        Some(n) => {
+                            state.heard = Instant::now();
+                            n
+                        }
+                        None => return Ok(Read::Pending),
+                    }
+                } else if self.receive(&mut state.inbox, &mut state.heard)? {
+                    continue;
+                } else {
+                    return Ok(Read::Pending);
+                };
+                partial.assembler.filled(n, &mut partial.record)?
+            };
+            let step = match step {
+                Step::Large if partial.record.enlarge(self.replies.share()) => {
+                    partial.wants_large = false;
+                    partial.by = Instant::now() + RECORD_DEADLINE;
+                    partial.assembler.fit(&mut partial.record)?
+                }
+                Step::Large => {
+                    partial.wants_large = true;
+                    return Ok(Read::NoBuffer);
+                }
+                step => step,
+            };
+            if step == Step::Done
+                && let Some(partial) = state.partial.take()
+            {
+                return Ok(Read::Record(partial.record));
+            }
+        }
+    }
+
+    /// Fill an inbox from the socket; `false` if nothing has arrived.
+    fn receive(&self, inbox: &mut Option<Inbox>, heard: &mut Instant) -> io::Result<bool> {
+        let mut fresh = Inbox::new();
+        match received(self.socket.read_now(fresh.bytes.as_mut_slice())) {
+            Ok(Some(n)) => {
+                fresh.end = n;
+                *heard = Instant::now();
+                *inbox = Some(fresh);
+                Ok(true)
+            }
+            Ok(None) => {
+                fresh.give_back();
+                Ok(false)
+            }
+            Err(e) => {
+                fresh.give_back();
+                Err(e)
+            }
+        }
+    }
+
+    /// Whatever ended the reading, what was admitted has finished and been
+    /// sent: now the connection's bindings drop.
+    fn finish(&self, mut state: Box<State>) {
+        let volume = &self.member.volume;
+        if let Some(named) = state.role.bindings.named() {
+            closed(&volume.export, named);
+        }
+        // End the old transport before dropping its bindings can requeue
+        // an unacknowledged callback onto a surviving connection.
+        self.replies.close();
+        // A send that failed is why the connection ended, whatever the reading
+        // saw after the shutdown.
+        let why = state.ending.take().unwrap_or(Ok(()));
+        let ended = self.replies.failure().and(why);
+        #[cfg(test)]
+        if let Ok(mut said) = volume.probe.ended.lock() {
+            said.push(ended.as_ref().copied().map_err(io::Error::kind));
+        }
+        said(ended);
+        volume
+            .event_loop
+            .forget(self.socket.descriptor(), self.member.token);
+    }
+}
+
+/// `None`: nothing has arrived. An end of stream is an error.
+fn received(read: io::Result<usize>) -> io::Result<Option<usize>> {
+    match read {
+        Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+        Ok(n) => Ok(Some(n)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Report why a connection ended, unless its peer just closed it.
+fn said(ended: io::Result<()>) {
+    let Err(e) = ended else {
+        return;
+    };
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        return;
+    }
+    if e.get_ref()
+        .is_some_and(|why| why.is::<stream::Idle>() || why.is::<stream::Late>())
+    {
+        report(format_args!("{e}"));
+    } else {
+        report(format_args!("connection: {e}"));
+    }
+}
+
+/// The idle timeout a connection of this server is configured with.
+pub(crate) fn configure(socket: &Socket) -> io::Result<()> {
+    socket.configure(IDLE)
+}

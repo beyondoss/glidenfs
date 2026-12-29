@@ -2,6 +2,7 @@
 //! the batch of name changes since its mark. Held in memory: after a restart
 //! the holder asks for the handles (`find`).
 use super::Ownership;
+use crate::sync::{Held, Rank, Ranked};
 use crate::{
     core::ObjectId,
     status::{DQUOT, SERVERFAULT},
@@ -16,7 +17,7 @@ use glidenfs_kernels::ownership::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    sync::{Arc, MutexGuard, TryLockError},
 };
 
 /// One caller's hold of an owner's lock. Its entry stays while the owner has a
@@ -26,16 +27,16 @@ pub(super) struct LogOf<'a> {
     owners: &'a Ownership,
     owner: OwnerId,
     /// Some until dropped.
-    log: Option<Arc<Mutex<Made>>>,
+    log: Option<Arc<Ranked<Made>>>,
 }
 
 impl LogOf<'_> {
-    pub(super) fn lock(&self) -> Result<MutexGuard<'_, Made>> {
+    pub(super) fn lock(&self) -> Result<Held<MutexGuard<'_, Made>>> {
         lock(self.log.as_deref().ok_or(SERVERFAULT)?)
     }
 
     /// The lock if nobody has it, else None.
-    pub(super) fn try_lock(&self) -> Result<Option<MutexGuard<'_, Made>>> {
+    pub(super) fn try_lock(&self) -> Result<Option<Held<MutexGuard<'_, Made>>>> {
         match self.log.as_deref().ok_or(SERVERFAULT)?.try_lock() {
             Ok(made) => Ok(Some(made)),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -69,7 +70,11 @@ impl Drop for LogOf<'_> {
 impl Ownership {
     /// The lock of `owner`: its changes and ADOPTs run one after another.
     pub(super) fn log_of(&self, owner: OwnerId) -> Result<LogOf<'_>> {
-        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+        let log = Arc::clone(
+            lock(&self.applying)?
+                .entry(owner)
+                .or_insert_with(Made::lockable),
+        );
         Ok(LogOf {
             owners: self,
             owner,
@@ -83,6 +88,7 @@ impl Ownership {
 const ID_BYTES: u64 = 96;
 
 /// The ids of every log together: at most a window of creates each.
+#[allow(clippy::disallowed_macros, reason = "the compiler evaluates it")]
 const _: () = assert!(MAX_LOGS as u64 * WINDOW * ID_BYTES <= 96 << 20);
 
 /// An open, or the locks of a lock-owner under one, as ADOPT named them under
@@ -111,6 +117,11 @@ pub(crate) struct Made {
 }
 
 impl Made {
+    /// An owner's log with nothing in it, behind its lock.
+    pub(crate) fn lockable() -> Arc<Ranked<Self>> {
+        Arc::new(Ranked::new(Rank::OwnerLog, Self::default()))
+    }
+
     /// Whether any of a page is new. What was handed over under a grant that
     /// has gone is forgotten: State bounds what is left.
     pub(crate) fn hand_over(&mut self, page: &[Handed], live: &[GrantId]) -> bool {

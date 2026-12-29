@@ -199,12 +199,10 @@ impl Records {
 
     fn id(owner: &[u8], verifier: u64) -> Result<Id, NotWritten> {
         let mut id = [0; 32];
-        let (name, stamp) = id.split_at_mut(OWNER_BYTES);
-        if owner.len() != name.len() {
-            return Err(NotWritten::Uncertain);
-        }
-        name.copy_from_slice(owner);
-        stamp.copy_from_slice(&verifier.to_be_bytes());
+        let parts = id.split_at_mut_checked(OWNER_BYTES);
+        let (name, stamp) = parts.ok_or(NotWritten::Uncertain)?;
+        crate::xdr::copy(name, owner).ok_or(NotWritten::Uncertain)?;
+        crate::xdr::copy(stamp, &verifier.to_be_bytes()).ok_or(NotWritten::Uncertain)?;
         Ok(id)
     }
 

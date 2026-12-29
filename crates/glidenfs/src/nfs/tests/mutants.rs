@@ -45,7 +45,7 @@ const NOT_BLOCKED: Duration = Duration::from_secs(2);
 fn an_ordinary_request_without_a_courtesy_client_does_not_hold_the_recovery_book() -> Result<()> {
     let mut volume = Fixture::new()?;
     let scratch = volume.root.clone();
-    volume.export.recover_from(&scratch)?;
+    volume.export_mut()?.recover_from(&scratch)?;
     let f = Arc::new(volume);
     fs::write(f.root.join("a"), b"a")?;
     fs::write(f.root.join("b"), b"b")?;
@@ -300,7 +300,7 @@ fn setattr_times_and_mode_on_a_device_node_are_applied() -> Result<()> {
 fn replacing_a_stateless_record_takes_nothing_from_another_client() -> Result<()> {
     let mut f = Fixture::new()?;
     let scratch = f.root.clone();
-    f.export.recover_from(&scratch)?;
+    f.export_mut()?.recover_from(&scratch)?;
     fs::write(f.root.join("a"), b"a")?;
     let (mut alice, mut bob) = (who("alice"), who("bob"));
     let (stateless, session) = f.confirmed_as(&mut alice, b"owner")?;

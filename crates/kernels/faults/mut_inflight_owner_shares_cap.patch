@@ -1,0 +1,13 @@
+verus: refused
+tests: an_ownership_call_runs_however_full_the_volume_is
+--- a/crates/kernels/src/inflight.rs
++++ b/crates/kernels/src/inflight.rs
+@@ -108,7 +108,7 @@
+         r.1 == Verdict::Run ==> r.0 == (Held { owners: (h.owners + 1) as u32, ..h }),
+         r.1 != Verdict::Run ==> r.0 == h,
+ {
+-    if h.owners < caps.owners {
++    if h.owners < caps.owners && h.requests < caps.requests {
+         (Held { owners: h.owners + 1, ..h }, Verdict::Run)
+     } else {
+         (h, Verdict::Hold)

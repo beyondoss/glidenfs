@@ -132,10 +132,8 @@ impl Fixture {
 
     /// How many opens and locks another than `client` would see.
     fn held(&self) -> usize {
-        self.export
-            .core
-            .held_by_others(crate::ids::ClientId(0))
-            .len()
+        let held = self.export.core.held_by_others(crate::ids::ClientId(0));
+        held.map_or(usize::MAX, |held| held.len())
     }
 
     /// The same session over a new connection, after HELLO.

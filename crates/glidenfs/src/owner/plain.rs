@@ -1,6 +1,7 @@
 //! Plain requests: what each has its hands on while it runs, and whether a
 //! grant is in its way.
 use super::*;
+use crate::sync::Held;
 
 /// What one running request has its hands on.
 pub(super) struct Claim {
@@ -72,7 +73,7 @@ impl Table {
         let claims = touched.chain(unnamed).chain(moved).chain(taking);
         for (node, folder, renames, takes) in claims {
             let id = self.next_running;
-            self.next_running += 1;
+            self.next_running = self.next_running.saturating_add(1);
             let claim = Claim {
                 node: node.clone(),
                 moves: server::moves_below(folder),
@@ -122,7 +123,7 @@ struct Asked {
 /// What a plain request holds while it runs.
 pub(crate) enum Pass<'a> {
     /// No owner yet: the request is waited for at the first HELLO.
-    Unwatched(#[allow(dead_code, reason = "held until dropped")] RwLockReadGuard<'a, ()>),
+    Unwatched(#[allow(dead_code, reason = "held until dropped")] Held<RwLockReadGuard<'a, ()>>),
     Watched(Running<'a>),
 }
 
@@ -145,7 +146,7 @@ impl Drop for Running<'_> {
         {
             for id in &self.ids {
                 if table.running.remove(id).is_some_and(|claim| claim.renames) {
-                    table.moved += 1;
+                    table.moved = table.moved.saturating_add(1);
                 }
             }
         }

@@ -171,7 +171,7 @@ impl Attributes {
 fn set_bits(mut bits: u128) -> impl Iterator<Item = u32> {
     std::iter::from_fn(move || {
         let bit = (bits != 0).then(|| bits.trailing_zeros())?;
-        bits &= bits - 1;
+        bits &= bits.wrapping_sub(1);
         Some(bit)
     })
 }
