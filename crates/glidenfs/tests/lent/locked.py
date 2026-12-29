@@ -374,9 +374,14 @@ def withheld(mine, theirs, root):
     the other sandbox waits, and never reads old bytes."""
     a = os.open(mine, os.O_RDWR)
     pages = mmap.mmap(a, 0)
+    # The relay keeps the change that carries these bytes from the server, so
+    # the write is not answered for as long as `stalled` is there.
+    beside = os.path.dirname(root)  # of the mount: where the relay looks
+    stall, stalled = (os.path.join(beside, name) for name in ("stall-apply", "stalled"))
+    with open(stall + ".new", "w") as file:
+        file.write("mapped")
+    os.rename(stall + ".new", stall)
     pages[10:16] = b"mapped"
-    # Over the mount: its folder is not to be had, so no writeback starts.
-    subprocess.run(["mount", "-t", "tmpfs", "none", root], check=True)
     read = "import os,sys; os.write(1, os.pread(os.open(sys.argv[1], 0), 6, 10))"
     reader = subprocess.Popen(["python3", "-I", "-c", read, theirs], stdout=subprocess.PIPE)
     wrong = []
@@ -386,7 +391,11 @@ def withheld(mine, theirs, root):
     except subprocess.TimeoutExpired:
         pass
     finally:
-        subprocess.run(["umount", root], check=True)
+        if not os.path.exists(stalled):
+            wrong.append("the write was never held: nothing was tested")
+        for name in (stall, stalled):
+            if os.path.exists(name):
+                os.remove(name)
     if not wrong:
         same(wrong, "the other sandbox", reader.communicate(timeout=60)[0], b"mapped")
     told(wrong)

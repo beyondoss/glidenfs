@@ -629,6 +629,7 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let deaf = cut.with_file_name("deaf");
     let mute = cut.with_file_name("mute");
     let (stall, stalled) = (cut.with_file_name("stall"), cut.with_file_name("stalled"));
+    let stall_apply = cut.with_file_name("stall-apply");
     let lose = cut.with_file_name("lose");
     let late = cut.with_file_name("late-asks");
     let out = Arc::new(AtomicBool::new(false));
@@ -688,6 +689,14 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
         // it while `stalled` is there.
         let named = |names: Vec<u8>| names.split(|b| *b == b'\n').all(|n| asked_for(&chunk, n));
         if fs::read(&stall).is_ok_and(named) && fs::rename(&stall, &stalled).is_ok() {
+            kept_while(Arc::clone(&to), stalled.clone(), chunk);
+            continue;
+        }
+        // The change `stall-apply` names, likewise: it alone is kept from the
+        // server, and what is sent behind it goes on.
+        if fs::read(&stall_apply).is_ok_and(|naming| applies(&chunk, &naming))
+            && fs::rename(&stall_apply, &stalled).is_ok()
+        {
             kept_while(Arc::clone(&to), stalled.clone(), chunk);
             continue;
         }
