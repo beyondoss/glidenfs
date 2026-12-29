@@ -15,6 +15,12 @@ pub fn set_fixture_lease_seconds(seconds: u32) {
     FIXTURE_LEASE.store(seconds, std::sync::atomic::Ordering::Release);
 }
 
+/// The lease a client is told (lease_time, RFC 8881 §5.8.1.11): the one in
+/// force.
+pub(crate) fn told_seconds() -> u32 {
+    u32::try_from(lease().as_secs()).unwrap_or(LEASE_SECONDS)
+}
+
 /// The lease as State's clock counts it: whole seconds, one more than the
 /// client was told, so that none lapses early.
 pub(crate) fn lease_units() -> u64 {
