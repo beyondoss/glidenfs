@@ -85,6 +85,13 @@ pub(super) struct Control {
 }
 
 impl Control {
+    /// Forget the clients that have gone. Only between turns: until the next
+    /// call, `read` knows a client by its place in `descriptors`, so a client
+    /// lost meanwhile keeps its place.
+    pub(super) fn reap(&mut self) {
+        self.clients.retain(|c| !c.gone);
+    }
+
     /// What to wait on: the listener, then every client.
     pub(super) fn descriptors(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
         std::iter::once(self.listener.as_fd()).chain(self.clients.iter().map(|c| c.stream.as_fd()))
@@ -117,21 +124,20 @@ impl Control {
 
     /// Say `said` to every client.
     pub(super) fn say(&mut self, said: &Said) {
-        self.clients.retain_mut(|c| {
-            let took = tell(&mut c.stream, said);
+        for client in self.clients.iter_mut().filter(|c| !c.gone) {
             // Not silently: a launcher dropped hears no STOPPED or DOWN.
-            if let Err(e) = &took {
+            if let Err(e) = tell(&mut client.stream, said) {
                 report(format_args!("control: a client that took no line was dropped: {e}"));
+                client.gone = true;
             }
-            took.is_ok()
-        });
+        }
     }
 
     /// One read of client `at`, which poll said has something: its commands,
     /// each with the descriptors sent with it. A client that says no command,
     /// or has gone, is dropped.
     pub(super) fn read(&mut self, at: usize) -> Vec<(Line, Vec<OwnedFd>)> {
-        let Some(client) = self.clients.get_mut(at) else {
+        let Some(client) = self.clients.get_mut(at).filter(|c| !c.gone) else {
             return Vec::new();
         };
         let mut lines = Vec::new();
@@ -143,8 +149,6 @@ impl Control {
                 client.gone = true;
             }
         }
-        // Keeps the order: an earlier client's number does not change.
-        self.clients.retain(|c| !c.gone);
         lines
     }
 }
@@ -201,6 +205,7 @@ mod tests {
         let said = Said::Held((std::net::Ipv4Addr::LOCALHOST.into(), 2049), true);
         for _ in 0..100_000 {
             control.say(&said);
+            control.reap();
             if control.clients.is_empty() {
                 break;
             }
@@ -210,6 +215,45 @@ mod tests {
         assert!(control.clients.is_empty(), "it was waited for");
         let said = crate::report::reports_since(before);
         assert!(said.iter().any(|l| l.contains("was dropped")), "{said:?}");
+        Ok(())
+    }
+
+    /// ARCHITECTURE, control socket: losing a client between the poll and the
+    /// read leaves the others where the poll saw them. A read of another
+    /// client would block the control thread for good. A unit test: the loss
+    /// has to fall between two calls of one turn.
+    #[test]
+    fn a_client_lost_after_the_poll_moves_no_other() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("gnfs-control-lost-{}", std::process::id()));
+        let mut control = bind(&path)?.listen()?;
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let (stream, peer) = UnixStream::pair()?;
+            stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+            control.clients.push(Client {
+                stream,
+                commands: Commands::longest(LINE_MAX),
+                fds: Vec::new(),
+                gone: false,
+            });
+            peers.push(peer);
+        }
+        // The first has gone, the second has said something, the third nothing.
+        drop(peers.remove(0));
+        peers
+            .first_mut()
+            .ok_or_else(|| io::Error::other("no second client"))?
+            .write_all(b"STOP 127.0.0.1 2049\n")?;
+        control.say(&Said::Held(
+            (std::net::Ipv4Addr::LOCALHOST.into(), 2049),
+            true,
+        ));
+        let lines = control.read(1);
+        #[allow(clippy::disallowed_methods, reason = "the test's own socket")]
+        std::fs::remove_file(&path)?;
+        assert!(matches!(lines.as_slice(), [(Line::Stop(_), _)]));
+        control.reap();
+        assert_eq!(control.clients.len(), 2);
         Ok(())
     }
 }
