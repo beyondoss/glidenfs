@@ -87,6 +87,7 @@ pub(crate) fn invalid(what: &'static str) -> std::io::Error {
 }
 
 mod descriptors;
+mod dirty;
 mod handover;
 mod identity;
 mod nfs;

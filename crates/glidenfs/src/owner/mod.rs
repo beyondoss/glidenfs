@@ -255,6 +255,8 @@ impl Ownership {
             }
         }
         let kept_room = promised(&server.grants, &server.rooms, None);
+        // What an earlier instance left is taken as it is, past the pool too.
+        account.owner_logs(server.logs.len());
         let table = Table {
             server,
             generation: 0,
@@ -279,7 +281,7 @@ impl Ownership {
             owed: HashSet::new(),
             touched: HashMap::new(),
             kept: Kept::default(),
-            indexes: Indexes::default(),
+            indexes: Indexes::charged(Arc::clone(&account)),
             flushes: Vec::new(),
             marks: HashMap::new(),
             sleepers: HashMap::new(),

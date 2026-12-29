@@ -207,3 +207,6 @@ mut_tenancy_waits_for_the_disk
 mut_window_takes_private_id
 mut_window_reads_one_past
 mut_window_over_overflow_id
+mut_dirty_never_bounded
+mut_dirty_holds_a_small_writer
+mut_inflight_short_takes_all

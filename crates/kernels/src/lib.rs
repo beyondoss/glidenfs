@@ -18,6 +18,7 @@ pub mod claim;
 pub mod commit;
 pub mod courtesy;
 pub mod descriptors;
+pub mod dirty;
 pub mod grace;
 pub mod handle;
 pub mod identity;

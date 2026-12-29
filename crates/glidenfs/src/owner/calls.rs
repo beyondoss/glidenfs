@@ -292,6 +292,14 @@ impl Ownership {
             let mut table = lock(&self.table)?;
             let moving = table.moving();
             table.step(Event::Tick, now);
+            // The log this grant would make is paid for first: without room
+            // the holder carries on with plain NFS.
+            let logs = &table.server.logs;
+            if !logs.iter().any(|log| log.owner == caller.owner)
+                && !self.account.owner_logs(logs.len().saturating_add(1))
+            {
+                return Ok(None);
+            }
             let busy = self.busy(&table, caller.client)?;
             let taking = self.taking(&table);
             let event = Event::Grant {

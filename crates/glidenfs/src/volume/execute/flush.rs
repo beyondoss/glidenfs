@@ -111,6 +111,23 @@ impl Volume {
 }
 
 impl Volume {
+    /// Write out the pages of the files `witnesses` speak for and wait for
+    /// them. Metadata and the device's cache are left to their flush, which
+    /// hears nothing of an error seen here: the export fails as a flush does.
+    pub(crate) fn write_out(&self, witnesses: &[Arc<data::Descriptor>]) {
+        let mut result = Ok(());
+        for witness in witnesses {
+            result = result.and(glidenfs_writeout::start(&***witness));
+        }
+        for witness in witnesses {
+            result = result.and(glidenfs_writeout::wait(&***witness));
+        }
+        if result.is_err() {
+            // What it answers is the COMPOUND's to say at its next operation.
+            drop(self.writeback.finish(result));
+        }
+    }
+
     /// Flush what the witnesses still speak for, then the filesystem: what
     /// an earlier process of this export left in the page cache is on disk
     /// too. All workers have joined.

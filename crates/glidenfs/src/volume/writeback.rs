@@ -89,6 +89,9 @@ impl Files<'_> {
         };
         let view = self.view(file)?;
         let storage_error = |status| commit_error(status, self.core.fenced());
+        // What the flush will cover, of the volume's unwritten bytes.
+        let unwritten = self.volume.account().unwritten();
+        let seen = unwritten.seen(file);
         // COMMIT has no open stateid: its access check comes before the flush
         // takes anything, so a refusal leaves the pending errors observable.
         if let Some(errno) = self.volume.commit_fault.take()? {
@@ -107,6 +110,7 @@ impl Files<'_> {
             self.volume.execute(&who, work, &mut request)
         })
         .map_err(storage_error)?;
+        unwritten.flushed(file, seen);
         //= rfc8881.txt#section-18.3.2
         //# struct COMMIT4resok {
         //#     verifier4 writeverf;
@@ -139,6 +143,8 @@ impl Files<'_> {
             at: args.at,
             count: 0,
         };
+        let unwritten = self.volume.account().unwritten();
+        let seen = unwritten.seen(file);
         let Res::Written { committed } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
@@ -148,8 +154,16 @@ impl Files<'_> {
             return Err(SERVERFAULT);
         };
         let committed = match committed {
-            Stable::Unstable => 0,
-            Stable::FileSync => 2,
+            Stable::Unstable => {
+                unwritten.wrote(file, count);
+                crate::dirty::hold_back(self.volume, self.core, self.owners);
+                0
+            }
+            // The flush covered what was written before it.
+            Stable::FileSync => {
+                unwritten.flushed(file, seen);
+                2
+            }
         };
         // discard: TryFromIntError carries no information; the size is the caller's
         let count = u32::try_from(count).map_err(|_| crate::xdr::BAD_XDR)?;

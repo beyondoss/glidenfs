@@ -30,6 +30,8 @@ pub(crate) enum Rank {
     OwnersGate,
     /// One owner's log (a value of `Ownership::applying`).
     OwnerLog,
+    /// A volume's write-out of its own pages (`dirty.rs`).
+    WriteOut,
     /// The map `Ownership::applying`.
     OwnerApplying,
     /// `Ownership::store`.

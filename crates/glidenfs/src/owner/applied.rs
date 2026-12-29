@@ -87,7 +87,14 @@ impl Ownership {
 /// in a table no emptier than 7 in 16.
 const ID_BYTES: u64 = 96;
 
-/// The ids of every log together: at most a window of creates each.
+/// What one owner's log takes of the machine's memory: a window of ids.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a constant of 24 KiB, evaluated by the compiler"
+)]
+pub(crate) const LOG_BYTES: usize = (WINDOW * ID_BYTES) as usize;
+
+/// The ids of one volume's logs together: at most a window of creates each.
 #[allow(clippy::disallowed_macros, reason = "the compiler evaluates it")]
 const _: () = assert!(MAX_LOGS as u64 * WINDOW * ID_BYTES <= 96 << 20);
 

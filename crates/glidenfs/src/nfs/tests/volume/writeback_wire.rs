@@ -368,3 +368,45 @@ fn wb_commit_of_what_is_no_regular_file_names_its_type() -> Result<()> {
     }
     Ok(())
 }
+
+// RFC 8881 §18.32.3: "If stable is UNSTABLE4, the server is free to commit any
+// part of the data and the metadata to stable storage, including all or none".
+// The server holds a writer back by writing its pages out itself, so what it
+// answers does not change. COMMIT (§18.3.3) and FILE_SYNC4 (§18.32.3) leave
+// nothing of the file unwritten. Audit row of onep/limits/bounds.md: dirty
+// pages.
+#[test]
+fn a_volume_past_its_share_writes_out_and_a_small_writer_does_not_wait() -> Result<()> {
+    const CHUNK: u64 = 4 << 10;
+    let mut f = Fixture::new()?;
+    fs::write(f.root.join("item"), b"")?;
+    let mut a = f.caller(true)?;
+    let open = open_fh(ACCESS_BOTH, 0, b"writer")?;
+    let open = f.at(&mut a, Place::Child(b"item"), &open)?.stateid()?;
+    let data = vec![7; 4 << 10];
+    let mut send = |f: &mut Fixture, at: u64, stable: u32| -> Result<()> {
+        let request = write(open, at * CHUNK, stable, &data)?;
+        assert_eq!(f.on(&mut a, b"item", &request)?.status, 0, "WRITE {at}");
+        Ok(())
+    };
+    let counts = |f: &Fixture| f.export.volume.account().unwritten().counts();
+    // Every other volume of the machine is full of unwritten pages.
+    f.export.volume.account().unwritten().others_hold(1 << 40);
+    for at in 0..1024 {
+        send(&mut f, at, UNSTABLE)?;
+    }
+    assert_eq!(
+        counts(&f),
+        (1024 * CHUNK, 0),
+        "up to the floor nothing waits"
+    );
+    send(&mut f, 1024, UNSTABLE)?;
+    assert_eq!(counts(&f), (0, 1), "past it the volume writes out its own");
+    send(&mut f, 1025, UNSTABLE)?;
+    send(&mut f, 1026, FILE_SYNC)?;
+    assert_eq!(counts(&f), (0, 1), "a stable write covers what was before");
+    send(&mut f, 1027, UNSTABLE)?;
+    assert_eq!(f.on(&mut a, b"item", &commit())?.status, 0, "COMMIT");
+    assert_eq!(counts(&f), (0, 1), "COMMIT leaves nothing counted");
+    Ok(())
+}

@@ -728,7 +728,7 @@ another needs (`glidenfs/src/account.rs`; the decision is
 
 | Pool | Size | A volume's floor | What draws on it |
 | --- | --- | --- | --- |
-| State memory | `--memory MIB`, else a quarter of the machine's | 512 KiB, and 1 MiB for its record of removed names | clients, sessions and their replay bytes, stateids, ranges, handles |
+| State memory | `--memory MIB`, else a quarter of the machine's | 512 KiB, and 1 MiB for its record of removed names | clients, sessions and their replay bytes, stateids, ranges, handles; with `--owners`, each owner's log (24 KiB) and the indexes of lent folders (21 bytes an inode) |
 | Descriptors | what the descriptor plan leaves for objects | 11 for itself and 1 for an owner's write, 16 handles and 8 more, 4 data | pins, opens' data descriptors, owners' files |
 | Buffers | half of `--memory` | 2 MiB | request and reply buffers |
 
@@ -740,18 +740,38 @@ DESTROY_SESSION and expiry go on. Refusals are counted
 `process_buffers_refused`). The pools bound what they count and no more: small
 buffers are never refused, one operation can add up to 256 KiB past what was
 drawn, a LOCKU that splits a range is not gated, and a State resumed at a
-restart is taken as it is. The ids owners' logs keep for what they made add at
-most 96 MiB a volume and are not pooled (see *The server's side of giving
-back*). The server turns transparent huge pages off for itself.
+restart is taken as it is, as are owners' logs read from disk. With no room for
+another log a GRANT is refused and the holder carries on with plain NFS; an
+index with no room is given up, and its grant is taken back for any file. The
+server turns transparent huge pages off for itself.
 
-A write that is not synced starts its 8 MiB window's writeback once it reaches
-the window's end. Without that a fast writer fills the server's memory with dirty
-pages, and Linux 6.12's multi-generational LRU kills it at `memory.max` without
-writing them out, as it does a plain `dd` in a cgroup of the same size. Writes
-that stay inside a window start nothing: a client that writes small pieces all
-over a large file, faster than the kernel's periodic writeback and without a
-COMMIT, can still get the server killed there, with every volume. It restarts
-and the clients send those writes again.
+#### Unwritten pages
+
+One page cache serves every volume, and a cgroup full of unwritten pages is
+killed by Linux 6.12's multi-generational LRU without writing them out. So the
+server counts, per volume and in all, the bytes written and not yet flushed
+([`dirty.rs`](crates/glidenfs/src/dirty.rs); unstable WRITEs and owners'
+writes, by file). COMMIT, a FILE_SYNC4 write and an owner's sync take a file's
+bytes off the count.
+
+A write that takes its volume past its share is answered only after the volume
+has written out its own files (`sync_file_range` on each witness and owner's
+file) and they have all arrived. It never waits for another volume's. The
+decision is [`glidenfs_kernels::dirty`](crates/kernels/src/dirty.rs) (Verus):
+
+| All volumes together hold | A volume's share |
+| --- | --- |
+| up to half of `--memory` | 256 MiB |
+| more | 4 MiB |
+
+A volume within 4 MiB never waits (so small writers get through), nor does a
+COMMIT. A volume counted as having written more than 1,024 files writes out
+too. A write-out that fails fences the volume as a failed flush does. A write
+that is not synced also starts its 8 MiB window's write-out once it reaches the
+window's end, so that a fast writer's disk stays busy before the limit.
+
+The launcher gives the server's cgroup `memory.high` below `memory.max`
+([README](README.md)): reclaim then slows the server before anything is killed.
 
 ### Who reads a connection
 
@@ -775,6 +795,10 @@ threads that serve that set, and one timer thread.
   A parked thread goes after half a second unchosen, the waiting one after a second
   without an event, and the last idle one stays. At most
   `MAX_THREADS` = 4,096, of which requests may hold all but `RESERVED_THREADS` = 64.
+  Once requests hold half of those, a volume starts no request past 4 of its own
+  ([`inflight::short`](crates/kernels/src/inflight.rs)), so volumes whose disks
+  answer nothing leave threads to the others: it takes about 500 of them,
+  not 64, to take every thread.
 * A request that may block is run after the reading side is given back and the socket
   armed, so the next record is another thread's.
 * A panic in a request, or anywhere in a connection's turn or in accepting
@@ -1373,6 +1397,7 @@ and unwind. A new lock is added here and to `Rank`.
 | `Accept` | a listener's accept callback ([`rpc/event.rs`](crates/glidenfs/src/rpc/event.rs)) | taking a connection in |
 | `OwnersGate` | `Ownership::gate` ([`owner/mod.rs`](crates/glidenfs/src/owner/mod.rs)) | a whole plain request while no owner has come |
 | `OwnerLog` | one owner's log, a value of `Ownership::applying` | the owner's changes, run through the volume and State |
+| `WriteOut` | a volume's write-out of its own pages ([`dirty.rs`](crates/glidenfs/src/dirty.rs)) | the files' `sync_file_range`, listing them from State and the ownership table |
 | `OwnerApplying` | the map `Ownership::applying` | finding or dropping a log |
 | `OwnerStore` | `Ownership::store` | writing the table and marks |
 | `OwnerView` | the grants as plain requests see them ([`owner/looks.rs`](crates/glidenfs/src/owner/looks.rs)) | deciding a grant |

@@ -1,0 +1,13 @@
+verus: refused
+tests: a_volume_waits_for_its_own_pages_only_past_its_share
+--- a/crates/kernels/src/dirty.rs
++++ b/crates/kernels/src/dirty.rs
+@@ -40,7 +40,7 @@
+         held <= FLOOR && files <= MOST_FILES ==> !wait,
+ {
+     let share = if total <= pool { CEILING } else { FLOOR };
+-    held > share || files > MOST_FILES
++    total > pool && files > MOST_FILES
+ }
+ 
+ /// Liveness of the wait: it is for the volume's own files alone. Once those

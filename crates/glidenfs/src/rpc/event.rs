@@ -238,6 +238,12 @@ impl Loop {
         self.requests.load(Ordering::Relaxed) >= MAX_THREADS - RESERVED_THREADS
     }
 
+    /// Whether requests hold so many threads that each volume starts few.
+    pub(super) fn short(&self) -> bool {
+        let taken = self.requests.load(Ordering::Relaxed);
+        glidenfs_kernels::inflight::short(taken, MAX_THREADS - RESERVED_THREADS)
+    }
+
     pub(super) fn took(&self) {
         self.requests.fetch_add(1, Ordering::Relaxed);
     }

@@ -1,0 +1,13 @@
+verus: refused
+tests: a_volume_waits_for_its_own_pages_only_past_its_share
+--- a/crates/kernels/src/dirty.rs
++++ b/crates/kernels/src/dirty.rs
+@@ -39,7 +39,7 @@
+         // Liveness: a small writer is answered, whatever every other holds.
+         held <= FLOOR && files <= MOST_FILES ==> !wait,
+ {
+-    let share = if total <= pool { CEILING } else { FLOOR };
++    let share = if total <= pool { CEILING } else { 0 };
+     held > share || files > MOST_FILES
+ }
+ 

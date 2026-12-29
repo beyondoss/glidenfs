@@ -1,0 +1,12 @@
+server: account::tests::a_drawn_out_machine_refuses_each_kind_of_charge
+--- a/crates/glidenfs/src/account.rs
++++ b/crates/glidenfs/src/account.rs
+@@ -222,7 +222,7 @@
+         if !ok {
+             self.refused(holding.of, used);
+         }
+-        ok
++        ok || used > 0
+     }
+ 
+     /// What State may add, holding `footprint` bytes and `handles` handles.

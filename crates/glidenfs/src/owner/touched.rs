@@ -87,7 +87,7 @@ struct Held {
 
 /// A held file nothing but the table refers to, as it was found.
 pub(super) struct Idle {
-    id: ObjectId,
+    pub(super) id: ObjectId,
     at: u64,
     pub(super) file: Arc<Written>,
 }
@@ -109,8 +109,11 @@ impl Touched {
         self.0.len() >= HELD
     }
 
-    pub(super) fn files(&self) -> Vec<Arc<Written>> {
-        self.0.values().map(|held| Arc::clone(&held.file)).collect()
+    pub(super) fn files(&self) -> Vec<(ObjectId, Arc<Written>)> {
+        self.0
+            .iter()
+            .map(|(id, held)| (*id, Arc::clone(&held.file)))
+            .collect()
     }
 
     /// The files no write and no sync is using.

@@ -49,7 +49,8 @@ chown -R 4294967294:4294967294 $ROOT/private
 Copy `glidenfs` from `target/release` to `/usr/local/bin`. Start the server, then add the volume. `SERVER_IP` is the address clients dial, `CLIENT_IP` the one client allowed in, and `268435456` the first of a free range of host ids.
 
 ```sh
-sudo systemd-run --unit=gnfs -p TimeoutStopSec=90 /usr/local/bin/glidenfs \
+sudo systemd-run --unit=gnfs -p TimeoutStopSec=90 \
+  -p MemoryHigh=75% -p MemoryMax=85% /usr/local/bin/glidenfs \
   --control /run/glidenfs.sock --ids 268435456 --recovery --attested
 sudo glidenfs add --control /run/glidenfs.sock --ids 268435456 SERVER_IP 2049 /srv/volumes/a CLIENT_IP
 ```
