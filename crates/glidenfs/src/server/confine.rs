@@ -17,6 +17,7 @@ use rustix::thread::{
 };
 use seccompiler::sock_filter;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 
 /// `CAP_*` numbers end below this; the kernel answers EINVAL past its last.
 const CAPABILITY_BITS: u32 = 64;
@@ -95,6 +96,9 @@ const KEPT_OF_HOST: [&str; 2] = ["/sys/dev/block", "/proc/fs/ext4"];
 /// nothing is looked up by a path of the host after this but what
 /// [`KEPT_OF_HOST`] names, read-only.
 pub(super) fn isolate() -> io::Result<()> {
+    // A client applies its own umask; the server's would strip bits from what
+    // a caller makes, and close the directories below to the ids it acts as.
+    rustix::process::umask(rustix::fs::Mode::empty());
     unshare(CloneFlags::CLONE_NEWNS)?;
     mount_change(
         "/",
@@ -121,10 +125,13 @@ pub(super) fn isolate() -> io::Result<()> {
     Ok(())
 }
 
-/// `path` and what is above it, under the empty root.
+/// `path` and what is above it, under the empty root, for any id to pass.
 fn make_directory(path: &std::path::Path) -> io::Result<()> {
     #[allow(clippy::disallowed_methods, reason = "the server's own empty root")]
-    std::fs::create_dir_all(path)
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(path)
 }
 
 /// Drop this thread, and every one made from it, to what serving needs, with
@@ -134,9 +141,6 @@ pub(super) fn confine(window: Window) -> io::Result<()> {
     set_thread_res_gid(Gid::ROOT, Gid::ROOT, Gid::ROOT)?;
     set_thread_res_uid(Uid::ROOT, Uid::ROOT, Uid::ROOT)?;
     act_as_owners(window)?;
-    // A client applies its own umask; the server's would strip bits from what
-    // a caller makes.
-    rustix::process::umask(rustix::fs::Mode::empty());
     drop_capabilities()?;
     set_no_new_privs(true)?;
     seccompiler::apply_filter(&filter()?).map_err(io::Error::other)
