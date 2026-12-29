@@ -3,6 +3,7 @@
 //! other side: the ones it did give stay good whatever the names do.
 use super::namespace::{named, raw};
 use super::*;
+use glidenfs_kernels::identity::Window;
 use crate::identity::act_as_owners;
 use crate::status::{BADHANDLE, STALE};
 use crate::volume::ext4::Ext4;
@@ -203,20 +204,23 @@ fn a_bare_handle_never_opens_a_file_outside_the_exports_ids() -> Result<()> {
         assert!(status.success(), "child: {status}");
         return Ok(());
     }
+    // Confined with no idmapped mount: the volume's ids are these host ids.
+    const BASE: u32 = 1 << 30;
+    let window = Window::new(BASE, 1 << 16).ok_or(BAD_XDR)?;
     let f = Fixture::new()?;
     let (inside, private) = (f.root.join("a"), f.root.join("key"));
     fs::write(&inside, b"")?;
     fs::write(&private, b"")?;
-    // Starts the open helper while this process is not yet confined.
-    let warm = f.root.join("warm");
-    fs::write(&warm, b"")?;
-    let warm = named_by_the_disk(&warm)?;
-    let owner = glidenfs_kernels::identity::PRIVATE;
-    std::os::unix::fs::chown(&private, Some(owner), Some(owner))?;
+    for (path, owner) in [
+        (&f.root, BASE),
+        (&inside, BASE),
+        (&private, window.private_host()),
+    ] {
+        std::os::unix::fs::chown(path, Some(owner), Some(owner))?;
+    }
     let (inside, private) = (named_by_the_disk(&inside)?, named_by_the_disk(&private)?);
     let mut p = f.caller(true)?;
-    assert_eq!(status(&f, &mut p, &warm)?, 0, "the helper");
-    act_as_owners(1 << 16)?;
+    act_as_owners(window)?;
     // Not this thread: the main one may not switch.
     std::thread::scope(|scope| {
         scope

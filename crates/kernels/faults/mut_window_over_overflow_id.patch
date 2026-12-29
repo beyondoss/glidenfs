@@ -1,0 +1,13 @@
+verus: refused
+tests: the_window_holds_no_id_but_its_own
+--- a/crates/kernels/src/identity.rs
++++ b/crates/kernels/src/identity.rs
+@@ -350,7 +350,7 @@
+             r is Some <==> window_fits(base as int, count as int),
+             r matches Some(w) ==> w.start() == base && w.len() == count,
+     {
+-        if base > NOBODY && count >= 1 && base < PRIVATE && count < PRIVATE - base {
++        if count >= 1 && base < PRIVATE && count < PRIVATE - base {
+             Some(Window { base, count })
+         } else {
+             None

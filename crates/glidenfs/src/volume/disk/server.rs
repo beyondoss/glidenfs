@@ -1,6 +1,7 @@
 //! What the server opens and does for itself. No request's user is asked.
 use super::*;
 use crate::status::ACCESS;
+use name_to_handle_at::{FileHandle, open_by_handle_at};
 use rustix::fs::RenameFlags;
 use std::cell::Cell;
 
@@ -165,4 +166,23 @@ pub(in crate::volume) fn attribute(
 /// checked first.
 pub(in crate::volume) fn open_allowed(who: &AsServer, pin: &File, access: u32) -> Result<File> {
     who.run(|| regular(pin, access))
+}
+
+/// The object the ext4 handle `native` names on the file system of `mount`,
+/// as a descriptor that only names it. The call asks for CAP_DAC_READ_SEARCH
+/// in the host's user namespace, which a confined thread has only as the
+/// volume's root, and looks at no permission of any directory: the caller
+/// proves where what it gets lies, and whose it is.
+pub(in crate::volume) fn open_by_handle(
+    who: &AsServer,
+    mount: &File,
+    native: &[u8; object::NATIVE],
+) -> io::Result<File> {
+    let handle = FileHandle {
+        handle_type: object::EXT4_HANDLE,
+        handle: native.to_vec(),
+    };
+    who.run(|| {
+        open_by_handle_at(mount, &handle, libc::O_PATH | libc::O_CLOEXEC).map(File::from)
+    })
 }

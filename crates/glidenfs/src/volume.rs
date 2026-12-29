@@ -32,7 +32,7 @@ use std::{
     },
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -92,8 +92,6 @@ mod namespace;
 #[cfg(test)]
 mod namespace_gaps;
 mod open;
-mod opener;
-pub(crate) use opener::Opener;
 mod permission;
 mod resume;
 pub(crate) use resume::{Saved, Token};
@@ -187,8 +185,6 @@ pub(crate) struct Volume {
     /// Recovery records, until `take_records` gives them to `core`.
     records: Option<records::Records>,
     pseudo: ObjectId,
-    /// Opens what State no longer holds (`glidenfs-prepare --open`).
-    opener: OnceLock<Opener>,
     verifier: [u8; 8],
     /// The number of this instance among those of its volume, with recovery.
     epoch: u64,
@@ -200,8 +196,6 @@ pub(crate) struct Volume {
     outside: crate::report::Counter,
     /// 8-byte handles refused: a file gone, or a guess.
     pub(crate) bare_stale: crate::report::Counter,
-    /// Opens the helper did not answer in time.
-    slow_opens: crate::report::Counter,
     /// The unexpected storage errnos of this export's operations.
     pub(crate) errors: errors::Unexpected,
     writeback: execute::Writeback,
@@ -332,7 +326,7 @@ impl Volume {
             key,
             file,
         };
-        Ok(Self {
+        let volume = Self {
             root,
             max_file_size,
             times: OnceLock::new(),
@@ -366,12 +360,10 @@ impl Volume {
             data_slots: data::Slots::new(shares.table),
             records: None,
             pseudo,
-            opener: OnceLock::new(),
             boot: random()?,
             epoch: 0,
             outside: crate::report::Counter::new(),
             bare_stale: crate::report::Counter::new(),
-            slow_opens: crate::report::Counter::new(),
             errors: errors::Unexpected::default(),
             //= rfc8881.txt#section-18.32.3
             //# This cookie MUST be unchanged during a single
@@ -383,9 +375,13 @@ impl Volume {
             writeback: execute::Writeback::new(shares.writeback),
             commit_fault: Default::default(),
             tree_lock: None,
-        })
+        };
+        // A confined server opens handles itself: before READY, that it can.
+        if disk::identity::confined() {
+            volume.check_handles()?;
+        }
+        Ok(volume)
     }
-    /// The helper a confined process was handed.
     /// The oldest and newest whole seconds since 1970 the volume keeps of a
     /// file's times ([`disk::entry::time_range`]).
     pub(crate) fn time_range(&self) -> Result<(i64, i64)> {
@@ -395,10 +391,6 @@ impl Volume {
         let range = disk::entry::time_range(&AsServer::server(), &self.root.file)?;
         Ok(*self.times.get_or_init(|| range))
     }
-    pub(crate) fn use_opener(&mut self, opener: Opener) {
-        self.opener = OnceLock::from(opener);
-    }
-
     pub(crate) fn compound<'a>(
         &'a self,
         core: &'a Core,

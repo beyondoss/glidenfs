@@ -1,13 +1,13 @@
 //! Filehandles: what a handle names is in State's table, and one that is not
-//! there is opened by the volume's helper. Lookups and opens run with nothing
+//! there is opened by its handle. Lookups and opens run with nothing
 //! reserved: take State's token or stamp, ask the file system, then tell State
 //! what was there, which refuses when a name went away in between.
 use super::*;
-use crate::status::{ACCESS, DELAY, NOENT, NOTDIR, STALE, SYMLINK};
+use crate::status::{ACCESS, DELAY, NOENT, NOTDIR, SERVERFAULT, STALE, SYMLINK};
 use execute::Pinned;
-use glidenfs_kernels::handle::bare_openable;
+use glidenfs_kernels::handle::{bare_openable, openable};
 use glidenfs_state::{ObjectKind, View};
-use opener::NotOpened;
+use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
 use rustix::io::Errno;
 
 /// Lookups and opens made again because a name went away underneath, before DELAY.
@@ -68,7 +68,7 @@ impl Files<'_> {
     }
 
     /// The object `id` names. A directory is proved to lie in the export; no
-    /// path test says anything of a file the helper opened.
+    /// path test says anything of a file opened by its handle.
     fn open_sealed(&self, id: ObjectId) -> Result<ObjectId> {
         // A resolved handle is proved too: the host may have moved it out.
         let view = self.view(id)?;
@@ -89,7 +89,7 @@ impl Files<'_> {
         for _ in 0..TRIES {
             let stamp = self.core.stamp();
             let pinned = self.volume.reopen(&native)?;
-            // Generation 0 is any generation to ext4, and a helper may err.
+            // Generation 0 is any generation to ext4.
             if pinned.id != id || pinned.metadata.nlink() == 0 {
                 return Err(STALE);
             }
@@ -273,35 +273,37 @@ impl Volume {
         Ok(())
     }
 
-    /// The object the ext4 handle `native` names now, opened by the helper
-    /// and identified from the descriptor it gave.
+    /// The object the ext4 handle `native` names now, identified from the
+    /// descriptor its open gave. The volume's root and the file system's own
+    /// inodes are never opened.
     pub(super) fn reopen(&self, native: &[u8; object::NATIVE]) -> Result<Pinned> {
-        match self.helper()?.open(native) {
+        let [i0, i1, i2, i3, ..] = *native;
+        if !openable(u32::from_le_bytes([i0, i1, i2, i3])) {
+            return Err(STALE);
+        }
+        match disk::server::open_by_handle(&AsServer::server(), &self.root.file, native) {
             Ok(file) => self.identify(file),
-            // No such object, or a reserved inode, which no handle names.
-            Err(NotOpened::Refused(Errno::STALE | Errno::PERM)) => Err(STALE),
-            Err(NotOpened::Refused(e)) => Err(e.into()),
-            Err(NotOpened::Slow) => {
-                self.slow_opens
-                    .bump("open_helper_slow", &"no reply in time");
-                Err(DELAY)
+            // No such object.
+            Err(e) if e.raw_os_error() == Some(Errno::STALE.raw_os_error()) => Err(STALE),
+            Err(e) => {
+                crate::report::report(format_args!("opening by handle: {e}"));
+                Err(SERVERFAULT)
             }
-            Err(NotOpened::Gone(e)) if disk::identity::confined() => opener::gone(&e),
-            Err(NotOpened::Gone(e)) => Err(e.into()),
         }
     }
 
-    fn helper(&self) -> Result<&Opener> {
-        if let Some(opener) = self.opener.get() {
-            return Ok(opener);
+    /// Refuse to serve a volume this thread cannot open by handle: without
+    /// that no filehandle outlives its place in the table.
+    pub(crate) fn check_handles(&self) -> io::Result<()> {
+        let (handle, _) = name_to_handle_at(&self.root.file, Path::new(""), AT_EMPTY_PATH)?;
+        let native = <[u8; object::NATIVE]>::try_from(handle.handle.as_slice())
+            .map_err(|e| io::Error::other(format!("a volume that is not ext4: {e}")))?;
+        let opened = disk::server::open_by_handle(&AsServer::server(), &self.root.file, &native)
+            .map_err(|e| io::Error::new(e.kind(), format!("opening the root by handle: {e}")))?;
+        if Key::from(&opened.metadata()?) != self.root.key {
+            return Err(io::Error::other("the root's handle names another object"));
         }
-        #[cfg(not(any(test, feature = "fixture")))]
-        return Err(crate::status::SERVERFAULT);
-        #[cfg(any(test, feature = "fixture"))]
-        {
-            let started = opener::fixture::start(&self.root.file)?;
-            Ok(self.opener.get_or_init(|| started))
-        }
+        Ok(())
     }
 
     /// A handle with a good check over any inode and generation.

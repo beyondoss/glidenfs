@@ -1,0 +1,13 @@
+verus: refused
+tests: the_window_holds_no_id_but_its_own
+--- a/crates/kernels/src/identity.rs
++++ b/crates/kernels/src/identity.rs
+@@ -399,7 +399,7 @@
+         proof {
+             use_type_invariant(self);
+         }
+-        if id < self.count {
++        if id <= self.count {
+             Some(self.base + id)
+         } else {
+             None

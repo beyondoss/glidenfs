@@ -16,12 +16,18 @@ fn share(access: u32) -> Access {
     }
 }
 
+/// The volume's id of a file's owner or group, to be compared with a
+/// caller's: one that is none of the volume's equals no caller's.
+fn owner_of(host: u32) -> u32 {
+    disk::identity::volume_id(host).unwrap_or(u32::MAX)
+}
+
 /// The attributes permission depends on, as they are now.
 fn observe(pin: &File) -> Result<Observed> {
     let m = pin.metadata()?;
     Ok(Observed {
-        uid: m.uid(),
-        gid: m.gid(),
+        uid: owner_of(m.uid()),
+        gid: owner_of(m.gid()),
         mode: m.mode(),
     })
 }
@@ -63,7 +69,7 @@ impl Volume {
         access: u32,
         owner: bool,
     ) -> Result<()> {
-        if owner_allowance(owner, who.who().uid, pin.metadata()?.uid()) == Check::Allow {
+        if owner_allowance(owner, who.who().uid, owner_of(pin.metadata()?.uid())) == Check::Allow {
             return Ok(());
         }
         kernel_allows(who, pin, share(access))
@@ -148,7 +154,7 @@ impl Volume {
         let metadata = pin.metadata()?;
         // §18.3: before any permission, which the owner of a symlink has too.
         disk::require_regular(&metadata)?;
-        if owner_allowance(true, who.who().uid, metadata.uid()) == Check::Allow {
+        if owner_allowance(true, who.who().uid, owner_of(metadata.uid())) == Check::Allow {
             return Ok(());
         }
         kernel_allows(who, pin, Access::Write)

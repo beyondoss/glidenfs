@@ -76,8 +76,8 @@ fn attributes(metadata: &Metadata, change: u64) -> Attr {
     Attr {
         kind,
         mode: metadata.mode() & 0o7777,
-        uid: metadata.uid(),
-        gid: metadata.gid(),
+        uid: stat::shown(metadata.uid()),
+        gid: stat::shown(metadata.gid()),
         links: u32::try_from(metadata.nlink()).unwrap_or(u32::MAX),
         size: metadata.len(),
         used: metadata.blocks().saturating_mul(512),

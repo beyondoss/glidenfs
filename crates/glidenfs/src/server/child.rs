@@ -13,7 +13,7 @@ use super::{Flags, Setup, confine::confine, group, owned::Settings, say, usage};
 use crate::volume::Token;
 use crate::{
     export::Export,
-    volume::{Opener, VolumeRoot},
+    volume::VolumeRoot,
 };
 use rustix::process::Pid;
 use std::{
@@ -176,14 +176,10 @@ fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)
     else {
         return Err(crate::invalid("an export's descriptors"));
     };
-    let opener = Opener::new(fds.collect())?;
     member(&owner.cell)?;
     let owned = confine(namespace, owner.supervisor, owner.settings)?;
     let mut root = VolumeRoot::within(tree, private)?;
     root.owned = Some(owned);
-    // Before READY: a helper that does not open what this serves is no export.
-    opener.check(&root)?;
-    root.opener = Some(opener);
     #[cfg(feature = "fixture")]
     probe()?;
     Ok((listener, root))

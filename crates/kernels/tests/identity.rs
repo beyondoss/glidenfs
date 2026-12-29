@@ -5,7 +5,7 @@ use glidenfs_kernels::admission::Flavor;
 use glidenfs_kernels::admission::Principal;
 use glidenfs_kernels::claim::{HostIds, PortPolicy, port_admission, range_free};
 use glidenfs_kernels::identity::{
-    Credentials, NOBODY, PRIVATE, Policy, Refusal, Wire, credentials, lends,
+    Credentials, NOBODY, PRIVATE, Policy, Refusal, Window, Wire, credentials, lends,
 };
 use glidenfs_kernels::io_check::owner_allowance;
 use glidenfs_kernels::io_check::{Access, Approval, Check, File, io_check};
@@ -275,4 +275,46 @@ fn only_a_policy_that_changes_no_id_lends() {
     assert!(!lends(&policy(true, None)));
     assert!(!lends(&policy(false, Some(user(7, 8, &[9])))));
     assert!(!lends(&policy(true, Some(user(7, 8, &[9])))));
+}
+
+/// The one-process server's own check of an id, which no user namespace makes
+/// for it. `mut_window_takes_private_id`, `mut_window_reads_one_past`,
+/// `mut_window_over_overflow_id`.
+#[test]
+fn the_window_holds_no_id_but_its_own() {
+    const BASE: u32 = 1 << 30;
+    const COUNT: u32 = 1 << 16;
+    // Not over the overflow id, and not up to "leave unchanged".
+    for (base, count) in [
+        (0, COUNT),
+        (NOBODY, COUNT),
+        (BASE, 0),
+        (PRIVATE - COUNT, COUNT),
+        (u32::MAX, 1),
+    ] {
+        assert_eq!(Window::new(base, count), None, "{base} {count}");
+    }
+    assert!(Window::new(NOBODY + 1, 1).is_some());
+    let made = Window::new(BASE, COUNT);
+    assert!(made.is_some());
+    let Some(window) = made else {
+        return;
+    };
+    for id in [0, 1, NOBODY, COUNT - 1] {
+        let host = BASE + id;
+        assert_eq!(window.to_host(id), Some(host));
+        assert_eq!(window.from_host(host), Some(id));
+        assert_eq!(window.thread_id(id), Some(host));
+    }
+    for id in [COUNT, BASE, PRIVATE, u32::MAX] {
+        assert_eq!(window.to_host(id), None, "{id}");
+    }
+    assert_eq!(window.private_host(), BASE + COUNT);
+    assert_eq!(window.thread_id(PRIVATE), Some(BASE + COUNT));
+    for id in [COUNT, u32::MAX] {
+        assert_eq!(window.thread_id(id), None, "{id}");
+    }
+    for host in [0, NOBODY, BASE - 1, BASE + COUNT, u32::MAX] {
+        assert_eq!(window.from_host(host), None, "{host}");
+    }
 }

@@ -302,4 +302,154 @@ pub proof fn kept_of_mapped(groups: Seq<u32>, window: u32, squash: bool)
     }
 }
 
+/// The host ids the server has: volume ids `0..count` are host ids
+/// `base..base + count`, and [`PRIVATE`] is `base + count`. Every volume's
+/// mount is idmapped by it, so what the server reads from a file and what it
+/// asks the kernel for are host ids, and everything above the disk is volume
+/// ids. The server runs in the host's user namespace, whose kernel has no
+/// backstop for an id past the window: the private id right after it is
+/// mapped. These translations are that check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Window {
+    base: u32,
+    count: u32,
+}
+
+/// Whether `base` and `count` make a window: the overflow id the kernel shows
+/// for an id that has no mapping ([`NOBODY`]) lies below it, and the private
+/// id's host id is below `u32::MAX`, "leave unchanged".
+pub open spec fn window_fits(base: int, count: int) -> bool {
+    base > NOBODY && count >= 1 && base + count < PRIVATE
+}
+
+impl Window {
+    /// Every window is made by [`Window::new`].
+    #[verifier::type_invariant]
+    spec fn fits(self) -> bool {
+        window_fits(self.base as int, self.count as int)
+    }
+
+    /// The first host id.
+    pub closed spec fn start(self) -> int {
+        self.base as int
+    }
+
+    /// How many ids a volume has.
+    pub closed spec fn len(self) -> int {
+        self.count as int
+    }
+
+    /// The host id of the volume's user or group `id`, if the volume has it.
+    pub open spec fn host_of(self, id: u32) -> Option<u32> {
+        if id < self.len() { Some((self.start() + id) as u32) } else { None }
+    }
+
+    /// The window of `count` ids from `base`, if it is one.
+    pub fn new(base: u32, count: u32) -> (r: Option<Window>)
+        ensures
+            r is Some <==> window_fits(base as int, count as int),
+            r matches Some(w) ==> w.start() == base && w.len() == count,
+    {
+        if base > NOBODY && count >= 1 && base < PRIVATE && count < PRIVATE - base {
+            Some(Window { base, count })
+        } else {
+            None
+        }
+    }
+
+    /// The first host id.
+    pub fn base(&self) -> (r: u32)
+        ensures r == self.start(),
+    {
+        self.base
+    }
+
+    /// How many ids a volume has: `0..count()`.
+    pub fn count(&self) -> (r: u32)
+        ensures r == self.len(),
+    {
+        self.count
+    }
+
+    /// The host id of [`PRIVATE`]: no user of any volume.
+    pub fn private_host(&self) -> (r: u32)
+        ensures
+            r == self.start() + self.len(),
+            r < PRIVATE,
+            forall|id: u32| #[trigger] self.host_of(id) != Some(r),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        self.base + self.count
+    }
+
+    /// The host id to ask the kernel for when a volume's user or group `id`
+    /// is named: `None` for an id the volume does not have, the private id
+    /// among them.
+    pub fn to_host(&self, id: u32) -> (r: Option<u32>)
+        ensures
+            r == self.host_of(id),
+            // Liveness partner of the refusal: every id of the volume has a
+            // host id.
+            id < self.len() ==> r is Some,
+            r matches Some(host) ==> self.start() <= host < self.start() + self.len()
+                && host != u32::MAX,
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        if id < self.count {
+            Some(self.base + id)
+        } else {
+            None
+        }
+    }
+
+    /// The volume id of the host id `host`: `None` for every id that is no
+    /// user or group of a volume, the private id's and the overflow id an
+    /// unmapped one shows as among them.
+    pub fn from_host(&self, host: u32) -> (r: Option<u32>)
+        ensures
+            r matches Some(id) ==> self.host_of(id) == Some(host),
+            r is None ==> forall|id: u32| #[trigger] self.host_of(id) != Some(host),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        if host >= self.base && host - self.base < self.count {
+            Some(host - self.base)
+        } else {
+            None
+        }
+    }
+
+    /// The host id a thread takes to be `id`: a user of the volume, or the
+    /// owner of the server's private files.
+    pub fn thread_id(&self, id: u32) -> (r: Option<u32>)
+        ensures
+            id == PRIVATE ==> r == Some((self.start() + self.len()) as u32),
+            id != PRIVATE ==> r == self.host_of(id),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        if id == PRIVATE {
+            Some(self.private_host())
+        } else {
+            self.to_host(id)
+        }
+    }
+}
+
+/// Two ids of a volume have two host ids, and none is the private one or an
+/// id below the window, the host's root among them.
+pub proof fn window_keeps_apart(w: Window, a: u32, b: u32)
+    ensures
+        w.host_of(a) is Some && w.host_of(a) == w.host_of(b) ==> a == b,
+        w.host_of(a) matches Some(h) ==> h >= w.start(),
+{
+    use_type_invariant(w);
+}
+
 } // verus!

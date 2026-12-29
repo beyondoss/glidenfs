@@ -100,10 +100,13 @@ pub(in crate::volume) fn owner(
     uid: Option<u32>,
     gid: Option<u32>,
 ) -> Result<()> {
-    // -1 means "leave it" to the kernel and is no id.
-    if uid == Some(u32::MAX) || gid == Some(u32::MAX) {
-        return Err(INVAL);
-    }
+    // An id the volume does not have, "leave unchanged" among them, changes
+    // nothing.
+    let host = |id: Option<u32>| match id {
+        Some(id) => identity::host_id(id).map(Some).ok_or(INVAL),
+        None => Ok(None),
+    };
+    let (uid, gid) = (host(uid)?, host(gid)?);
     who.run_keeping_setgid(|| {
         let (uid, gid) = (uid.map(Uid::from_raw), gid.map(Gid::from_raw));
         Ok(fs::chownat(pin, c"", uid, gid, AtFlags::EMPTY_PATH)?)
@@ -165,6 +168,7 @@ pub(crate) fn resize(server: &AsServer, file: &File, size: u64) -> io::Result<()
 mod tests {
     use super::*;
     use crate::identity::act_as_owners;
+    use glidenfs_kernels::identity::Window;
     use std::{
         os::unix::fs::MetadataExt, os::unix::fs::PermissionsExt, path::Path, process::Command,
     };
@@ -173,9 +177,12 @@ mod tests {
     const CHILD: &str = "GLIDENFS_SETGID_CHILD";
     const NAME: &str = "volume::disk::entry::tests::set_group_id_stays_on_what_a_holder_changes";
 
+    /// The host ids of the volume here, on a directory no mount maps.
+    const BASE: u32 = 1 << 30;
+
     fn made(at: &Path, mode: u32, group: u32) -> io::Result<()> {
-        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode))?;
-        std::os::unix::fs::chown(at, None, Some(group))
+        std::os::unix::fs::chown(at, Some(BASE), Some(BASE + group))?;
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode))
     }
 
     fn mode_of(at: &Path) -> io::Result<u32> {
@@ -208,7 +215,7 @@ mod tests {
         std::fs::create_dir_all(&folder)?;
         for program in &programs {
             std::fs::write(program, b"program")?;
-            std::os::unix::fs::chown(program, Some(1000), Some(1000))?;
+            std::os::unix::fs::chown(program, Some(BASE + 1000), Some(BASE + 1000))?;
             std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o6755))?;
         }
         std::fs::write(&file, b"")?;
@@ -217,7 +224,7 @@ mod tests {
         made(&file, 0o644, 50)?;
         // Set-group-id without group execute stays over a chgrp by root.
         made(&marked, 0o2644, 0)?;
-        act_as_owners(u32::MAX)?;
+        act_as_owners(Window::new(BASE, 1 << 16).ok_or(io::ErrorKind::InvalidInput)?)?;
         let paths = [folder.clone(), file.clone(), marked.clone()];
         let held = programs.clone();
         // Not this thread: the main one may not switch.

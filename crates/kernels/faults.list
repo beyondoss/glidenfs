@@ -201,3 +201,6 @@ mut_tenancy_fenced_is_clean
 mut_tenancy_never_gives_up
 mut_tenancy_says_twice
 mut_tenancy_forgets_a_stop
+mut_window_takes_private_id
+mut_window_reads_one_past
+mut_window_over_overflow_id
