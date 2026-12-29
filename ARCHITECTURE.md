@@ -91,6 +91,11 @@ period, and with `--owners`: folders lent to owners are not handed over yet, so
 such a server is upgraded by a restart. The successor logs how long the old
 server had been stopped.
 
+Measured over 30 handovers in a row under load on 2 cores (release build,
+`pauses_of_handovers_under_load`), p50 / p95 / max: 1 / 2 / 2 ms with 1 volume,
+33 / 48 / 53 ms with 40, 629 / 802 / 984 ms with 1,000. A client's longest call
+was that pause.
+
 ### A volume
 
 `VOLUME_ROOT` is the root directory of an ext4 file system of its own, owned by

@@ -4,12 +4,17 @@
 //! one it had, and no call of it fails.
 use crate::{
     grace::{BOTH, DENY_NONE},
-    launched::{Folder, Launched},
+    launched::{Folder, LO, Launched, WAIT},
     launcher::{Load, folders},
     ops::{self, Out, WRITE_LT},
     restored::{commit, write_unstable},
-    server::Turn,
+    server::{Turn, fresh_root},
     wire::{Client, How, Res, fail},
+};
+use std::{
+    net::TcpListener,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 /// Handovers in a row, under load.
@@ -161,5 +166,106 @@ fn an_old_server_killed_after_it_sent_everything_is_succeeded() -> Res<()> {
             return fail("not stopped clean");
         }
     }
+    Ok(())
+}
+
+/// [`folders`] past the ports a test may hold at once: their ports are picked
+/// together and let go just before the server binds them.
+fn many(name: &str, count: usize) -> Res<Vec<Folder>> {
+    let probes = (0..count)
+        .map(|_| TcpListener::bind((LO, 0)))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    probes
+        .iter()
+        .enumerate()
+        .map(|(at, probe)| {
+            let port = probe.local_addr().map_err(|e| e.to_string())?.port();
+            let root = fresh_root(&format!("{name}-{at}"), true)?;
+            Ok(Folder { port, root })
+        })
+        .collect()
+}
+
+/// The pauses of [`TIMES`] handovers under load, with as many volumes as
+/// `GLIDENFS_HANDOVER_VOLUMES` says. What the server measured is from its
+/// stopping to its successor serving; what a client measured is its longest
+/// call.
+#[test]
+#[ignore = "a measurement, run by name"]
+fn pauses_of_handovers_under_load() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let count = std::env::var("GLIDENFS_HANDOVER_VOLUMES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1);
+    let folders = many("handover-pause", count)?;
+    let all: Vec<_> = folders.iter().collect();
+    // Every volume takes its floors at ADD (ARCHITECTURE: the sum over volumes).
+    let memory = count.saturating_mul(6).max(256).to_string();
+    let mut server = Launched::with_flags(&["--memory", &memory, "--recovery"], &all)?;
+    server.ready(&all)?;
+    let Some(first) = folders.first() else {
+        return fail("no folder");
+    };
+    let (mut client, fh, verifier) = holder(first)?;
+    let loads = folders
+        .iter()
+        .skip(1)
+        .take(3)
+        .map(Load::start)
+        .collect::<Res<Vec<_>>>()?;
+    let stop = AtomicBool::new(false);
+    let (longest, calls) = std::thread::scope(|scope| {
+        let timed = scope.spawn(|| -> Res<(Duration, u64)> {
+            let (mut longest, mut calls) = (Duration::ZERO, 0);
+            while !stop.load(Ordering::Acquire) {
+                let asked = Instant::now();
+                if commit(&mut client, &fh)? != verifier {
+                    return fail("the write verifier changed");
+                }
+                longest = longest.max(asked.elapsed());
+                calls += 1;
+            }
+            Ok((longest, calls))
+        });
+        let handed = (0..TIMES).try_for_each(|_| {
+            server.hand_over()?;
+            std::thread::sleep(Duration::from_millis(100));
+            Ok::<(), String>(())
+        });
+        stop.store(true, Ordering::Release);
+        let timed = timed.join().map_err(|_| "the client panicked")??;
+        handed?;
+        Ok::<_, String>(timed)
+    })?;
+    for load in loads {
+        load.finish()?;
+    }
+    // The last successor says its line after the old server's exit.
+    let end = Instant::now() + WAIT;
+    let mut pauses = loop {
+        let pauses: Vec<u64> = server
+            .stderr()
+            .lines()
+            .filter_map(|line| line.split_once("handover: taken over, "))
+            .filter_map(|(_, rest)| rest.split_once(" ms")?.0.parse().ok())
+            .collect();
+        if pauses.len() == TIMES {
+            break pauses;
+        }
+        if Instant::now() >= end {
+            return fail(format!("{} pauses: {}", pauses.len(), server.stderr()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    pauses.sort_unstable();
+    let at = |percent: usize| pauses.get(pauses.len() * percent / 100).copied();
+    println!(
+        "PAUSE volumes={count} handovers={TIMES} p50={:?} p95={:?} max={:?} ms; longest of {calls} calls {longest:?}",
+        at(50),
+        at(95),
+        pauses.last()
+    );
     Ok(())
 }
