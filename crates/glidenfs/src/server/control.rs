@@ -104,8 +104,9 @@ impl Control {
                     fds: Vec::new(),
                     gone: false,
                 };
-                if now.iter().all(|said| tell(&mut client.stream, said)) {
-                    self.clients.push(client);
+                match now.iter().try_for_each(|said| tell(&mut client.stream, said)) {
+                    Ok(()) => self.clients.push(client),
+                    Err(e) => report(format_args!("control: a new client took no line: {e}")),
                 }
             }
             Ok(_) => report(format_args!("control: too many clients")),
@@ -116,7 +117,14 @@ impl Control {
 
     /// Say `said` to every client.
     pub(super) fn say(&mut self, said: &Said) {
-        self.clients.retain_mut(|c| tell(&mut c.stream, said));
+        self.clients.retain_mut(|c| {
+            let took = tell(&mut c.stream, said);
+            // Not silently: a launcher dropped hears no STOPPED or DOWN.
+            if let Err(e) = &took {
+                report(format_args!("control: a client that took no line was dropped: {e}"));
+            }
+            took.is_ok()
+        });
     }
 
     /// One read of client `at`, which poll said has something: its commands,
@@ -165,7 +173,43 @@ impl Client {
     }
 }
 
-/// Whether the client took the line.
-fn tell(stream: &mut UnixStream, said: &Said) -> bool {
-    stream.write_all(format!("{said}\n").as_bytes()).is_ok()
+/// Give the client the line; an error when it did not take it in time.
+fn tell(stream: &mut UnixStream, said: &Said) -> io::Result<()> {
+    stream.write_all(format!("{said}\n").as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ARCHITECTURE, control socket: a client that reads nothing is dropped,
+    /// not waited for, and the server says so. A unit test: what a socket
+    /// takes before it blocks is the kernel's, so it is filled directly.
+    #[test]
+    fn a_client_that_takes_no_line_is_dropped_and_it_is_said() -> io::Result<()> {
+        let (stream, _unread) = UnixStream::pair()?;
+        stream.set_write_timeout(Some(Duration::from_millis(10)))?;
+        let path = std::env::temp_dir().join(format!("gnfs-control-{}", std::process::id()));
+        let mut control = bind(&path)?.listen()?;
+        control.clients.push(Client {
+            stream,
+            commands: Commands::longest(LINE_MAX),
+            fds: Vec::new(),
+            gone: false,
+        });
+        let before = crate::report::reported();
+        let said = Said::Held((std::net::Ipv4Addr::LOCALHOST.into(), 2049), true);
+        for _ in 0..100_000 {
+            control.say(&said);
+            if control.clients.is_empty() {
+                break;
+            }
+        }
+        #[allow(clippy::disallowed_methods, reason = "the test's own socket")]
+        std::fs::remove_file(&path)?;
+        assert!(control.clients.is_empty(), "it was waited for");
+        let said = crate::report::reports_since(before);
+        assert!(said.iter().any(|l| l.contains("was dropped")), "{said:?}");
+        Ok(())
+    }
 }
