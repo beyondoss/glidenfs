@@ -91,7 +91,7 @@ impl Files<'_> {
         let storage_error = |status| commit_error(status, self.core.fenced());
         // What the flush will cover, of the volume's unwritten bytes.
         let unwritten = self.volume.account().unwritten();
-        let seen = unwritten.seen(file);
+        let seen = unwritten.seen(&file);
         // COMMIT has no open stateid: its access check comes before the flush
         // takes anything, so a refusal leaves the pending errors observable.
         if let Some(errno) = self.volume.commit_fault.take()? {
@@ -110,7 +110,7 @@ impl Files<'_> {
             self.volume.execute(&who, work, &mut request)
         })
         .map_err(storage_error)?;
-        unwritten.flushed(file, seen);
+        unwritten.flushed(&file, seen);
         //= rfc8881.txt#section-18.3.2
         //# struct COMMIT4resok {
         //#     verifier4 writeverf;
@@ -144,7 +144,7 @@ impl Files<'_> {
             count: 0,
         };
         let unwritten = self.volume.account().unwritten();
-        let seen = unwritten.seen(file);
+        let seen = unwritten.seen(&file);
         let Res::Written { committed } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
@@ -155,13 +155,13 @@ impl Files<'_> {
         };
         let committed = match committed {
             Stable::Unstable => {
-                unwritten.wrote(file, count);
-                crate::dirty::hold_back(self.volume, self.core, self.owners);
+                unwritten.wrote(&file, count);
+                hold_back(self.volume, self.core, self.owners);
                 0
             }
             // The flush covered what was written before it.
             Stable::FileSync => {
-                unwritten.flushed(file, seen);
+                unwritten.flushed(&file, seen);
                 2
             }
         };
@@ -225,6 +225,17 @@ impl Files<'_> {
         result?;
         failed.map_or(Ok(()), Err)
     }
+}
+
+/// Before a write is answered: a volume past its share waits for its own
+/// files, the ones plain writes and owners' changes left unwritten.
+pub(crate) fn hold_back(volume: &Volume, core: &Core, owners: Option<&Ownership>) {
+    volume.account().unwritten().hold_back(|| {
+        volume.write_out(&core.unflushed());
+        if let Some(owners) = owners {
+            owners.write_out_pages();
+        }
+    });
 }
 
 #[cfg(test)]

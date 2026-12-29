@@ -70,3 +70,15 @@ pub(crate) const MAX_THREADS: usize = 4096;
 /// Of those, the ones no NFS request takes: waiting, ownership calls, accepts
 /// and lease ticks.
 pub(crate) const RESERVED_THREADS: usize = 64;
+
+/// What one id kept takes at most: a bucket of 40 bytes and its control byte,
+/// in a table no emptier than 7 in 16.
+pub(crate) const ID_BYTES: u64 = 96;
+
+/// What one owner's log takes of the machine's memory: a window of ids.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a constant of 24 KiB, evaluated by the compiler"
+)]
+pub(crate) const LOG_BYTES: usize =
+    (glidenfs_kernels::ownership::window::WINDOW * ID_BYTES) as usize;

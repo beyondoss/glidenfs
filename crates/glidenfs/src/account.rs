@@ -8,7 +8,7 @@
 //! crosses one of its steps.
 use crate::{
     dirty::{Total, Unwritten},
-    owner::applied::LOG_BYTES,
+    limits::LOG_BYTES,
     sync::{Rank, Ranked},
 };
 use glidenfs_kernels::{budget::lease, descriptors::PER_VOLUME};

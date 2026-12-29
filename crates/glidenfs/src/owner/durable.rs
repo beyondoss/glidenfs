@@ -163,7 +163,10 @@ impl Ownership {
     fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
         let (ids, files): (Vec<_>, Vec<_>) = self.touched_by(owner)?.into_iter().unzip();
         let unwritten = self.account.unwritten();
-        let seen: Vec<_> = ids.into_iter().map(|id| (id, unwritten.seen(id))).collect();
+        let seen: Vec<_> = ids
+            .into_iter()
+            .map(|id| (id, unwritten.seen(&id)))
+            .collect();
         if let Err(e) = touched::write_out(&files) {
             // This sync fails for it; the next is asked afresh.
             files.iter().for_each(|file| file.told());
@@ -181,7 +184,7 @@ impl Ownership {
             store.mark(owner, upto, Some(&rooms))?;
         }
         for (id, bytes) in seen {
-            unwritten.flushed(id, bytes);
+            unwritten.flushed(&id, bytes);
         }
         if let Some(touched) = lock(&self.table)
             .map_err(|_status| io::Error::other("ownership table lock"))?
@@ -283,10 +286,10 @@ impl Ownership {
         let unwritten = self.account.unwritten();
         let written: Vec<_> = idle
             .into_iter()
-            .map(|(of, idle)| (of, unwritten.seen(idle.id), idle))
+            .map(|(of, idle)| (of, unwritten.seen(&idle.id), idle))
             .filter(|(_, seen, idle)| match idle.file.wait() {
                 Ok(()) => {
-                    unwritten.flushed(idle.id, *seen);
+                    unwritten.flushed(&idle.id, *seen);
                     true
                 }
                 Err(e) => {

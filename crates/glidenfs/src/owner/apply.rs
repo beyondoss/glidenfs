@@ -350,8 +350,8 @@ impl Ownership {
         export.core.made_outside(&std::mem::take(&mut lent.moved));
         let ran = ran?;
         if let Some((id, bytes)) = wrote {
-            export.volume.account().unwritten().wrote(id, bytes);
-            crate::dirty::hold_back(&export.volume, &export.core, Some(self));
+            export.volume.account().unwritten().wrote(&id, bytes);
+            crate::volume::hold_back(&export.volume, &export.core, Some(self));
         }
         Ok(ran)
     }

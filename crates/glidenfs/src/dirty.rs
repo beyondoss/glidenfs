@@ -1,13 +1,10 @@
 //! The bytes a volume wrote that are not yet known to be on disk, and the wait
 //! of a volume that holds too many (ARCHITECTURE.md, "Unwritten pages"). The
 //! decision is [`glidenfs_kernels::dirty`]; this keeps the counts and writes
-//! out the volume's own files.
+//! out the volume's own files. A leaf: the volume says how they are written.
 use crate::{
-    core::{Core, ObjectId},
-    owner::Ownership,
     report::Counter,
     sync::{Rank, Ranked, lock},
-    volume::Volume,
 };
 use std::{
     collections::HashMap,
@@ -33,9 +30,20 @@ impl Total {
     }
 }
 
+/// A file's handle bytes, of which there are at most 16, and how many.
+type Key = (usize, [u8; 16]);
+
+fn key(file: &[u8]) -> Key {
+    let mut bytes = [0; 16];
+    for (to, from) in bytes.iter_mut().zip(file) {
+        *to = *from;
+    }
+    (file.len(), bytes)
+}
+
 #[derive(Default)]
 struct Files {
-    of: HashMap<ObjectId, u64>,
+    of: HashMap<Key, u64>,
     held: u64,
 }
 
@@ -60,12 +68,12 @@ impl Unwritten {
     }
 
     /// `bytes` of `file` were written and no flush has covered them.
-    pub(crate) fn wrote(&self, file: ObjectId, bytes: usize) {
+    pub(crate) fn wrote(&self, file: &[u8], bytes: usize) {
         let bytes = bytes as u64;
         let Ok(mut files) = lock(&self.files) else {
             return;
         };
-        let of = files.of.entry(file).or_default();
+        let of = files.of.entry(key(file)).or_default();
         *of = of.saturating_add(bytes);
         files.held = files.held.saturating_add(bytes);
         self.total.held.fetch_add(bytes, Ordering::Relaxed);
@@ -73,12 +81,16 @@ impl Unwritten {
 
     /// What `file` holds now. Asked before a flush of it, and handed to
     /// [`Unwritten::flushed`] after: what was written meanwhile stays counted.
-    pub(crate) fn seen(&self, file: ObjectId) -> u64 {
-        lock(&self.files).map_or(0, |files| files.of.get(&file).copied().unwrap_or(0))
+    pub(crate) fn seen(&self, file: &[u8]) -> u64 {
+        lock(&self.files).map_or(0, |files| files.of.get(&key(file)).copied().unwrap_or(0))
     }
 
     /// `bytes` of `file` are on disk.
-    pub(crate) fn flushed(&self, file: ObjectId, bytes: u64) {
+    pub(crate) fn flushed(&self, file: &[u8], bytes: u64) {
+        self.covered(key(file), bytes);
+    }
+
+    fn covered(&self, file: Key, bytes: u64) {
         let Ok(mut files) = lock(&self.files) else {
             return;
         };
@@ -103,7 +115,7 @@ impl Unwritten {
 
     /// Run `write_out` if the volume holds more than its share; it writes out
     /// every file of the volume, and what was counted before it is then gone.
-    fn hold_back(&self, write_out: impl FnOnce()) {
+    pub(crate) fn hold_back(&self, write_out: impl FnOnce()) {
         if !self.due() {
             return;
         }
@@ -116,7 +128,7 @@ impl Unwritten {
         if !self.due() {
             return;
         }
-        let seen: Vec<(ObjectId, u64)> = lock(&self.files).map_or_else(
+        let seen: Vec<(Key, u64)> = lock(&self.files).map_or_else(
             |_poisoned| Vec::new(),
             |files| {
                 files
@@ -128,7 +140,7 @@ impl Unwritten {
         );
         write_out();
         for (file, bytes) in seen {
-            self.flushed(file, bytes);
+            self.covered(file, bytes);
         }
     }
 }
@@ -139,17 +151,6 @@ impl Drop for Unwritten {
             self.total.held.fetch_sub(files.held, Ordering::Relaxed);
         }
     }
-}
-
-/// Before a write is answered: a volume past its share waits for its own
-/// files, the ones plain writes and owners' changes left unwritten.
-pub(crate) fn hold_back(volume: &Volume, core: &Core, owners: Option<&Ownership>) {
-    volume.account().unwritten().hold_back(|| {
-        volume.write_out(&core.unflushed());
-        if let Some(owners) = owners {
-            owners.write_out_pages();
-        }
-    });
 }
 
 #[cfg(test)]

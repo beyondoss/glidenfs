@@ -130,6 +130,7 @@ mod writeback;
 use args::Secinfo;
 pub(crate) use disk::root::VolumeRoot;
 pub(crate) use stateid::StateId;
+pub(crate) use writeback::hold_back;
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
     .union(ResolveFlags::NO_XDEV);
