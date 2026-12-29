@@ -15,7 +15,9 @@ logged bio, and bit rot. It treats the dm-log-writes order (see dmlog.py) as the
 order.
 """
 import argparse
+import copy
 import errno
+import itertools
 import json
 import os
 import random
@@ -106,9 +108,11 @@ def check_unmounted(res, loop, seconds=60):
 
 
 class Server:
-    def __init__(self, binary, root, port, log):
+    def __init__(self, binary, root, port, log, more=()):
+        """`more`: the (root, port) of further volumes of the same server, confined only."""
         self.binary, self.root, self.port = binary, root, port
         flags = ["--recovery"]
+        assert CONFINED or not more, "several volumes are served confined"
         if not CONFINED:
             command = ["setpriv", f"--reuid={UID}", f"--regid={UID}", "--clear-groups",
                        *([] if BY_HANDLE else ["--no-new-privs"]),
@@ -116,7 +120,8 @@ class Server:
         else:
             # A socket of its own: many run at once.
             command = ["bash", str(SERVE), binary, f"/run/gnfs-pc-{port}.sock", "268435456", *flags, "--attested",
-                       *(["--owners"] if OWNERS else []), "--", f"{nfs4.HOST} {port} {root} {nfs4.HOST} any-port"]
+                       *(["--owners"] if OWNERS else []), "--", 
+                       *(f"{nfs4.HOST} {p} {r} {nfs4.HOST} any-port" for r, p in [(root, port), *more])]
         self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=open(log, "ab"), text=True)
         line = self.proc.stdout.readline().strip()
         if line != "READY":
@@ -174,61 +179,66 @@ def make_base(base):
 
 
 class Recorder:
-    """Run the workload and write one mark per acknowledged operation."""
+    """Run the workload on one volume and write one mark per acknowledged operation."""
 
-    def __init__(self, a):
-        self.a = a
-        self.work = Path(a.work)
+    def __init__(self, a, work=None, dm=DM, port=None, seed=None):
+        self.a, self.dm = a, dm
+        self.work = Path(work or a.work)
+        self.port = port or a.port
+        self.seed = a.workload_seed if seed is None else seed
         self.handles = {}  # path -> (fh, stateid)
         self.acks = []
         self.v0 = None
+        self.loops = []
+        self.mnt = self.work / "mnt"
 
     def mark(self, name):
-        sh("dmsetup", "message", DM, "0", "mark", name)
+        sh("dmsetup", "message", self.dm, "0", "mark", name)
 
-    def run(self):
+    def attach(self):
+        """A fresh volume on a dm-log-writes device, mounted."""
         w = self.work
-        shutil.rmtree(w, ignore_errors=True)
         w.mkdir(parents=True)
         make_base(w / "base.img")
         shutil.copy(w / "base.img", w / "data.img")
         sh("truncate", "-s", "2G", w / "log.img")
-        ld, ll = out("losetup", "--find", "--show", w / "data.img"), out("losetup", "--find", "--show", w / "log.img")
-        sectors = out("blockdev", "--getsz", ld)
-        mnt = w / "mnt"
-        mnt.mkdir()
-        server = None
-        try:
-            sh("modprobe", "dm-log-writes")
-            sh("dmsetup", "create", DM, "--table", f"0 {sectors} log-writes {ld} {ll}")
-            sh("mount", f"/dev/mapper/{DM}", mnt)
-            server = Server(self.a.server, mnt, self.a.port, w / "server.log")
-            c = nfs4.Client(self.a.port, 1)
-            c.setup()
-            # Its record is the last thing written before the cut at "start": no later sync hides a
-            # record the server answered for before it was durable.
-            witness = nfs4.Client(self.a.port, WITNESS)
-            witness.setup()
-            witness.open("v000", "witness", access=1)
-            self.mark("start")
-            ops = model.random_workload(self.a.workload_seed, self.a.ops) if self.a.workload_seed else model.workload()
-            for o in ops:
-                self.step(c, o)
-                self.mark(f"op{o['id']}")
-            self.mark("end")
-            for fh, st in list(self.handles.values()):
-                c.close_file(fh, st)
-            c.destroy()
-            c.close()
-            witness.close()
-        finally:
-            if server:
-                server.stop()
-            subprocess.run(["umount", str(mnt)], check=False)
-            subprocess.run(["dmsetup", "remove", DM], check=False)
-            subprocess.run(["losetup", "-d", ld], check=False)
-            subprocess.run(["losetup", "-d", ll], check=False)
-        json.dump(dict(v0=self.v0, acks=self.acks), open(w / "acks.json", "w"), indent=1)
+        for image in ("data.img", "log.img"):
+            self.loops.append(out("losetup", "--find", "--show", w / image))
+        ld, ll = self.loops
+        self.mnt.mkdir()
+        sh("modprobe", "dm-log-writes")
+        sh("dmsetup", "create", self.dm, "--table", f"0 {out('blockdev', '--getsz', ld)} log-writes {ld} {ll}")
+        sh("mount", f"/dev/mapper/{self.dm}", self.mnt)
+
+    def detach(self):
+        subprocess.run(["umount", str(self.mnt)], check=False)
+        subprocess.run(["dmsetup", "remove", self.dm], check=False)
+        for loop in self.loops:
+            subprocess.run(["losetup", "-d", loop], check=False)
+
+    def connect(self):
+        self.client = nfs4.Client(self.port, 1)
+        self.client.setup()
+        # Its record is the last thing written before the cut at "start": no later sync hides a
+        # record the server answered for before it was durable.
+        self.witness = nfs4.Client(self.port, WITNESS)
+        self.witness.setup()
+        self.witness.open("v000", "witness", access=1)
+        self.mark("start")
+
+    def operations(self):
+        return model.random_workload(self.seed, self.a.ops) if self.seed else model.workload()
+
+    def finish(self):
+        self.mark("end")
+        for fh, st in list(self.handles.values()):
+            self.client.close_file(fh, st)
+        self.client.destroy()
+        self.client.close()
+        self.witness.close()
+
+    def save(self):
+        json.dump(dict(v0=self.v0, acks=self.acks), open(self.work / "acks.json", "w"), indent=1)
         print(f"recorded {len(self.acks)} acknowledged operations; verifier {self.v0:#018x}")
 
     # ---- one operation ------------------------------------------------------------------------------
@@ -282,7 +292,7 @@ class Recorder:
             c.setattr_size(fh, st, o["size"])
         elif k == "client":
             # The server's recovery book: confirm, first state, then forgotten again (no file changes).
-            other = nfs4.Client(self.a.port, 1000 + o["id"])
+            other = nfs4.Client(self.port, 1000 + o["id"])
             other.setup()
             d, n = self.split(o["path"])
             st, fh = other.open(d, n)
@@ -316,6 +326,34 @@ class Recorder:
         if "verifier" in o and isinstance(o["verifier"], bytes):
             o["verifier"] = o["verifier"].hex()
         self.acks.append(dict(op=o, reply=reply))
+
+
+def record(a, volumes):
+    """One server serves every one of `volumes`, each on its own log, and their workloads interleave:
+    an acknowledgement owed to one volume is then not covered by a flush of another."""
+    first, *others = volumes
+    shutil.rmtree(first.work, ignore_errors=True)
+    server = None
+    try:
+        for v in volumes:  # the first is first: the others' directories are inside its own
+            v.attach()
+        server = Server(a.server, first.mnt, first.port, first.work / "server.log", [(v.mnt, v.port) for v in others])
+        for v in volumes:
+            v.connect()
+        for ops in itertools.zip_longest(*(v.operations() for v in volumes)):
+            for v, o in zip(volumes, ops):
+                if o:
+                    v.step(v.client, o)
+                    v.mark(f"op{o['id']}")
+        for v in volumes:
+            v.finish()
+    finally:
+        if server:
+            server.stop()
+        for v in volumes:
+            v.detach()
+    for v in volumes:
+        v.save()
 
 
 def chain_record(a):
@@ -682,6 +720,7 @@ def main():
     p.add_argument("--server-variants", type=int, default=99, help="restart GlideNFS and read over NFS on variants 1..N of each cut too (0: exact cuts only)")
     p.add_argument("--excl", action="store_true", help="retransmit the exclusive create after the cut that follows it")
     p.add_argument("--staged", metavar="TESTBIN", help="cut inside staged creates instead of the workload (staged.py)")
+    p.add_argument("--two", action="store_true", help="record two volumes of one server at once, then cut each (needs --confined)")
     p.add_argument("--confined", action="store_true", help="serve confined, as a release; --work below directories only root writes")
     a = p.parse_args()
     global CONFINED
@@ -694,14 +733,28 @@ def main():
     if a.staged:
         import staged
         sys.exit(staged.run(a))
+    if a.two and not (a.confined and a.mode == "all"):
+        sys.exit("--two records and cuts in one run, confined")
+    each = [a]
+    volumes = [Recorder(a)]
+    if a.two:
+        second = copy.copy(a)
+        second.work = str(Path(a.work) / "second")
+        second.no_chain = True  # the chain reads files only the fixed workload makes
+        each.append(second)
+        # Its own workload, so that one volume's bytes never pass for the other's.
+        volumes.append(Recorder(second, dm=DM + "b", port=a.port - 1, seed=a.workload_seed + 7))
     rc = 0
     if a.mode in ("record", "all"):
-        Recorder(a).run()
-    if a.mode in ("cuts", "all"):
-        rc = cuts(a)
-    if a.mode == "chain" or (a.mode == "all" and not a.no_chain):
-        chain_record(a)
-        rc |= cuts(a, 2)
+        record(a, volumes)
+    for n, one in enumerate(each):
+        if a.two:
+            print(f"== volume {n + 1} of {len(each)}", flush=True)
+        if one.mode in ("cuts", "all"):
+            rc |= cuts(one)
+        if one.mode == "chain" or (one.mode == "all" and not one.no_chain):
+            chain_record(one)
+            rc |= cuts(one, 2)
     sys.exit(rc)
 
 

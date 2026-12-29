@@ -61,6 +61,12 @@ if [ "$ONLYMUT" = 0 ]; then
   for f in log.img base.img; do zstd -q -T0 "/var/tmp/pc-good/$f" -o "$OUT/good/$f.zst" 2>/dev/null || true; done
   echo "baseline exit $rc"
   { [ "$rc" = 0 ] && finished "$OUT/good.log"; } || gate "baseline exit $rc (red or did not finish)"
+  echo "== two volumes of one server, confined"
+  rc=0
+  sudo mkdir -p /var/lib/pc-two
+  $PY all --work /var/lib/pc-two/w --server "$OUT/bin/good" --confined --two --variants "$VARIANTS" --jobs "$JOBS" --limit "$LIMIT" --excl --port 24449 $NOSERVER >"$OUT/two.log" 2>&1 || rc=$?
+  grep -E "^(== |RED|NOT RUN|recorded|[0-9]+ images|[0-9]+ jobs)" "$OUT/two.log" | head -20
+  { [ "$rc" = 0 ] && [ "$(grep -c "^[0-9]* jobs: " "$OUT/two.log")" -ge 2 ]; } || gate "two volumes exit $rc (red or did not finish)"
 else
   "${BUILD[@]}" >/dev/null 2>&1 || true
   cp "$CARGO_TARGET_DIR/release/glidenfs" "$OUT/bin/good" 2>/dev/null || true
