@@ -73,7 +73,9 @@ touch /srv/owners/e1/.glidenfs-key /srv/owners/e1/.glidenfs-epoch
 refuses old-layout "no other layout is converted" $one
 rm /srv/owners/e1/.glidenfs-key /srv/owners/e1/.glidenfs-epoch
 mv /srv/owners/e1/kept /srv/owners/e1/private
-IDS=1000 refuses range-over-a-user "not free" $one
+useradd -M -u 400000005 gnfs-gate-range || exit 1
+IDS=400000000 refuses range-over-a-user "not free" $one
+userdel gnfs-gate-range
 IDS=100000 refuses range-over-subuid "not free" $one
 check first-volume-added $glidenfs add --control $sock --ids $ids $one
 refuses shared-root "REFUSED ADD $ip 20492 exists" "$ip" 20492 /srv/owners/e1 "$ip"
