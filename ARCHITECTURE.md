@@ -125,14 +125,14 @@ happened. RFC 8881 allows this for a server that does not persist its reply
 cache, which this one says it does not (CREATE_SESSION clears
 `CREATE_SESSION4_FLAG_PERSIST`): "true and complete EOS is not possible unless
 the server persists the reply cache" (§2.10.6.1.3, §2.10.6.5). Under a
-create, rename, unlink load on Linux 6.12 clients, 8 volumes (measured when
-each volume had its own process):
+create, rename, unlink load on Linux 6.12 clients, 8 volumes (measured before
+one server served every volume, and not run again):
 
 | Restart | Calls that failed |
 | --- | --- |
 | Planned (SIGTERM, drain), 30 whole-server restarts | none |
 | Linux nfsd, 30 planned restarts | none |
-| One volume's server killed, 100 kills | 20 `unlink`, 14 `rename` |
+| One volume restarted by a kill, 100 kills | 20 `unlink`, 14 `rename` |
 | Linux nfsd server crashed and rebooted, 8 times | 3 `unlink` |
 
 Ending this needs a persistent reply cache: each non-idempotent reply made
@@ -341,8 +341,8 @@ exam runs, nor the server's `STOP` and `resume`, which have their own tests.
 ## Real file owners
 
 Each request acts as the user its AUTH_SYS body names, and the Linux kernel
-decides what that user may do. Every export is served by a process confined to
-its own user namespace and two mounts.
+decides what that user may do. One server process serves every volume, confined
+to the volumes' mounts.
 
 | Program | Runs as | Does |
 |---|---|---|
@@ -357,8 +357,8 @@ its own user namespace and two mounts.
   and no subordinate id. All volumes of a server share it: what keeps one
   volume's ids from another's files is that each is its own file system,
   reached only through that volume's mounts.
-- **Mounts.** util-linux 2.39 or later sets the id maps inside a mount
-  namespace of a helper process, so nothing reaches the host's mount table. An
+- **Mounts.** `glidenfs add` makes them with util-linux 2.39 or later, in a mount
+  namespace of its own, so nothing reaches the host's mount table. An
   object the host moves out of such a mount reads back as `/`: a wire handle to
   it is `STALE`.
 - **Launchers** may `chown` a new
@@ -580,9 +580,8 @@ This separates protocol state. In default mode anyone able to reach both listene
 both volumes. The unconfined fixture maps every request to the server's OS identity.
 AUTH_SYS, source addresses and port numbers alone are insufficient for
 production access control. Production needs a trusted client-to-export grant,
-revocation and containment. A compromised export process holds only its own
-export's listener, lock and state, but every process runs as one user, so
-this is fault isolation, not a security boundary between tenants.
+revocation and containment. This is no boundary against code that takes over
+the server, which [reaches every volume it serves](#what-hostile-code-in-the-server-can-do).
 
 ### What ACCESS reports
 
@@ -661,7 +660,7 @@ All shared protocol state of an export is one value,
 [`glidenfs_state::State`](crates/state/src/lib.rs): client records, sessions,
 slots, leases, opens, byte-range locks, stateids, the recovery book, courtesy
 standing and the reservations of running requests. It is `no_std`, so no file,
-socket or thread exists inside it. [`core.rs`](crates/glidenfs/src/core.rs) is
+socket or thread exists inside it. [`core`](crates/glidenfs/src/core.rs) is
 the only module that locks it, one lock per export:
 
 1. `Core::admit` decides SEQUENCE: run, replay, or refuse.
@@ -678,8 +677,8 @@ it, at most 10 s before it answers DELAY. Only running requests hold anything,
 so no cycle of waits can form. What State lets go of (descriptors, cached
 replies, files whose last open ended) is released after the lock is dropped,
 except that a removed file's handle is forgotten under it, so that no new open
-comes in between. A panic while the state is half changed ends the process and
-recovery takes over. Every table has a count limit, a byte limit and a
+comes in between. A panic while the state is half changed fences the volume,
+which closes and opens again from disk. Every table has a count limit, a byte limit and a
 per-principal share (`bounded.rs`). What a request takes (its slot record,
 stateids, ranges and handles) is charged to the principal of the client it acts
 for, whichever granted principal sent it.
@@ -688,7 +687,7 @@ for, whichever granted principal sent it.
 
 One thread at a time holds a connection's reading side, reads each record and admits it:
 SEQUENCE takes the slot there, so a retry that follows is answered DELAY or from the cache.
-The operations after SEQUENCE run on that thread or on one of the export's workers (below),
+The operations after SEQUENCE run on that thread or on another of the loop's (below),
 so one connection executes many COMPOUNDs at once. The path from socket to reply is mapped at
 the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
 
@@ -1154,18 +1153,14 @@ A storage errno that no rule expects, answered NFS4ERR_IO, is reported as
 `storage_errors`; a descriptor or memory shortage, answered NFS4ERR_DELAY, as
 `resource_errors`. Both are counted per export, name the NFS operation number
 and the errno, and are logged at the first, second, fourth, eighth... event.
-Each listener checks
-for cancellation during its one-second poll cycle. Scoped threads keep
-the process alive while admitted work drains. A weak socket reference
-per live connection allows cancelling reads without duplicating file
-descriptors. The last stop check after reading the record determines
-admission. A started request attempts to finish the reply, including
-short writes. A blocked syscall can delay
-exit. No fixed upper bound or delivery guarantee follows from the idle
-shutdown test. After joining its workers each listener drains outstanding
-writeback descriptors, continuing past individual errors, and then syncs the
-filesystem, so what an earlier process of the export left in the page cache is
-on disk too. A failed sync
+A stop drops the volume's
+listener, ends its connections and waits until none is left and no tick of its
+leases runs. A request already started attempts to finish its reply, including
+short writes; a blocked syscall can delay that, and no fixed upper bound or
+delivery guarantee follows from the idle shutdown test. The volume then drains
+its outstanding writeback descriptors, continuing past individual errors, and
+syncs the filesystem, so what an earlier process left in the page cache is on
+disk too. A failed sync
 during service or shutdown makes the exit unsuccessful. This flushes files
 to the mounted filesystem. Draining GlideFS to object storage remains the
 storage owner's responsibility.
@@ -1818,11 +1813,10 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 - Namespace changes can hold directory locks over I/O. State's lock is never
   held over I/O. There is no cross-export lock. Slow-storage and overload
   behavior need multi-client measurements.
-- A 64 MiB share holds 1,024 sessions of 16 slots, or 283 of 64
-  (236,544 bytes each); the 256-export case leaves each export 2 MiB, 35
-  sessions of 16 slots. The charge covers
-  cached replies, request identities and slot records, not allocator overhead,
-  stacks or filesystem state.
+- One volume's sessions reserve at most 64 MiB: 1,024 sessions of 16 slots, or
+  283 of 64 (236,544 bytes each). What all volumes reserve together comes from
+  the state memory pool. The charge covers cached replies, request identities and
+  slot records, not allocator overhead, stacks or filesystem state.
 - The [delayed writeback test](verify/linux/README.md#delayed-writeback)
   uses disposable ext4 images. Successful calls and matching readback do not establish end-to-end crash
   durability on the underlying block store. Exclusive creation across
