@@ -432,8 +432,9 @@ pub(super) fn take(serving: &mut Serving, offered: Offered, args: &[OsString]) -
     let event = match receive(&socket) {
         Ok(Some((Message::Commit, _))) => NewEvent::Commit,
         Ok(Some((Message::Abort(_), _))) => NewEvent::Abort,
-        Ok(None) => NewEvent::Lost { dead: dead(&old) },
-        Ok(Some(_)) | Err(_) => NewEvent::Failed,
+        // A broken socket says no more than one hung up.
+        Ok(None) | Err(_) => NewEvent::Lost { dead: dead(&old) },
+        Ok(Some(_)) => NewEvent::Failed,
     };
     if new_step(state, event).1 != NewDoes::Serve {
         leave(&socket, "the old server did not commit");

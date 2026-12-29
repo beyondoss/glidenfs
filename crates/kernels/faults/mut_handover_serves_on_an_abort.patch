@@ -1,0 +1,13 @@
+verus: refused
+tests: exactly_one_server_serves_through_every_crash
+--- a/crates/kernels/src/handover.rs
++++ b/crates/kernels/src/handover.rs
+@@ -146,7 +146,7 @@
+         (New::Gone, _) => (New::Gone, NewDoes::Nothing),
+         (New::Serving, _) => (New::Serving, NewDoes::Nothing),
+         (New::Loading, NewEvent::Loaded) => (New::Ready, NewDoes::SayReady),
+-        (New::Ready, NewEvent::Commit) => (New::Serving, NewDoes::Serve),
++        (New::Ready, NewEvent::Commit | NewEvent::Abort) => (New::Serving, NewDoes::Serve),
+         (New::Ready, NewEvent::Lost { dead: true }) => (New::Serving, NewDoes::Serve),
+         (New::Ready, NewEvent::Loaded) => (New::Ready, NewDoes::Nothing),
+         _ => (New::Gone, NewDoes::Exit),
