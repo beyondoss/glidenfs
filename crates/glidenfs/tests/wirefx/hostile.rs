@@ -69,6 +69,8 @@ fn measure(c: &mut Client, first: usize) -> Res<(Duration, Duration)> {
 #[derive(Default)]
 struct Held {
     opens: Vec<Open>,
+    /// What the first OPEN refused was answered.
+    full: u32,
     locks: Vec<(Vec<u8>, StateId, u64)>,
     sockets: Vec<Conn>,
 }
@@ -84,7 +86,7 @@ fn attack(c: &mut Client, port: u16) -> Res<Held> {
             let name = format!("h{n}");
             match c.try_open(BOTH, DENY_NONE, b"hostile", How::Create(name.as_bytes()))? {
                 Ok(open) => held.opens.push(open),
-                Err(_) => opening = false,
+                Err(status) => (opening, held.full) = (false, status),
             }
         }
         let Some(open) = held.opens.first() else {
@@ -170,7 +172,9 @@ fn one_volume_taking_everything_leaves_its_neighbour_served() -> Res<()> {
     if held.opens.len() == MOST && held.locks.len() == MOST {
         return fail("nothing was refused");
     }
-    // The machine's pool is one of them: the volume's own tables are larger.
+    // The machine's pool is one of them: the volume's own tables are larger,
+    // and a full one of those would answer OPEN with NFS4ERR_DQUOT.
+    assert_eq!(held.full, nfs::DELAY, "what refused the OPEN");
     server.says("process_memory_refused")?;
     // Pools of 8 and 4 MiB, and as much again for what is not pooled: small
     // buffers, thread stacks and the allocator's slack.
