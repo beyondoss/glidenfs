@@ -153,6 +153,7 @@ pub(super) fn accept(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
 
     /// The bound on a listener's connections, apart from the permit pool: at
     /// 1,088 the next is refused even where the pool has a free permit. Kept

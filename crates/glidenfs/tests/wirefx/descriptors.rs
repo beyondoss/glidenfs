@@ -55,8 +55,8 @@ fn one_program_holds_more_than_128_and_more_than_1024_files_open() -> Res<()> {
 #[test]
 fn past_the_open_limit_the_answer_ends_and_a_close_makes_room() -> Res<()> {
     let limit = 512;
-    // Each export's process has the limit to itself.
-    let opens = glidenfs_kernels::descriptors::plan(limit, 1)
+    // The process's limit, divided among its pools.
+    let opens = glidenfs_kernels::descriptors::plan(limit)
         .ok_or("no plan")?
         .opens;
     let server = Limited::start("past", 2, (limit, limit))?;
@@ -93,7 +93,7 @@ fn past_the_open_limit_the_answer_ends_and_a_close_makes_room() -> Res<()> {
 }
 
 // A limit too small to serve ends startup, and the message names the least
-// one that does: 112 for one export.
+// one that does: 257.
 #[test]
 fn a_descriptor_limit_too_small_to_serve_refuses_to_start() -> Res<()> {
     let (mut command, _) = Limited::command("small", 1, (64, 64))?;
@@ -119,7 +119,7 @@ fn a_descriptor_limit_too_small_to_serve_refuses_to_start() -> Res<()> {
         .read_to_string(&mut why)
         .map_err(|e| e.to_string())?;
     let status = child.wait().map_err(|e| e.to_string())?;
-    if status.success() || !why.contains("need at least 112") {
+    if status.success() || !why.contains("needs at least 257") {
         return fail(format!("{status}: {why}"));
     }
     Ok(())

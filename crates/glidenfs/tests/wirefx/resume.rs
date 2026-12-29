@@ -97,7 +97,7 @@ fn rejoin(client: &mut Client, folder: &Folder) -> Res<()> {
 
 fn served(name: &str) -> Res<(Folder, Launched)> {
     let folder = folders(name, 1)?.pop().ok_or("no folder")?;
-    let server = Launched::start(1, &[&folder])?;
+    let server = Launched::start(&[&folder])?;
     server.ready(&[&folder])?;
     Ok((folder, server))
 }
@@ -124,8 +124,7 @@ fn a_resumed_export_keeps_clients_opens_and_locks() -> Res<()> {
         let resume = server.resume()?;
         server.terminate()?;
         assert!(server.exit()?.success());
-        server = Launched::start(1, &[])?;
-        server.ready(&[])?;
+        server = Launched::start(&[])?;
         server.serve(&a, &resume)?;
         assert!(emptied(&a.root)?, "round {round}: still there");
         rejoin(&mut holder.client, &a)?;
@@ -239,8 +238,7 @@ fn an_open_that_cannot_be_made_again_leaves_its_lock_to_be_reclaimed() -> Res<()
         assert!(server.exit()?.success());
         let fault = format!("resume-open=errno:{errno}");
         let env = [("GLIDENFS_FAULT", fault.as_str())];
-        server = Launched::with_env(1, &["--recovery"], &[], &env)?;
-        server.ready(&[])?;
+        server = Launched::with_env(&["--recovery"], &[], &env)?;
         server.serve(&a, &resume)?;
         let mut rival = a.client(b"rival", false)?;
         let refused = open_fh(&mut rival, &holder.fh, WRITE)?.0;

@@ -6,6 +6,8 @@ mod access;
 pub(crate) mod commands;
 mod confine;
 mod control;
+#[cfg(feature = "fixture")]
+mod fault;
 mod gate;
 mod instance;
 pub(crate) mod owned;
@@ -13,7 +15,7 @@ pub(crate) mod protocol;
 mod setup;
 mod volumes;
 
-use crate::{export::Export, rpc};
+use crate::rpc;
 pub(crate) use access::MOST_PEERS;
 use glidenfs_kernels::{descriptors::Plan, identity::Window};
 use rustix::{
@@ -64,7 +66,7 @@ pub(crate) fn say(line: std::fmt::Arguments<'_>) -> io::Result<()> {
 /// Once a second, drop expired leases: the loop does so for what it serves,
 /// and tests for what they drive by hand.
 #[cfg(test)]
-pub(crate) fn expire_leases(export: Option<&Export>) {
+pub(crate) fn expire_leases(export: Option<&crate::export::Export>) {
     if let Some(export) = export {
         export.core.tick_if_due();
         if let Some(owners) = &export.owners {
@@ -77,13 +79,22 @@ pub(crate) fn expire_leases(export: Option<&Export>) {
 /// side by side. `args` is `--control SOCKET --ids BASE[:COUNT]` and the
 /// server's flags. `READY` on stdout says that the socket takes commands.
 pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
-    let [control, socket, ids, window, rest @ ..] = args else {
+    let [control, socket, rest @ ..] = args else {
         return Err(usage());
     };
-    if control != "--control" || ids != "--ids" {
+    if control != "--control" {
         return Err(usage());
     }
-    let window = protocol::window(window).ok_or_else(usage)?;
+    let (window, rest) = match rest {
+        [ids, window, rest @ ..] if ids == "--ids" => {
+            (Some(protocol::window(window).ok_or_else(usage)?), rest)
+        }
+        // A fixture without `--ids` serves unconfined, by path (`direct`).
+        #[cfg(feature = "fixture")]
+        _ => (None, rest),
+        #[cfg(not(feature = "fixture"))]
+        _ => return Err(usage()),
+    };
     let (flags, rest) = Flags::parse(rest)?;
     if !rest.is_empty() {
         return Err(usage());
@@ -93,10 +104,12 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let bound = control::bind(Path::new(socket))?;
     let signalled = termination()?;
     let plan = crate::descriptors::plan()?;
-    confine::isolate()?;
-    confine::confine(window)?;
+    if let Some(window) = window {
+        confine::isolate()?;
+        confine::confine(window)?;
+    }
     let control = bound.listen()?;
-    let serving = Serving::new(flags, Some(window), &plan)?;
+    let serving = Serving::new(flags, window, &plan)?;
     say(format_args!("READY"))?;
     serving.run(stop, Some(control), Some(signalled))
 }
@@ -258,8 +271,11 @@ fn beat(watched: Watched, mail: Mail) -> io::Result<()> {
                 let Ok(now) = crate::sync::lock_io(&watched).map(|w| w.clone()) else {
                     return;
                 };
-                for (name, (instance, export)) in now {
-                    if let Some(export) = export.upgrade() {
+                for (name, watch) in now {
+                    let instance = watch.instance;
+                    if let Some(export) = watch.export.upgrade() {
+                        #[cfg(feature = "fixture")]
+                        fault::at_beat(&export.fence, &watch.root);
                         let busy = export.fence.run("beat", || export.core.busy());
                         if let Some(busy) = busy {
                             mail.send(Done::Beat(name, instance, busy));
@@ -357,7 +373,7 @@ mod tests;
 #[cfg(feature = "fixture")]
 #[test]
 fn paired_peers_are_explicit_and_recovery_guest_only() {
-    use super::access::Peers;
+    use access::Peers;
     use std::net::Ipv4Addr;
     let pair = "10.0.2.2,10.0.2.3";
     for (guest, recovery) in [(false, false), (false, true), (true, false)] {

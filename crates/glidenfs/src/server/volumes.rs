@@ -72,7 +72,16 @@ impl Mail {
 }
 
 /// The instances to ask whether clients hold them, by name and number.
-pub(super) type Watched = Arc<crate::sync::Ranked<HashMap<Name, (u64, Weak<Export>)>>>;
+pub(super) type Watched = Arc<crate::sync::Ranked<HashMap<Name, Watch>>>;
+
+#[derive(Clone)]
+pub(super) struct Watch {
+    pub(super) instance: u64,
+    pub(super) export: Weak<Export>,
+    /// Where a fixture's fault file is.
+    #[cfg(feature = "fixture")]
+    pub(super) root: String,
+}
 
 struct Entry {
     tenancy: Tenancy,
@@ -483,7 +492,13 @@ impl Volumes {
         let ports = export.volume.ports();
         let accept = gate::accept(access, ports, self.connections.share(), served.clone());
         let listening = self.event_loop.listen(listener, Box::new(accept))?;
-        crate::sync::lock_io(&self.watched)?.insert(name, (instance, Arc::downgrade(&export)));
+        let watch = Watch {
+            instance,
+            export: Arc::downgrade(&export),
+            #[cfg(feature = "fixture")]
+            root: entry.spec.root.clone(),
+        };
+        crate::sync::lock_io(&self.watched)?.insert(name, watch);
         entry.identity = identity;
         entry.serving = Some(Serving {
             listening,

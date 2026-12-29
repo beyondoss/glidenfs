@@ -113,8 +113,7 @@ fn a_peer_added_after_a_crash_leaves_the_first_its_state() -> Res<()> {
     let folders = folders("grant-added", 1)?;
     let folder = folders.first().ok_or("no folder")?;
     let flags = ["--recovery", "--attested"];
-    let mut server = Launched::with_flags(1, &flags, &[])?;
-    server.expect("READY")?;
+    let mut server = Launched::with_flags(&flags, &[])?;
     add(&mut server, folder, ONE_PEER)?;
     let mut a = join(folder.port, &folder.root, b"a", None, false)?;
     let fh = hold(&mut a, b"held")?;
@@ -122,8 +121,7 @@ fn a_peer_added_after_a_crash_leaves_the_first_its_state() -> Res<()> {
     signal(server.child.id(), rustix::process::Signal::KILL)?;
     server.exit()?;
 
-    let mut server = Launched::with_flags(1, &flags, &[])?;
-    server.expect("READY")?;
+    let mut server = Launched::with_flags(&flags, &[])?;
     add(&mut server, folder, TWO_PEERS)?;
     let mut a = join(folder.port, &folder.root, b"a", None, true)?;
     let mut b = join(folder.port, &folder.root, b"b", Some(OTHER), true)?;

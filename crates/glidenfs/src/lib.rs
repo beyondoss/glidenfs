@@ -84,6 +84,9 @@ pub fn run(
 ) -> std::io::Result<()> {
     match args.split_first() {
         Some((first, rest)) if first == "add" => add::run(rest),
+        // A fixture's server also takes its volumes on the command line.
+        #[cfg(feature = "fixture")]
+        Some((first, _)) if first != "--control" => serve_until(args, stop),
         _ => server::run(args, stop),
     }
 }

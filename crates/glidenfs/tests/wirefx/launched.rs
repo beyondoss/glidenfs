@@ -1,18 +1,19 @@
-//! The server binary as a launcher drives it: its stdin and stdout, what it
-//! says on stderr, and what its processes hold open.
+//! The server binary as a launcher drives it: its control socket, what it says
+//! on stderr, and what it holds open.
 use crate::wire::{Boot, Client, Res, fail};
 use std::{
     cell::RefCell,
     collections::VecDeque,
     io::{BufRead, BufReader, IoSlice, Write},
     net::{TcpListener, TcpStream},
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::net::UnixStream,
-    },
+    os::{fd::AsFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -46,8 +47,8 @@ impl Folder {
 
 pub(crate) struct Launched {
     pub(crate) child: Child,
-    /// A socket, as a launcher's is, so descriptors can go with a line.
-    stdin: Option<UnixStream>,
+    /// The control socket.
+    control: Option<UnixStream>,
     lines: mpsc::Receiver<String>,
     said: Arc<Mutex<String>>,
     /// `BUSY` and `IDLE` lines, which come between any others, not yet asked
@@ -58,46 +59,39 @@ pub(crate) struct Launched {
 }
 
 impl Launched {
-    /// `--launcher SLOTS --recovery` with `folders` on the command line.
-    pub(crate) fn start(slots: usize, folders: &[&Folder]) -> Res<Self> {
-        Self::with_flags(slots, &["--recovery"], folders)
+    /// A server with `--recovery`, unconfined, with `folders` added.
+    pub(crate) fn start(folders: &[&Folder]) -> Res<Self> {
+        Self::with_flags(&["--recovery"], folders)
     }
 
-    pub(crate) fn with_flags(slots: usize, flags: &[&str], folders: &[&Folder]) -> Res<Self> {
-        Self::with_env(slots, flags, folders, &[])
+    pub(crate) fn with_flags(flags: &[&str], folders: &[&Folder]) -> Res<Self> {
+        Self::with_env(flags, folders, &[])
     }
 
     /// The same with `env` added to the server's environment.
     pub(crate) fn with_env(
-        slots: usize,
         flags: &[&str],
         folders: &[&Folder],
         env: &[(&str, &str)],
     ) -> Res<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        // Short: a socket's path has 107 bytes.
+        let path = std::env::temp_dir().join(format!(
+            "gnfs-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
-        command.args(["--launcher", &slots.to_string()]).args(flags);
+        command.arg("--control").arg(&path).args(flags);
         command.envs(env.iter().copied());
-        for folder in folders {
-            command.arg(LO).arg(folder.port.to_string());
-            command.arg(&folder.root).arg(LO);
-        }
-        let (stdin, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
         let mut child = command
-            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())?;
-        // The command holds the server's end until it is dropped.
-        drop(command);
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
-        let (send, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let _ = send.send(line);
-            }
-        });
         let said = Arc::new(Mutex::new(String::new()));
         let log = Arc::clone(&said);
         std::thread::spawn(move || {
@@ -107,19 +101,40 @@ impl Launched {
                 log.push('\n');
             }
         });
-        Ok(Self {
-            stdin: Some(stdin),
+        let mut ready = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut ready)
+            .map_err(|e| e.to_string())?;
+        if ready.trim() != "READY" {
+            let _ = child.kill();
+            let _ = child.wait();
+            return fail(format!("the server did not start: {ready:?}"));
+        }
+        let control = UnixStream::connect(&path).map_err(|e| e.to_string())?;
+        let taken = control.try_clone().map_err(|e| e.to_string())?;
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(taken).lines().map_while(Result::ok) {
+                let _ = send.send(line);
+            }
+        });
+        let mut server = Self {
+            control: Some(control),
             child,
             lines,
             said,
             words: RefCell::default(),
             token: RefCell::default(),
-        })
+        };
+        for folder in folders {
+            server.add(folder, "")?;
+        }
+        Ok(server)
     }
 
     pub(crate) fn tell(&mut self, line: &str) -> Res<()> {
-        let stdin = self.stdin.as_mut().ok_or("the pipe is closed")?;
-        stdin
+        let control = self.control.as_mut().ok_or("the socket is closed")?;
+        control
             .write_all(format!("{line}\n").as_bytes())
             .map_err(|e| e.to_string())
     }
@@ -134,9 +149,9 @@ impl Launched {
         if !ancillary.push(SendAncillaryMessage::ScmRights(&fds)) {
             return fail("no room for the descriptor");
         }
-        let stdin = self.stdin.as_ref().ok_or("the pipe is closed")?;
+        let control = self.control.as_ref().ok_or("the socket is closed")?;
         sendmsg(
-            stdin,
+            control,
             &[IoSlice::new(line.as_bytes())],
             &mut ancillary,
             SendFlags::NOSIGNAL,
@@ -146,11 +161,11 @@ impl Launched {
     }
 
     /// The launcher goes away.
+    /// Close the control connection, which the server does not mind.
     pub(crate) fn hang_up(&mut self) {
-        self.stdin = None;
+        self.control = None;
     }
 
-    /// The next line that is neither `BUSY` nor `IDLE`.
     pub(crate) fn line(&self) -> Res<String> {
         loop {
             let line = self.next()?;
@@ -243,14 +258,13 @@ impl Launched {
         }
     }
 
-    /// The `READY` of each export, then the server's.
+    /// The `READY` of each export.
     pub(crate) fn ready(&self, folders: &[&Folder]) -> Res<()> {
         let each: Vec<_> = folders
             .iter()
             .map(|f| format!("READY {LO} {}", f.port))
             .collect();
-        self.expect_all(&each)?;
-        self.expect("READY")
+        self.expect_all(&each)
     }
 
     /// `ADD` the folder, with `extra` words after its grant.
@@ -296,43 +310,13 @@ impl Launched {
         Ok(())
     }
 
-    /// The processes this server has started and not reaped.
-    pub(crate) fn processes(&self) -> Vec<u32> {
-        let pid = self.child.id();
-        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .collect()
-    }
-
-    /// The process serving `folder`.
-    pub(crate) fn process(&self, folder: &Folder) -> Res<u32> {
-        let port = format!("\0{}\0", folder.port);
-        self.processes()
-            .into_iter()
-            .find(|pid| {
-                std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
-                    .is_ok_and(|line| line.contains(&port))
-            })
-            .ok_or_else(|| "no process serves the port".to_owned())
-    }
-
-    /// Whether the server or a process of it has anything under `root` open:
-    /// a launcher could then not unmount it.
+    /// Whether the server has anything under `root` open: a launcher could
+    /// then not unmount it.
     pub(crate) fn holds(&self, root: &Path) -> Res<bool> {
-        let mut pids = self.processes();
-        pids.push(self.child.id());
-        for pid in pids {
-            let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-                continue;
-            };
-            let mut links = open.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok());
-            if links.any(|to| to.starts_with(root)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let open = std::fs::read_dir(format!("/proc/{}/fd", self.child.id()))
+            .map_err(|e| e.to_string())?;
+        let mut links = open.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok());
+        Ok(links.any(|to| to.starts_with(root)))
     }
 
     pub(crate) fn exit(&mut self) -> Res<ExitStatus> {
@@ -355,7 +339,7 @@ impl Launched {
 
 impl Drop for Launched {
     fn drop(&mut self) {
-        // Only the process this test started; its processes die with it.
+        // Only the process this test started.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

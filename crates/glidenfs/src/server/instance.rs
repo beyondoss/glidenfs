@@ -113,6 +113,8 @@ pub(super) fn open(
     restored: bool,
     saved: Option<Token>,
 ) -> io::Result<Opened> {
+    #[cfg(feature = "fixture")]
+    super::fault::at_open(&spec.root)?;
     let group = setup::group(flags, words)?;
     let opening = Opening {
         flags,
