@@ -19,7 +19,7 @@ use glidenfs_client::{
     nfs::Route,
 };
 use rustix::{
-    fs::{FlockOperation, flock},
+    fs::{FlockOperation, fcntl_lock},
     mount::{UnmountFlags, unmount},
     process::{Pid, Signal, kill_process},
 };
@@ -28,7 +28,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     net::SocketAddr,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     process::{Child, Command},
     thread,
@@ -333,44 +333,55 @@ fn idle(dir: &Path, server: &Server, count: usize) -> io::Result<()> {
     )
 }
 
-/// RFC 8881 §8.3: "the lease is renewed" only by operations the client sends,
-/// so a mount no program calls on sends its own, or the first other client to
-/// ask takes what its programs hold (§8.4.3).
+/// RFC 8881 §8.3: a lease is renewed only by what the client sends, so a mount
+/// no program calls on sends its own, or the first other client to ask takes
+/// every lock and open its programs hold (§8.4.3). A record lock of one file
+/// and an open of another, both asked of by a second mount.
 fn idle_lock(dir: &Path) -> io::Result<()> {
     const LEASE: u32 = 3;
     let server = ShortLease::new("mounts-lease", LEASE)?;
     folders(dir, 2)?;
     let mut process = client_command(dir, server.address(), 2)?.spawn()?;
     until("mounted", || mounted(dir, 2))?;
-    let open = |n: usize| {
+    let open = |n: usize, name: &str| {
         let mut how = OpenOptions::new();
         how.read(true).write(true).create(true).truncate(false);
-        how.open(target(dir, n).join("locked"))
+        how.open(target(dir, n).join(name))
     };
-    let lock = |file: &File| flock(file, FlockOperation::NonBlockingLockExclusive);
-    let mut held = open(0)?;
+    let lock = |file: &File| fcntl_lock(file, FlockOperation::NonBlockingLockExclusive);
+    let denied = Err(rustix::io::Errno::AGAIN);
+    let mut held = open(0, "locked")?;
     lock(&held)?;
-    let other = open(1)?;
-    check(
-        || "two hold the lock".into(),
-        lock(&other) == Err(rustix::io::Errno::AGAIN),
-    )?;
+    let mut opened = open(0, "opened")?;
+    opened.write_all(b"before")?;
+    opened.sync_all()?;
+    let other = open(1, "locked")?;
+    check(|| "two hold the lock".into(), lock(&other) == denied)?;
     // Nothing is called on either mount.
     thread::sleep(Duration::from_secs(3 * u64::from(LEASE)));
     let got = lock(&other);
     check(
         || format!("the lock of an idle mount was given away: {got:?}"),
-        got == Err(rustix::io::Errno::AGAIN),
+        got == denied,
     )?;
+    fs::remove_file(target(dir, 1).join("opened"))?;
     held.write_all(b"still held")?;
     held.sync_all()?;
-    drop((held, other));
+    opened.write_all(b", after")?;
+    opened.sync_all()?;
+    let mut read = [0; 13];
+    opened.read_exact_at(&mut read, 0)?;
+    check(
+        || "the open of an idle mount reads other bytes".into(),
+        &read == b"before, after",
+    )?;
+    drop((held, opened, other));
     unmount_all(dir, 2)?;
     check(
         || "the client did not end".into(),
         process.wait()?.success(),
     )?;
-    println!("MOUNTS idle for three leases: the lock stayed held");
+    println!("MOUNTS idle for three leases: the record lock and the open were kept");
     Ok(())
 }
 
