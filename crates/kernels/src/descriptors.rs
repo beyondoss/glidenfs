@@ -9,15 +9,15 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Standard streams, the control socket and its connection, the event loop's
-/// own, and files held briefly at startup.
-pub const STANDING: usize = 16;
+/// Standard streams, the control socket and its 64 clients, the pipes that
+/// wake the control thread, the event loop's own, and files held briefly.
+pub const STANDING: usize = 80;
 /// What a volume holds from ADD to STOP: its listener and the loop's copy of
 /// it, the two mounts it was opened through, its tree and private directory,
 /// and the directories its records live in.
 pub const PER_VOLUME: usize = 10;
-/// A socket and the two eventfds that may wake its threads.
-pub const PER_CONNECTION: usize = 3;
+/// Its socket: the event loop wakes its threads for all connections at once.
+pub const PER_CONNECTION: usize = 1;
 /// Connections of one volume, at most: one for each client a volume records
 /// for a restart (1,024) and 64 to spare, so that the client one past them is
 /// told why at its mount instead of finding the connection closed.
@@ -52,7 +52,7 @@ pub const SHARES: usize = 4;
 /// The least limit that serves: the standing descriptors, the fewest
 /// connections, one writeback descriptor, the transient ones, and a pool of
 /// objects four smallest tables fit, each counted twice.
-pub const MINIMUM: usize = 257;
+pub const MINIMUM: usize = 305;
 
 /// What the pools hold and what one volume may draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -33,9 +33,7 @@ use crate::{
     xdr::Output,
 };
 pub(crate) use conn::configure;
-// The single process accepts through `Loop::listen`.
-#[allow(unused_imports)]
-pub(crate) use event::{Accept, Listening, WORKER_NAME};
+pub(crate) use event::Listening;
 pub(crate) use event::{Loop, Served};
 pub(crate) use frame::ReplyFrame;
 use glidenfs_kernels::admission::Principal;

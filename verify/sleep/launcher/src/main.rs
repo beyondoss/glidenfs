@@ -23,9 +23,7 @@ mod store;
 use config::{Args, Volumes};
 use disk::Disks;
 use gate::Gates;
-use glidenfs_kernels::{
-    sleep::{self, Action, End, Event, Phase},
-};
+use glidenfs_kernels::sleep::{self, Action, End, Event, Phase};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     process::{Resource, getrlimit, setrlimit},

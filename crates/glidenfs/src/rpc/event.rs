@@ -68,7 +68,6 @@ struct Acceptor {
 #[derive(Clone)]
 enum Entry {
     Conn(Arc<Conn>),
-    #[allow(dead_code)]
     Listener(Arc<Acceptor>),
 }
 
@@ -159,8 +158,6 @@ impl Loop {
 
     /// Accept from `listener` on the loop's threads, one call of `accept` at a
     /// time, until the returned value drops.
-    // The single process (lane ONE) accepts through it.
-    #[allow(dead_code)]
     pub(crate) fn listen(
         self: &Arc<Self>,
         listener: TcpListener,
@@ -491,7 +488,6 @@ fn tick(export: &Export) {
 
 /// A listener on the loop. Dropping it closes the listener, after a call of
 /// its `accept` that is running returns.
-#[allow(dead_code)]
 pub(crate) struct Listening {
     event_loop: Arc<Loop>,
     token: u64,

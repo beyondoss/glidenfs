@@ -220,3 +220,6 @@ fn filter() -> io::Result<Vec<sock_filter>> {
     ]);
     Ok(program)
 }
+
+#[cfg(test)]
+mod tests;

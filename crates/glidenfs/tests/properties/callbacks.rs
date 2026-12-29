@@ -26,6 +26,9 @@ const CB_RECALL_SLOT: u32 = 10;
 /// after one.
 const FIRST_WAIT: Duration = Duration::from_millis(300);
 const NEXT_WAIT: Duration = Duration::from_millis(60);
+/// How long the back connection sends nothing before a recall is wanted: long
+/// enough that the threads which served the bind are asleep again.
+const IDLE: Duration = Duration::from_secs(2);
 /// A fore-channel request must be answered within this, whatever the
 /// callback connection is doing.
 const FORE_DEADLINE: Duration = Duration::from_secs(10);
@@ -208,21 +211,23 @@ fn fill(client: &mut Client) -> Res<usize> {
 struct Rig {
     client: Client,
     back: Option<Conn>,
-    port: u16,
+    /// The export the client under test is on.
+    at: (u16, PathBuf),
     session: [u8; 16],
     /// The last CB_SEQUENCE seen on the slot: its sequence id, and whether
     /// the client's answer to it was the right reply.
     last: Option<(u32, bool)>,
     /// The sessions that make the export run out of room.
     fillers: Vec<Client>,
+    /// Every callback operation heard.
+    seen: Vec<u32>,
 }
 
 impl Rig {
     fn new(farm: &Farm) -> Res<Self> {
         let at = farm.exports.first().cloned().ok_or("export")?;
-        let port = at.0;
         let boot = Boot {
-            at: Some(at),
+            at: Some(at.clone()),
             callback: Some(CB_PROGRAM),
             ..Boot::default()
         };
@@ -231,10 +236,11 @@ impl Rig {
         let mut rig = Self {
             client,
             back: None,
-            port,
+            at,
             session,
             last: None,
             fillers: Vec::new(),
+            seen: Vec::new(),
         };
         rig.bind()?;
         Ok(rig)
@@ -242,7 +248,7 @@ impl Rig {
 
     /// Bind a new connection as the session's back channel (§18.34).
     fn bind(&mut self) -> Res<()> {
-        let mut conn = Conn::open_at(self.port)?;
+        let mut conn = Conn::open_at(self.at.0)?;
         let mut ops = Enc::default();
         ops.word(BIND_CONN_TO_SESSION)
             .fixed(&self.session)
@@ -265,8 +271,7 @@ impl Rig {
             Trigger::Rebind => self.bind(),
             Trigger::Pressure => {
                 if self.fillers.is_empty() {
-                    let at = farm()?.exports.first().cloned().ok_or("export")?;
-                    self.fillers.push(filler(at)?);
+                    self.fillers.push(filler(self.at.clone())?);
                 }
                 fill(self.fillers.first_mut().ok_or("filler")?).map(drop)
             }
@@ -314,6 +319,7 @@ impl Rig {
                 1 => check_compound(&call, self.session, &mut self.last)?,
                 other => return Err(format!("callback procedure {other}")),
             };
+            self.seen.extend_from_slice(&ops);
             let seq = self.last.map_or(0, |(s, _)| s);
             let good = good_reply(&call, &ops, self.session, seq);
             let (answer, framing) = round
@@ -392,6 +398,31 @@ fn a_misbehaving_callback_client_cannot_stop_the_server(tc: TestCase) {
             return Err(format!("a fresh directory lists {names:?}"));
         }
         Ok(())
+    });
+}
+
+/// RFC 8881 §20.8: CB_RECALL_SLOT is the server's to send when it wants slots
+/// back, whether or not the back connection has carried anything lately. The
+/// bound connection is left silent, so only the server can move it.
+#[test]
+fn a_recall_reaches_a_back_connection_that_has_been_idle() {
+    check(|| {
+        // Its own server: client owners are per server.
+        let farm = Farm::start("idle-recall", 1)?;
+        let mut rig = Rig::new(&farm)?;
+        let good = |trigger| Round {
+            trigger,
+            answers: vec![(Answer::Good, Framing::Whole)],
+        };
+        // The probe of the new path, answered.
+        rig.round(&good(Trigger::Ctl))?;
+        std::thread::sleep(IDLE);
+        rig.seen.clear();
+        rig.round(&good(Trigger::Pressure))?;
+        if !rig.seen.contains(&CB_RECALL_SLOT) {
+            return Err(format!("no CB_RECALL_SLOT; heard {:?}", rig.seen));
+        }
+        rig.leave()
     });
 }
 
