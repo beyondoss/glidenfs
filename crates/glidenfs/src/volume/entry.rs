@@ -5,7 +5,7 @@ use super::execute::Pinned;
 use super::redo::{MADE, made_value};
 use super::staged::staged_name;
 use super::*;
-use crate::owner::{Ownership, applied::Made, parents::Changed};
+use crate::owner::{Ownership, applied::Made, parents::Changed, touched::Written};
 use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
 use disk::entry::Staged;
 use glidenfs_kernels::ownership::{
@@ -31,7 +31,7 @@ pub(crate) struct Placed {
     pub(super) first: Option<Target>,
     pub(super) second: Option<Target>,
     /// For a write: the descriptor held for its write-out.
-    writer: Option<Arc<File>>,
+    writer: Option<Arc<Written>>,
 }
 
 impl Placed {
@@ -40,7 +40,7 @@ impl Placed {
         self.first.as_ref().map(|(id, pin)| (*id, &***pin))
     }
 
-    pub(crate) fn writes_to(&mut self, file: Arc<File>) {
+    pub(crate) fn writes_to(&mut self, file: Arc<Written>) {
         self.writer = Some(file);
     }
 }

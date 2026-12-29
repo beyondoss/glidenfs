@@ -1,0 +1,21 @@
+A connection's deadline is asked for after it is served, so one reported as
+failed stays served, with no deadline.
+server: nfs::tests::dispatch::a_connection_refused_at_join_is_not_left_served
+--- a/crates/glidenfs/src/rpc/event.rs
++++ b/crates/glidenfs/src/rpc/event.rs
+@@ -556,7 +556,6 @@ impl Served {
+         let token = event_loop.token();
+         // Asked before anything is taken: a connection reported as failed is
+         // not left served, with no deadline.
+-        let due = socket.preauth_left()?.or(socket.timeouts().0);
+         if !volume.join(token, Arc::clone(&socket)) {
+             return Err(io::Error::other("the volume is closing"));
+         }
+@@ -581,6 +580,7 @@ impl Served {
+             return Err(e.into());
+         }
+         // Its pre-authentication deadline, or idle timeout, starts now.
++        let due = conn.socket().preauth_left()?.or(conn.socket().timeouts().0);
+         if let Some(due) = due {
+             event_loop.at(after(Instant::now(), due), token);
+         }

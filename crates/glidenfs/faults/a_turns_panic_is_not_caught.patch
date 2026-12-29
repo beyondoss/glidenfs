@@ -1,0 +1,14 @@
+A panic between two requests of a connection is caught by no fence.
+server: nfs::tests::dispatch::a_panic_outside_a_request_fences_the_volume_and_ends_the_connection
+--- a/crates/glidenfs/src/rpc/conn.rs
++++ b/crates/glidenfs/src/rpc/conn.rs
+@@ -214,7 +214,8 @@ impl Conn {
+         // Each request runs in its volume's fence. A panic in the rest of a
+         // turn loses the connection's state: the volume is fenced, and the
+         // connection goes rather than stay with no one to read it.
+-        if catch_unwind(AssertUnwindSafe(|| self.turns(writable))).is_err() {
++        self.turns(writable);
++        if catch_unwind(AssertUnwindSafe(|| ())).is_err() {
+             let fence = &self.member.volume.export.fence;
+             fence.trip(&"a connection's turn panicked");
+             self.drop_socket();

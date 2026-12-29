@@ -302,7 +302,9 @@ fn owners_under(
 ) -> Result<Ownership> {
     let directory = DurableDirectory::of(&fs::File::open(private)?)?;
     let filesystem = fs::File::open(export)?;
-    let owners = Ownership::load(directory, filesystem, Millis(90_000), policy)?;
+    let account = crate::account::Account::solo();
+    let account = account.ok_or_else(|| std::io::Error::other("no account"))?;
+    let owners = Ownership::load(directory, filesystem, Millis(90_000), policy, account)?;
     Ok(owners)
 }
 

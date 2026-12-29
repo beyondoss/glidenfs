@@ -92,7 +92,7 @@ impl Export {
         };
         core.root(volume.root_entry()?)
             .map_err(|status| io::Error::other(format!("export root refused: {}", status.0)))?;
-        core.charge_to(Arc::clone(volume.account()));
+        core.charge_to(Arc::clone(volume.account()))?;
         Ok(Self {
             fence: Arc::clone(core.fence()),
             core,
@@ -116,8 +116,8 @@ impl Export {
             .filesystem()
             .map_err(|status| io::Error::other(format!("export root not opened: {status:?}")))?;
         let policy = self.volume.policy();
-        let owners = Ownership::load(directory, filesystem, lease, policy)?;
-        owners.charge_to(Arc::clone(self.volume.account()));
+        let account = Arc::clone(self.volume.account());
+        let owners = Ownership::load(directory, filesystem, lease, policy, account)?;
         self.owners = Some(Box::new(owners));
         Ok(())
     }

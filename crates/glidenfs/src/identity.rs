@@ -13,6 +13,7 @@
 //! namespace and every volume's mount is idmapped by one [`Window`], so the
 //! thread takes, and every file shows, the host id of each. [`host_id`] and
 //! [`volume_id`] are the only translations.
+use crate::report::die;
 use glidenfs_kernels::{
     claim::PortPolicy,
     identity::{Credentials, PRIVATE, Policy, Window},
@@ -261,6 +262,8 @@ impl AsPrivate {
 impl<I: Identity> As<I> {
     /// Make the system calls of `work` as `I`.
     pub(crate) fn run<R>(&self, work: impl FnOnce() -> R) -> R {
+        #[cfg(any(test, feature = "fixture"))]
+        let _acting = acting::Acting::enter();
         if !confined() {
             return work();
         }
@@ -273,6 +276,50 @@ impl<I: Identity> As<I> {
         })
     }
 }
+
+/// Fixture builds: whether this thread is inside [`As::run`], which every
+/// call that resolves a name or asks a permission must be
+/// (`volume/disk/checked.rs`). A thread keeps the last identity it took, so a
+/// call outside would be made as whoever that was.
+#[cfg(any(test, feature = "fixture"))]
+mod acting {
+    use super::die;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) struct Acting(());
+
+    impl Acting {
+        /// Unconfined too, where one inside another would otherwise pass
+        /// unseen until it ended a confined server.
+        pub(super) fn enter() -> Self {
+            if ACTING.replace(true) {
+                die(&"two identities at once on one thread");
+            }
+            Self(())
+        }
+    }
+
+    impl Drop for Acting {
+        fn drop(&mut self) {
+            ACTING.set(false);
+        }
+    }
+
+    pub(crate) fn require() {
+        if !ACTING.get() {
+            die(&format_args!(
+                "a file system call outside As::run\n{}",
+                std::backtrace::Backtrace::force_capture()
+            ));
+        }
+    }
+}
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) use acting::require as require_acting;
 
 struct Thread {
     /// Unknown in a new thread, whatever it inherited from its creator.
@@ -382,12 +429,6 @@ impl Drop for FixtureSearch {
                 .unwrap_or_else(|e| die(&format_args!("lowering CAP_DAC_READ_SEARCH: {e}")));
         }
     }
-}
-
-/// A thread whose identity is not what a call names must make no call.
-fn die(cause: &dyn std::fmt::Display) -> ! {
-    crate::report::report(format_args!("stopping: {cause}"));
-    std::process::abort()
 }
 
 #[cfg(test)]

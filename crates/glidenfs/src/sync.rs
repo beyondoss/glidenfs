@@ -5,7 +5,11 @@
 //! A thread that holds one takes only locks of a higher rank, and never the
 //! locks of two volumes. Test and fixture builds check both at every
 //! acquisition; a release build checks nothing.
-use crate::{report::report, status::SERVERFAULT, xdr::Result};
+use crate::{
+    report::{die, report},
+    status::SERVERFAULT,
+    xdr::Result,
+};
 use std::{
     io,
     ops::{Deref, DerefMut},
@@ -48,7 +52,8 @@ pub(crate) enum Rank {
     Routes,
     /// A connection's outbox.
     Outbox,
-    /// A volume's own lock under which nothing is locked.
+    /// A volume's own lock under which nothing of a volume is locked: at most
+    /// a [`Self::Shared`] one.
     Leaf,
     /// A lock every volume shares. Nothing is locked under it, and it belongs
     /// to no volume.
@@ -59,6 +64,8 @@ pub(crate) enum Rank {
 pub(crate) struct Ranked<T> {
     lock: Mutex<T>,
     place: check::Place,
+    /// Every volume depends on it: see [`Ranked::vital`].
+    vital: bool,
 }
 
 /// A reader-writer lock with its place in the order.
@@ -122,19 +129,46 @@ impl<T> Ranked<T> {
         Self {
             lock: Mutex::new(value),
             place: check::Place::new(rank),
+            vital: false,
         }
+    }
+
+    /// A lock without which no volume is served: one whose holder panicked
+    /// ends the process, since every later use of it would be skipped with no
+    /// one told.
+    pub(crate) fn vital(rank: Rank, value: T) -> Self {
+        Self {
+            vital: true,
+            ..Self::new(rank, value)
+        }
+    }
+
+    fn lost(&self, poisoned: Poisoned) -> Poisoned {
+        if self.vital {
+            die(&"a lock every volume needs was held through a panic");
+        }
+        poisoned
     }
 
     pub(crate) fn lock(&self) -> std::result::Result<Held<MutexGuard<'_, T>>, Poisoned> {
         let token = self.place.take();
-        held(self.lock.lock(), token)
+        held(self.lock.lock(), token).map_err(|e| self.lost(e))
+    }
+
+    /// The guard of a lock every volume needs, for a caller that has nothing
+    /// to answer without it: a poisoned one ends the process.
+    pub(crate) fn lock_or_die(&self) -> Held<MutexGuard<'_, T>> {
+        self.lock()
+            .unwrap_or_else(|_| die(&"a lock every volume needs was held through a panic"))
     }
 
     pub(crate) fn try_lock(&self) -> std::result::Result<Held<MutexGuard<'_, T>>, Untaken> {
         let guard = match self.lock.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::WouldBlock) => return Err(Untaken::Busy),
-            Err(TryLockError::Poisoned(e)) => return Err(Untaken::Poisoned(Poisoned::of(e))),
+            Err(TryLockError::Poisoned(e)) => {
+                return Err(Untaken::Poisoned(self.lost(Poisoned::of(e))));
+            }
         };
         Ok(Held {
             guard,

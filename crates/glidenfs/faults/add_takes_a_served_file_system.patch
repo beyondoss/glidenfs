@@ -1,0 +1,14 @@
+An ADD takes the file system another volume is served from, so one volume's
+mounts can name another's files, its key and records among them.
+server: server::volumes::tests::an_add_of_a_served_file_system_is_refused
+--- a/crates/glidenfs/src/server/volumes.rs
++++ b/crates/glidenfs/src/server/volumes.rs
+@@ -322,7 +322,7 @@
+         // One volume a file system: that is what keeps one volume's mounts
+         // from another's files, its key and records among them.
+         if let Some(dev) = source.dev() {
+-            self.not_taken(|spec| spec.source.dev() == Some(dev))?;
++            let _ = dev;
+         }
+         let spec = Spec {
+             root,

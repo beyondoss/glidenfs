@@ -321,6 +321,14 @@ fn a_stuck_volume_holds_up_neither_its_neighbour_nor_the_process() -> Res<()> {
     assert_eq!(server.stop(other)?, "clean");
     server.expect(&format!("STOPPED {LO} {} unclean failed", stuck.port))?;
     assert!(asked.elapsed() >= Duration::from_secs(2), "given up early");
+    // The thread that would stop it still holds its folder.
+    let free = std::net::TcpListener::bind((LO, 0))
+        .and_then(|l| l.local_addr())
+        .map_err(|e| e.to_string())?
+        .port();
+    let root = stuck.root.display();
+    server.tell(&format!("ADD {LO} {free} {root} {LO} direct"))?;
+    server.expect(&format!("REFUSED ADD {LO} {free} stopping"))?;
     server.terminate()?;
     server.expect(&format!("STOPPED {LO} {} unclean failed", last.port))?;
     assert!(!server.exit()?.success(), "an unclean exit that says clean");

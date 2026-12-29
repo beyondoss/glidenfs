@@ -1753,3 +1753,35 @@ fn a_fenced_volumes_parked_request_does_not_wait_out_its_park() -> Result<()> {
     });
     Ok(())
 }
+
+// Unit: nothing on the wire tells a connection reported as failed from one
+// that is served with no deadline.
+#[test]
+fn a_connection_refused_at_join_is_not_left_served() -> Result<()> {
+    let f = Fixture::new()?;
+    with_loop(&f, CAPS.requests, |served| {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let _stream = TcpStream::connect(listener.local_addr()?)?;
+        let (peer, _) = listener.accept()?;
+        let socket = Arc::new(Socket::new(peer, true));
+        std::thread::sleep(crate::rpc::stream::socket::PRE_AUTH + Duration::from_millis(100));
+        assert!(add(served, &socket).is_err());
+        assert_eq!(served.connections(), 0);
+        Ok(())
+    })
+}
+
+// Unit: only a hook can panic between two requests.
+#[test]
+fn a_panic_outside_a_request_fences_the_volume_and_ends_the_connection() -> Result<()> {
+    let f = Fixture::new()?;
+    serve(&f, CAPS.requests, |client, _, served| {
+        served.before_rearm(Box::new(|| std::panic::resume_unwind(Box::new("planted"))));
+        client.write_all(&owner_null(1)?)?;
+        // The reply may arrive first; then the server closes.
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply)?;
+        assert!(f.export.fence.run("probe", || ()).is_none(), "not fenced");
+        Ok(())
+    })
+}

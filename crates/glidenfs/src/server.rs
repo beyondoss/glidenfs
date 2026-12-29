@@ -329,25 +329,29 @@ fn beat(watched: Watched, mail: Mail) -> io::Result<()> {
     thread::Builder::new()
         .name("glidenfs-beat".into())
         .spawn(move || {
-            loop {
-                thread::sleep(BEAT_EVERY);
-                let Ok(now) = crate::sync::lock_io(&watched).map(|w| w.clone()) else {
-                    return;
-                };
-                for (name, watch) in now {
-                    let instance = watch.instance;
-                    if let Some(export) = watch.export.upgrade() {
-                        #[cfg(feature = "fixture")]
-                        fault::at_beat(&export.fence, &watch.root);
-                        let busy = export.fence.run("beat", || export.core.busy());
-                        if let Some(busy) = busy {
-                            mail.send(Done::Beat(name, instance, busy));
-                        }
-                    }
-                }
-            }
+            crate::report::vital("beat", || beats(&watched, &mail));
         })
         .map(drop)
+}
+
+fn beats(watched: &Watched, mail: &Mail) {
+    loop {
+        thread::sleep(BEAT_EVERY);
+        let Ok(now) = crate::sync::lock_io(watched).map(|w| w.clone()) else {
+            crate::report::die(&"the list of volumes was held through a panic");
+        };
+        for (name, watch) in now {
+            let instance = watch.instance;
+            if let Some(export) = watch.export.upgrade() {
+                #[cfg(feature = "fixture")]
+                fault::at_beat(&export.fence, &watch.root);
+                let busy = export.fence.run("beat", || export.core.busy());
+                if let Some(busy) = busy {
+                    mail.send(Done::Beat(name, instance, busy));
+                }
+            }
+        }
+    }
 }
 
 /// A pipe that SIGTERM and SIGINT write to, registered after the flag they
@@ -379,14 +383,11 @@ fn owned_listener(name: (Ipv4Addr, u16), fds: Vec<OwnedFd>) -> io::Result<TcpLis
 /// What the server can see of the two mounts of an `ADD`, which it does not
 /// take on the sender's word: each is the root of a detached mount with no
 /// device files and no set-id programs, its owner is shown as one of the
-/// server's host ids, so the mount is mapped, both are of one file system that
-/// keeps what it is given, and no volume here has the tree.
-fn accept_mounts<'a>(
-    window: Window,
-    tree: &OwnedFd,
-    private: &OwnedFd,
-    served: impl Iterator<Item = &'a instance::Source>,
-) -> io::Result<()> {
+/// server's host ids, and both are of one file system that keeps what it is
+/// given. Returns that file system's device, which no other volume may have
+/// (`volumes`). Whether a mount is idmapped cannot be asked of a detached one
+/// (it is in no mount table); only its root's owner is seen.
+fn accept_mounts(window: Window, tree: &OwnedFd, private: &OwnedFd) -> io::Result<u64> {
     let refused = |what| Err(crate::invalid(what));
     let mut stats = Vec::with_capacity(2);
     for mount in [tree, private] {
@@ -426,16 +427,7 @@ fn accept_mounts<'a>(
         return refused("ADD takes two directories of one volume");
     }
     crate::volume::require_durable(&std::fs::File::from(tree.try_clone()?))?;
-    for source in served {
-        let Some(other) = source.tree() else {
-            continue;
-        };
-        let other = rustix::fs::fstat(other)?;
-        if (other.st_dev, other.st_ino) == (tree_at.st_dev, tree_at.st_ino) {
-            return refused("another export serves this folder");
-        }
-    }
-    Ok(())
+    Ok(tree_at.st_dev)
 }
 
 #[cfg(test)]

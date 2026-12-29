@@ -34,7 +34,7 @@ fn a_full_machine_delays_new_state_and_takes_every_release() -> Result<()> {
     let seed = export.volume.change_seed();
     export.core = crate::core::Core::new(limits, None, &[], seed, [0; 32])?;
     export.core.root(export.volume.root_entry()?)?;
-    export.core.charge_to(account);
+    assert!(export.core.charge_to(account).is_ok());
     let mut p = f.caller(true)?;
     let mut held = Vec::new();
     let mut refused = None;

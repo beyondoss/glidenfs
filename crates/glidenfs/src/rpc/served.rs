@@ -275,6 +275,9 @@ impl Volume {
             }
             held = gate.wait_timeout(&self.gone, left).map(|woken| woken.0);
         }
+        // A gate held through a panic: nothing will be signalled, and whoever
+        // asks again must not spin.
+        std::thread::sleep(by.map_or(limit, |by| by.saturating_duration_since(Instant::now())));
         false
     }
 }

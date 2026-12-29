@@ -2,6 +2,7 @@
 //! imports nothing from the crate.
 use std::{
     io::{self, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicU64, Ordering},
     thread,
 };
@@ -97,4 +98,19 @@ pub(crate) fn panicked(payload: &(dyn std::any::Any + Send)) -> &str {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("non-string panic")
+}
+
+/// End the process: what is left cannot be trusted or cannot serve, and
+/// whoever started it starts another. Nothing a client sends may lead here.
+pub(crate) fn die(cause: &dyn std::fmt::Display) -> ! {
+    report(format_args!("stopping: {cause}"));
+    std::process::abort()
+}
+
+/// The life of the thread `what`, which every volume depends on: one that
+/// panics ends the process rather than leave it serving without it.
+pub(crate) fn vital(what: &str, life: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(life)).is_err() {
+        die(&format_args!("the {what} thread panicked"));
+    }
 }

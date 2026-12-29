@@ -7,7 +7,7 @@ use crate::status::{ACCESS, DELAY, NOENT, NOTDIR, SERVERFAULT, STALE, SYMLINK};
 use execute::Pinned;
 use glidenfs_kernels::handle::{bare_openable, openable};
 use glidenfs_state::{ObjectKind, View};
-use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
+use name_to_handle_at::AT_EMPTY_PATH;
 use rustix::io::Errno;
 
 /// Lookups and opens made again because a name went away underneath, before DELAY.
@@ -295,7 +295,7 @@ impl Volume {
     /// Refuse to serve a volume this thread cannot open by handle: without
     /// that no filehandle outlives its place in the table.
     pub(crate) fn check_handles(&self) -> io::Result<()> {
-        let (handle, _) = name_to_handle_at(&self.root.file, Path::new(""), AT_EMPTY_PATH)?;
+        let handle = disk::checked::name_to_handle(&self.root.file, Path::new(""), AT_EMPTY_PATH)?;
         let native = <[u8; object::NATIVE]>::try_from(handle.handle.as_slice())
             .map_err(|e| io::Error::other(format!("a volume that is not ext4: {e}")))?;
         let opened = disk::server::open_by_handle(&AsServer::server(), &self.root.file, &native)

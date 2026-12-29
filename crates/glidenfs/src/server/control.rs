@@ -111,7 +111,10 @@ impl Control {
                     fds: Vec::new(),
                     gone: false,
                 };
-                match now.iter().try_for_each(|said| tell(&mut client.stream, said)) {
+                match now
+                    .iter()
+                    .try_for_each(|said| tell(&mut client.stream, said))
+                {
                     Ok(()) => self.clients.push(client),
                     Err(e) => report(format_args!("control: a new client took no line: {e}")),
                 }
@@ -127,7 +130,9 @@ impl Control {
         for client in self.clients.iter_mut().filter(|c| !c.gone) {
             // Not silently: a launcher dropped hears no STOPPED or DOWN.
             if let Err(e) = tell(&mut client.stream, said) {
-                report(format_args!("control: a client that took no line was dropped: {e}"));
+                report(format_args!(
+                    "control: a client that took no line was dropped: {e}"
+                ));
                 client.gone = true;
             }
         }
@@ -169,10 +174,17 @@ impl Client {
             fds: held,
             ..
         } = self;
+        // Descriptors with more than one line could be either's.
+        let carried = !held.is_empty();
+        let before = lines.len();
         commands.feed(buffer.get(..count).unwrap_or_default(), |line| {
             lines.push((Line::parse(line)?, std::mem::take(held)));
             Ok(())
         })?;
+        if carried && lines.len() > before.saturating_add(1) {
+            lines.truncate(before);
+            return Err(super::usage());
+        }
         Ok(count != 0)
     }
 }
@@ -185,6 +197,7 @@ fn tell(stream: &mut UnixStream, said: &Said) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     /// ARCHITECTURE, control socket: a client that reads nothing is dropped,
     /// not waited for, and the server says so. A unit test: what a socket
@@ -202,7 +215,7 @@ mod tests {
             gone: false,
         });
         let before = crate::report::reported();
-        let said = Said::Held((std::net::Ipv4Addr::LOCALHOST.into(), 2049), true);
+        let said = Said::Held((std::net::Ipv4Addr::LOCALHOST, 2049), true);
         for _ in 0..100_000 {
             control.say(&said);
             control.reap();
@@ -244,16 +257,44 @@ mod tests {
             .first_mut()
             .ok_or_else(|| io::Error::other("no second client"))?
             .write_all(b"STOP 127.0.0.1 2049\n")?;
-        control.say(&Said::Held(
-            (std::net::Ipv4Addr::LOCALHOST.into(), 2049),
-            true,
-        ));
+        control.say(&Said::Held((std::net::Ipv4Addr::LOCALHOST, 2049), true));
         let lines = control.read(1);
         #[allow(clippy::disallowed_methods, reason = "the test's own socket")]
         std::fs::remove_file(&path)?;
         assert!(matches!(lines.as_slice(), [(Line::Stop(_), _)]));
         control.reap();
         assert_eq!(control.clients.len(), 2);
+        Ok(())
+    }
+
+    // Unit: a launcher that sends one line and waits never does this, so no
+    // run of one shows it.
+    #[test]
+    fn descriptors_with_two_lines_are_refused() -> io::Result<()> {
+        // Both lines are good ones: only the descriptors are wrong with them.
+        for (first, rest) in [
+            ("", "STOP 127.0.0.1 1\nSTOP 127.0.0.1 2\n"),
+            ("STOP 127.0.0.1", " 1\nSTOP 127.0.0.1 2\n"),
+        ] {
+            let (mut far, near) = UnixStream::pair()?;
+            let mut client = Client {
+                stream: near,
+                commands: Commands::longest(LINE_MAX),
+                fds: Vec::new(),
+                gone: false,
+            };
+            let mut lines = Vec::new();
+            let fd = far.try_clone()?;
+            if first.is_empty() {
+                crate::handover::send(&far, rest.as_bytes(), &[fd.as_fd()])?;
+            } else {
+                crate::handover::send(&far, first.as_bytes(), &[fd.as_fd()])?;
+                assert!(client.read(&mut lines)?);
+                far.write_all(rest.as_bytes())?;
+            }
+            assert!(client.read(&mut lines).is_err(), "{first:?}");
+            assert!(lines.is_empty(), "a line was taken");
+        }
         Ok(())
     }
 }

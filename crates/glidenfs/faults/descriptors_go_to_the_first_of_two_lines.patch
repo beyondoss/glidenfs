@@ -1,0 +1,13 @@
+Descriptors read together with two lines go to the first, whosever they are.
+server: server::control::tests::descriptors_with_two_lines_are_refused
+--- a/crates/glidenfs/src/server/control.rs
++++ b/crates/glidenfs/src/server/control.rs
+@@ -177,7 +177,7 @@ impl Client {
+             lines.push((Line::parse(line)?, std::mem::take(held)));
+             Ok(())
+         })?;
+-        if carried && lines.len() > before.saturating_add(1) {
++        if carried && lines.len() > before.saturating_add(9) {
+             lines.truncate(before);
+             return Err(super::usage());
+         }

@@ -2,8 +2,8 @@
 //! protocol state, the descriptors their handles and opens pin, and their
 //! request buffers. Each has a floor, taken at `ADD` and its own until the
 //! volume ends, and above it draws on what is free; no volume has a share of
-//! that. The decision is [`glidenfs_kernels::budget::lease`]; this keeps the
-//! counts. One lock, under which nothing is locked, taken only when a volume
+//! that. A leaf. The decision is [`glidenfs_kernels::budget::lease`]; this
+//! keeps the counts. One lock, under which nothing is locked, taken only when a volume
 //! crosses one of its steps.
 use crate::sync::{Rank, Ranked};
 use glidenfs_kernels::{budget::lease, descriptors::PER_VOLUME};
@@ -29,6 +29,9 @@ const HANDLE_FLOOR: usize = 16;
 const HANDLE_STEP: usize = glidenfs_kernels::descriptors::HOLDS * 2;
 /// Data descriptors every volume is sure of.
 const DATA_FLOOR: usize = 4;
+/// A descriptor opens cannot take, for an owner's write: with it, one always
+/// comes free once a written file is closed.
+const OWNERS_SPARE: usize = 1;
 /// Request and reply buffers every volume is sure of: a large one and more
 /// than a dozen small ones.
 const BUFFER_FLOOR: usize = 2 << 20;
@@ -51,7 +54,7 @@ pub(crate) struct Machine {
 impl Machine {
     pub(crate) fn new(memory: usize, descriptors: usize, buffers: usize) -> Arc<Self> {
         Arc::new(Self {
-            free: Ranked::new(Rank::Shared, [memory, descriptors, buffers]),
+            free: Ranked::vital(Rank::Shared, [memory, descriptors, buffers]),
             refused: std::array::from_fn(|_| crate::report::Counter::new()),
         })
     }
@@ -82,27 +85,32 @@ impl Holding {
     /// Ask to hold `want`; the answer is what is held now. No lock while that
     /// is what would be held anyway.
     fn settle(&self, machine: &Machine, want: usize) -> usize {
+        self.settle_to(machine, || want).0
+    }
+
+    /// [`Holding::settle`] for a count others change: `want` is read again
+    /// under the pool's lock, so an old figure is never settled last. Answers
+    /// what is held and what was wanted.
+    fn settle_to(&self, machine: &Machine, want: impl Fn() -> usize) -> (usize, usize) {
         let held = self.held.load(Ordering::Relaxed);
-        if held == want.clamp(self.floor, self.ceiling) {
-            return held;
+        let first = want();
+        if held == first.clamp(self.floor, self.ceiling) {
+            return (held, first);
         }
-        let Ok(mut free) = machine.free.lock() else {
-            return held;
-        };
+        let mut free = machine.free.lock_or_die();
         let Some(free) = free.get_mut(self.of as usize) else {
-            return held;
+            return (held, first);
         };
         let held = self.held.load(Ordering::Relaxed);
+        let want = want();
         let now = lease(held, want, self.floor, self.ceiling, *free);
         *free = free.saturating_add(held).saturating_sub(now);
         self.held.store(now, Ordering::Relaxed);
-        now
+        (now, want)
     }
 
     fn give_back(&self, machine: &Machine) {
-        let Ok(mut free) = machine.free.lock() else {
-            return;
-        };
+        let mut free = machine.free.lock_or_die();
         if let Some(free) = free.get_mut(self.of as usize) {
             *free = free.saturating_add(self.held.swap(0, Ordering::Relaxed));
         }
@@ -120,6 +128,8 @@ pub(crate) struct Account {
     buffers: Holding,
     /// Data descriptors in use.
     opened: AtomicUsize,
+    /// The spare for owners is in use.
+    spare: AtomicBool,
 }
 
 impl Account {
@@ -127,7 +137,7 @@ impl Account {
     #[cfg(test)]
     pub(crate) const FLOORS: (usize, usize) = (
         FORGOTTEN + MEMORY_FLOOR + MEMORY_STEP,
-        PER_VOLUME + HANDLE_FLOOR + HANDLE_STEP + DATA_FLOOR,
+        PER_VOLUME + OWNERS_SPARE + HANDLE_FLOOR + HANDLE_STEP + DATA_FLOOR,
     );
 
     /// Take the floors of one more volume, which may pin `table` handles and
@@ -137,12 +147,17 @@ impl Account {
         let table = table.max(HANDLE_FLOOR + HANDLE_STEP);
         let account = Self {
             machine: Arc::clone(machine),
-            standing: Holding::new(Of::Descriptors, PER_VOLUME, PER_VOLUME),
+            standing: Holding::new(
+                Of::Descriptors,
+                PER_VOLUME + OWNERS_SPARE,
+                PER_VOLUME + OWNERS_SPARE,
+            ),
             memory: Holding::new(Of::Memory, memory, MEMORY_CEILING),
             handles: Holding::new(Of::Descriptors, HANDLE_FLOOR + HANDLE_STEP, table),
             data: Holding::new(Of::Descriptors, DATA_FLOOR, table),
             buffers: Holding::new(Of::Buffers, BUFFER_FLOOR, BUFFER_CEILING),
             opened: AtomicUsize::new(0),
+            spare: AtomicBool::new(false),
         };
         let all = [
             &account.standing,
@@ -203,7 +218,8 @@ impl Account {
             .opened
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        if self.data.settle(&self.machine, used) >= used {
+        let (held, want) = self.settle_data();
+        if held >= used.min(want) {
             return true;
         }
         self.opened.fetch_sub(1, Ordering::Relaxed);
@@ -211,18 +227,33 @@ impl Account {
         false
     }
 
+    fn settle_data(&self) -> (usize, usize) {
+        self.data
+            .settle_to(&self.machine, || self.opened.load(Ordering::Relaxed))
+    }
+
     /// [`Account::take_data`], given back when dropped.
     pub(crate) fn data(self: &Arc<Self>) -> Option<Data> {
-        self.take_data().then(|| Data(Arc::clone(self)))
+        self.take_data().then(|| Data {
+            account: Arc::clone(self),
+            spare: false,
+        })
+    }
+
+    /// [`Account::data`] for a file an owner wrote, or the volume's spare.
+    pub(crate) fn owners_data(self: &Arc<Self>) -> Option<Data> {
+        self.data().or_else(|| {
+            (!self.spare.swap(true, Ordering::AcqRel)).then(|| Data {
+                account: Arc::clone(self),
+                spare: true,
+            })
+        })
     }
 
     /// A data descriptor was closed.
     pub(crate) fn give_data(&self) {
-        let used = self
-            .opened
-            .fetch_sub(1, Ordering::Relaxed)
-            .saturating_sub(1);
-        self.data.settle(&self.machine, used);
+        self.opened.fetch_sub(1, Ordering::Relaxed);
+        self.settle_data();
     }
 
     /// Whether the volume's buffers may come to `bytes`. Asked again with what
@@ -238,11 +269,18 @@ impl Account {
 }
 
 /// One data descriptor of a volume, held outside its slots.
-pub(crate) struct Data(Arc<Account>);
+pub(crate) struct Data {
+    account: Arc<Account>,
+    spare: bool,
+}
 
 impl Drop for Data {
     fn drop(&mut self) {
-        self.0.give_data();
+        if self.spare {
+            self.account.spare.store(false, Ordering::Release);
+        } else {
+            self.account.give_data();
+        }
     }
 }
 

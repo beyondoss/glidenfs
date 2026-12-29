@@ -16,7 +16,7 @@ use crate::rpc::after;
 use crate::{
     export::Export,
     limits::{MAX_THREADS, RESERVED_THREADS, WORKER_QUIET},
-    report::report,
+    report::{die, report},
     sync::{Rank, Ranked, lock_io},
 };
 use glidenfs_kernels::admission::Principal;
@@ -118,25 +118,25 @@ impl Loop {
         epoll::add(&epoll, &quit_now, EventData::new_u64(QUIT), EventFlags::IN)?;
         let this = Arc::new(Self {
             epoll,
-            queue: Ranked::new(Rank::Shared, VecDeque::new()),
+            queue: Ranked::vital(Rank::Shared, VecDeque::new()),
             queued,
             quit_now,
             quit: AtomicBool::new(false),
-            entries: Ranked::new(Rank::Shared, HashMap::new()),
+            entries: Ranked::vital(Rank::Shared, HashMap::new()),
             tokens: AtomicU64::new(FIRST_TOKEN),
             waiting: AtomicUsize::new(0),
-            live: Ranked::new(Rank::Shared, 0),
+            live: Ranked::vital(Rank::Shared, 0),
             ended: Condvar::new(),
-            timers: Ranked::new(Rank::Shared, Timers::default()),
+            timers: Ranked::vital(Rank::Shared, Timers::default()),
             timers_changed: Condvar::new(),
-            timer: Ranked::new(Rank::Shared, None),
-            volumes: Ranked::new(Rank::Shared, Vec::new()),
+            timer: Ranked::vital(Rank::Shared, None),
+            volumes: Ranked::vital(Rank::Shared, Vec::new()),
             requests: AtomicUsize::new(0),
         });
         let timer = Arc::clone(&this);
         let timer = thread::Builder::new()
             .name(WORKER_NAME.into())
-            .spawn(move || timer.keep_time())?;
+            .spawn(move || crate::report::vital("timer", || timer.keep_time()))?;
         *lock_io(&this.timer)? = Some(timer);
         this.staff();
         Ok(this)
@@ -315,7 +315,7 @@ impl Loop {
             if due.is_empty() && !self.quit.load(Ordering::Acquire) {
                 let wait = next.min(tick).saturating_duration_since(Instant::now());
                 if timers.wait_timeout(&self.timers_changed, wait).is_none() {
-                    return;
+                    die(&"the timer's lock was held through a panic");
                 }
             } else {
                 drop(timers);
@@ -360,7 +360,7 @@ impl Loop {
         let this = Arc::clone(self);
         let spawned = thread::Builder::new()
             .name(WORKER_NAME.into())
-            .spawn(move || this.work());
+            .spawn(move || crate::report::vital("worker", || this.work()));
         if let Err(e) = spawned {
             report(format_args!("worker thread: {e}"));
             self.waiting.fetch_sub(1, Ordering::AcqRel);
@@ -424,7 +424,7 @@ impl Loop {
     fn dequeue(&self) -> Option<Ready> {
         // Another thread may have taken the count first.
         rustix::io::read(&self.queued, &mut [0; 8]).ok()?;
-        lock_io(&self.queue).ok()?.pop_front()
+        self.queue.lock_or_die().pop_front()
     }
 
     fn take(self: &Arc<Self>, ready: Ready, writable: bool) {
@@ -554,6 +554,9 @@ impl Served {
         let volume = &self.0;
         let event_loop = &volume.event_loop;
         let token = event_loop.token();
+        // Asked before anything is taken: a connection reported as failed is
+        // not left served, with no deadline.
+        let due = socket.preauth_left()?.or(socket.timeouts().0);
         if !volume.join(token, Arc::clone(&socket)) {
             return Err(io::Error::other("the volume is closing"));
         }
@@ -578,8 +581,7 @@ impl Served {
             return Err(e.into());
         }
         // Its pre-authentication deadline, or idle timeout, starts now.
-        let due = conn.socket().preauth_left()?;
-        if let Some(due) = due.or(conn.socket().timeouts().0) {
+        if let Some(due) = due {
             event_loop.at(after(Instant::now(), due), token);
         }
         event_loop.staff();
@@ -624,7 +626,12 @@ impl Served {
     /// How the first connection to end did, once one has.
     #[cfg(test)]
     pub(crate) fn ended(&self) -> Option<Result<(), io::ErrorKind>> {
-        self.0.probe.ended.lock().ok()?.first().copied()
+        lock_io(&self.0.probe.ended).ok()?.first().copied()
+    }
+
+    /// Run `work` for the volume: a panic in it fences the volume.
+    pub(crate) fn fenced(&self, name: &'static str, work: impl FnOnce()) {
+        self.0.export.fence.run(name, work);
     }
 
     /// Connections added and not yet ended.
