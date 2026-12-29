@@ -30,15 +30,15 @@ fn emptied(root: &std::path::Path) -> Res<bool> {
 type Change = fn(&mut Vec<u8>);
 
 /// A client that holds a file no other may write, with a write lock in it.
-struct Holder {
-    client: Client,
-    fh: Vec<u8>,
-    open: StateId,
-    lock: StateId,
+pub(crate) struct Holder {
+    pub(crate) client: Client,
+    pub(crate) fh: Vec<u8>,
+    pub(crate) open: StateId,
+    pub(crate) lock: StateId,
 }
 
 impl Holder {
-    fn new(folder: &Folder) -> Res<Self> {
+    pub(crate) fn new(folder: &Folder) -> Res<Self> {
         let mut client = folder.client(b"holder", false)?;
         let open = client.open(BOTH, DENY_WRITE, b"o", How::Create(b"held"))?;
         let span = (WRITE_LT, 0, 8);
@@ -52,7 +52,7 @@ impl Holder {
     }
 
     /// The status of a WRITE under `id`.
-    fn write(&mut self, id: StateId) -> Res<u32> {
+    pub(crate) fn write(&mut self, id: StateId) -> Res<u32> {
         let mut args = Enc::default();
         args.stateid(id).quad(0).word(0).opaque(b"held");
         Ok(exec(&mut self.client, &self.fh, nfs::WRITE, &args)?.0)
@@ -86,7 +86,7 @@ fn contend(other: &mut Client, fh: &[u8]) -> Res<(u32, Out)> {
 /// What a client does after a server restart that kept it (RFC 8881
 /// §2.10.13.1.3): a new connection, BADSESSION for the old session, then
 /// CREATE_SESSION on the client ID it has.
-fn rejoin(client: &mut Client, folder: &Folder) -> Res<()> {
+pub(crate) fn rejoin(client: &mut Client, folder: &Folder) -> Res<()> {
     client.conns = vec![Conn::open_at(folder.port)?];
     let gone = client.call(0, (1, 0, 0, false), &Enc::default(), 0)?;
     if gone.sequence != nfs::BADSESSION {

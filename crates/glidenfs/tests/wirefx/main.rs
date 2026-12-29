@@ -24,6 +24,7 @@ mod settings;
 mod wire;
 
 mod control;
+mod damaged;
 mod descriptors;
 mod grace;
 mod grant;
