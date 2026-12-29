@@ -1,11 +1,13 @@
 server: nfs::tests::owners::changes::what_an_owner_changes_has_another_change_value
+diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
+index f0358a79..ab2f393f 100644
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
-@@ -373,7 +373,6 @@
+@@ -347,7 +347,6 @@ impl Ownership {
          }
          let ran = export.volume.enact(lent, change, placed);
          // Failed half way too: a plain client looks again at what was touched.
 -        export.core.made_outside(&std::mem::take(&mut lent.moved));
-         Ok(ran?)
-     }
- }
+         let ran = ran?;
+         if let Some((id, bytes)) = wrote {
+             export.volume.account().unwritten().wrote(id, bytes);

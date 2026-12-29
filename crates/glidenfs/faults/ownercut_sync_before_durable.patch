@@ -1,11 +1,13 @@
 SYNC answers before what the owner wrote is on disk.
 ownercut: --seeds 1 --cuts 200 --groups 40 --jobs 8
+diff --git a/crates/glidenfs/src/owner/durable.rs b/crates/glidenfs/src/owner/durable.rs
+index e2cca968..feb26a38 100644
 --- a/crates/glidenfs/src/owner/durable.rs
 +++ b/crates/glidenfs/src/owner/durable.rs
-@@ -159,11 +159,6 @@
-     /// once the mark that covers it is on disk.
-     fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
-         let files = self.touched_by(owner)?;
+@@ -164,11 +164,6 @@ impl Ownership {
+         let (ids, files): (Vec<_>, Vec<_>) = self.touched_by(owner)?.into_iter().unzip();
+         let unwritten = self.account.unwritten();
+         let seen: Vec<_> = ids.into_iter().map(|id| (id, unwritten.seen(id))).collect();
 -        if let Err(e) = touched::write_out(&files) {
 -            // This sync fails for it; the next is asked afresh.
 -            files.iter().for_each(|file| file.told());
