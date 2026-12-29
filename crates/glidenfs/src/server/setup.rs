@@ -282,7 +282,10 @@ impl<'a> Setup<'a> {
     fn attach(
         &mut self,
         locked: crate::volume::LockedRoot,
-        (opener, owned): (Option<crate::volume::Opener>, Option<crate::identity::Owned>),
+        (opener, owned): (
+            Option<crate::volume::Opener>,
+            Option<crate::identity::Owned>,
+        ),
         private: &File,
         group: &Group<'_>,
         saved: Option<&Token>,
