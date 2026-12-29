@@ -111,6 +111,9 @@ impl Ownership {
                 }
             }
             let Some((owner, upto)) = effects.flushes.pop() else {
+                // Logs that ended give their memory back.
+                let logs = lock(&self.table)?.server.logs.len();
+                self.account.owner_logs(logs);
                 self.publish()?;
                 return Ok(answers);
             };
@@ -158,7 +161,9 @@ impl Ownership {
     /// write out what it wrote, then move its mark. A file is forgotten only
     /// once the mark that covers it is on disk.
     fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
-        let files = self.touched_by(owner)?;
+        let (ids, files): (Vec<_>, Vec<_>) = self.touched_by(owner)?.into_iter().unzip();
+        let unwritten = self.account.unwritten();
+        let seen: Vec<_> = ids.into_iter().map(|id| (id, unwritten.seen(id))).collect();
         if let Err(e) = touched::write_out(&files) {
             // This sync fails for it; the next is asked afresh.
             files.iter().for_each(|file| file.told());
@@ -174,6 +179,9 @@ impl Ownership {
                 .rooms_of(owner, Some(upto))
                 .map_err(|_status| io::Error::other("ownership table lock"))?;
             store.mark(owner, upto, Some(&rooms))?;
+        }
+        for (id, bytes) in seen {
+            unwritten.flushed(id, bytes);
         }
         if let Some(touched) = lock(&self.table)
             .map_err(|_status| io::Error::other("ownership table lock"))?
@@ -203,7 +211,20 @@ impl Ownership {
         ))
     }
 
-    fn touched_by(&self, owner: OwnerId) -> io::Result<Vec<Arc<Written>>> {
+    /// Write out the pages of every owner's files, for a volume past its
+    /// share. A file that fails keeps that for its owner's sync to hear.
+    pub(crate) fn write_out_pages(&self) {
+        let files: Vec<_> = lock(&self.table).map_or_else(
+            |_poisoned| Vec::new(),
+            |table| table.touched.values().flat_map(Touched::files).collect(),
+        );
+        let files: Vec<_> = files.into_iter().map(|(_, file)| file).collect();
+        if let Err(e) = touched::write_out(&files) {
+            report(format_args!("an owner's writes not written out: {e}"));
+        }
+    }
+
+    fn touched_by(&self, owner: OwnerId) -> io::Result<Vec<(ObjectId, Arc<Written>)>> {
         let table =
             lock(&self.table).map_err(|_status| io::Error::other("ownership table lock"))?;
         Ok(table
@@ -259,10 +280,15 @@ impl Ownership {
             .flat_map(|(of, touched)| touched.idle().map(|idle| (*of, idle)))
             .collect();
         idle.iter().for_each(|(_, idle)| idle.file.start());
+        let unwritten = self.account.unwritten();
         let written: Vec<_> = idle
             .into_iter()
-            .filter(|(_, idle)| match idle.file.wait() {
-                Ok(()) => true,
+            .map(|(of, idle)| (of, unwritten.seen(idle.id), idle))
+            .filter(|(_, seen, idle)| match idle.file.wait() {
+                Ok(()) => {
+                    unwritten.flushed(idle.id, *seen);
+                    true
+                }
                 Err(e) => {
                     report(format_args!("an owner's writes not written out: {e}"));
                     false
@@ -270,7 +296,7 @@ impl Ownership {
             })
             .collect();
         let mut table = lock(&self.table)?;
-        for (of, idle) in written {
+        for (of, _, idle) in written {
             if let Some(touched) = table.touched.get_mut(&of) {
                 touched.close(idle);
             }

@@ -23,10 +23,22 @@ pub struct Caps {
     pub parked: u32,
     /// Ownership calls in flight.
     pub owners: u32,
+    /// NFS requests in flight a volume may still start while the server is
+    /// short of threads.
+    pub short: u32,
 }
 
 /// The server's caps.
-pub const CAPS: Caps = Caps { requests: 64, parked: 32, owners: 4 };
+pub const CAPS: Caps = Caps { requests: 64, parked: 32, owners: 4, short: 4 };
+
+/// Whether the server is short of threads: requests hold half of the `most`
+/// they may. From then a volume starts no more than [`Caps::short`], so that
+/// volumes whose disks answer nothing do not take the rest.
+pub fn short(taken: usize, most: usize) -> (r: bool)
+    ensures r == (taken >= most / 2),
+{
+    taken >= most / 2
+}
 
 /// Requests not parked that must be in flight before their age can show a
 /// stuck volume: fewer hold few threads, and one slow flush is no stuck disk.
@@ -59,15 +71,28 @@ pub open spec fn wf(h: Held, caps: Caps) -> bool {
     &&& h.parked <= h.requests
     &&& h.parked <= caps.parked
     &&& h.owners <= caps.owners
+    &&& 0 < caps.short <= caps.requests
 }
 
-/// The verdict on an NFS request. `stuck`: see [`stuck`]. `full`: the machine
-/// has no thread to spare. `holder`: its connection also carries ownership
+/// The requests one volume may have in flight.
+pub open spec fn most(caps: Caps, short: bool) -> u32 {
+    if short { caps.short } else { caps.requests }
+}
+
+/// The verdict on an NFS request. `stuck`: see [`stuck`]. `short`: see
+/// [`short`]. `full`: the machine has no thread to spare. `holder`: its connection also carries ownership
 /// calls, so it must go on being read.
-pub open spec fn verdict(h: Held, caps: Caps, stuck: bool, full: bool, holder: bool) -> Verdict {
+pub open spec fn verdict(
+    h: Held,
+    caps: Caps,
+    stuck: bool,
+    short: bool,
+    full: bool,
+    holder: bool,
+) -> Verdict {
     if stuck || full {
         Verdict::Delay
-    } else if h.requests < caps.requests {
+    } else if h.requests < most(caps, short) {
         Verdict::Run
     } else if holder {
         Verdict::Delay
@@ -77,11 +102,22 @@ pub open spec fn verdict(h: Held, caps: Caps, stuck: bool, full: bool, holder: b
 }
 
 /// An NFS request asks to run.
-pub fn request(h: Held, caps: Caps, stuck: bool, full: bool, holder: bool) -> (r: (Held, Verdict))
+pub fn request(
+    h: Held,
+    caps: Caps,
+    stuck: bool,
+    short: bool,
+    full: bool,
+    holder: bool,
+) -> (r: (Held, Verdict))
     requires wf(h, caps),
     ensures
         wf(r.0, caps),
-        r.1 == verdict(h, caps, stuck, full, holder),
+        r.1 == verdict(h, caps, stuck, short, full, holder),
+        // Short of threads, no volume is given one past its few.
+        short && r.1 == Verdict::Run ==> r.0.requests <= caps.short,
+        // Liveness: one that holds less than that is still served.
+        !stuck && !full && h.requests < caps.short ==> r.1 == Verdict::Run,
         r.1 == Verdict::Run ==> r.0 == (Held { requests: (h.requests + 1) as u32, ..h }),
         r.1 != Verdict::Run ==> r.0 == h,
         // A holder's connection is never left unread.
@@ -89,7 +125,7 @@ pub fn request(h: Held, caps: Caps, stuck: bool, full: bool, holder: bool) -> (r
 {
     if stuck || full {
         (h, Verdict::Delay)
-    } else if h.requests < caps.requests {
+    } else if h.requests < (if short { caps.short } else { caps.requests }) {
         (Held { requests: h.requests + 1, ..h }, Verdict::Run)
     } else if holder {
         (h, Verdict::Delay)
@@ -164,13 +200,19 @@ pub fn stuck(running: u32, newest: u64) -> (r: bool)
     running >= STUCK_LEAST && newest >= STUCK_MILLIS
 }
 
-/// Liveness: what is held runs once one slot of its kind returns, unless the
-/// volume or the machine is then told to wait, which answers it.
-pub proof fn held_runs_after_an_answer(h: Held, caps: Caps)
-    requires wf(h, caps), h.parked < h.requests, caps.requests > 0,
+/// Liveness: what is held runs once enough of its volume's requests are
+/// answered, one while the machine has threads to spare, and unless the volume
+/// or the machine is then told to wait, which answers it. A held call always
+/// has a request of its volume in flight to wait for.
+pub proof fn held_runs_after_answers(h: Held, caps: Caps, short: bool)
+    requires wf(h, caps),
     ensures
-        verdict(Held { requests: (h.requests - 1) as u32, ..h }, caps, false, false, false)
-            == Verdict::Run,
+        verdict(h, caps, false, short, false, false) == Verdict::Hold ==> h.requests > 0,
+        h.requests <= most(caps, short) && h.requests > 0 ==>
+            verdict(
+                Held { requests: (h.requests - 1) as u32, ..h },
+                caps, false, short, false, false,
+            ) == Verdict::Run,
 {
 }
 

@@ -65,7 +65,8 @@ pub use lease::set_fixture_lease_seconds;
 #[cfg(any(test, feature = "fixture"))]
 pub use server::serve_until;
 
-/// The binary's arguments: `add ...` ([`add`]), or the server's
+/// The binary's arguments: `add ...` ([`add`]), `upgrade` and the running
+/// server's arguments (`server::upgrade`), or the server's
 /// (`server::run`), which serves until `stop`.
 pub fn run(
     args: &[std::ffi::OsString],
@@ -73,9 +74,12 @@ pub fn run(
 ) -> std::io::Result<()> {
     match args.split_first() {
         Some((first, rest)) if first == "add" => add::run(rest),
+        Some((first, rest)) if first == "upgrade" => server::upgrade(rest),
         // A fixture's server also takes its volumes on the command line.
         #[cfg(feature = "fixture")]
-        Some((first, _)) if first != "--control" => serve_until(args, stop),
+        Some((first, _)) if first != "--control" && first != "--handoff-from" => {
+            serve_until(args, stop)
+        }
         _ => server::run(args, stop),
     }
 }
@@ -87,6 +91,7 @@ pub(crate) fn invalid(what: &'static str) -> std::io::Error {
 }
 
 mod descriptors;
+mod dirty;
 mod handover;
 mod identity;
 mod nfs;

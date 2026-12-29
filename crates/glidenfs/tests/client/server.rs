@@ -88,6 +88,25 @@ pub(crate) fn fresh_root(name: &str) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// The identity key and epoch a new volume starts from.
+pub(crate) fn provision(root: &std::path::Path) -> Result<()> {
+    let mut key = [0_u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+    for (file, contents) in [
+        (".glidenfs-key", &key[..]),
+        (".glidenfs-epoch", b"GNFSNEW1"),
+    ] {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join(file))?
+            .write_all(contents)?;
+    }
+    Ok(())
+}
+
 impl Server {
     #[allow(dead_code, reason = "the mount test lends")]
     pub(crate) fn new(name: &str) -> Result<Self> {
@@ -132,21 +151,7 @@ impl Server {
         keeps: Option<usize>,
         launcher: &'static [&'static str],
     ) -> Result<Self> {
-        // The identity key and epoch a new volume starts from.
-        let mut key = [0_u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
-        for (file, contents) in [
-            (".glidenfs-key", &key[..]),
-            (".glidenfs-epoch", b"GNFSNEW1"),
-        ] {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(root.join(file))?
-                .write_all(contents)?;
-        }
+        provision(&root)?;
         let port = free_port()?;
         let child = start(&root, port, lends, keeps, launcher)?;
         Ok(Self {

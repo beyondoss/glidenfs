@@ -5,7 +5,7 @@ use crate::types::{Channel, ClientId, SessionId, Types};
 use alloc::vec::Vec;
 
 /// An NFS status. The wire numbers are chosen where the reply is encoded.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[allow(missing_docs)]
 pub enum Status {
     Ok,

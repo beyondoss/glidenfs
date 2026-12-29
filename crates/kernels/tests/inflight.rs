@@ -6,7 +6,7 @@
 //! does not rest on it. `mut_inflight_*` turn these red.
 use glidenfs_kernels::inflight::{
     CAPS, Caps, Held, STUCK_LEAST, STUCK_MILLIS, Verdict, answered, owner, owner_answered, park,
-    request, stuck, unpark,
+    request, short, stuck, unpark,
 };
 use stateright::{Checker, Model, Property};
 
@@ -29,11 +29,23 @@ fn a_full_volume_holds_a_plain_connection_and_delays_a_holders() {
         requests: CAPS.requests,
         ..Held::default()
     };
-    assert_eq!(request(full, CAPS, false, false, false).1, Verdict::Hold);
-    assert_eq!(request(full, CAPS, false, false, true).1, Verdict::Delay);
+    assert_eq!(
+        request(full, CAPS, false, false, false, false).1,
+        Verdict::Hold
+    );
+    assert_eq!(
+        request(full, CAPS, false, false, false, true).1,
+        Verdict::Delay
+    );
     let idle = Held::default();
-    assert_eq!(request(idle, CAPS, true, false, false).1, Verdict::Delay);
-    assert_eq!(request(idle, CAPS, false, true, false).1, Verdict::Delay);
+    assert_eq!(
+        request(idle, CAPS, true, false, false, false).1,
+        Verdict::Delay
+    );
+    assert_eq!(
+        request(idle, CAPS, false, false, true, false).1,
+        Verdict::Delay
+    );
     assert!(stuck(STUCK_LEAST, STUCK_MILLIS));
     assert!(!stuck(STUCK_LEAST - 1, STUCK_MILLIS));
     assert!(!stuck(STUCK_LEAST, STUCK_MILLIS - 1));
@@ -49,11 +61,39 @@ fn the_parked_request_over_the_cap_is_not_parked() {
     assert_eq!(park(h, CAPS), (h, false));
 }
 
+/// design-v2 "a slow or stuck volume": every request of every volume stuck,
+/// and volumes keep coming. The server's threads are not all taken by the
+/// first 64 of them: once half are, each new one holds [`Caps::short`].
+#[test]
+fn stuck_volumes_leave_threads_to_the_others() {
+    // What the loop may give requests: 4,096 less 64.
+    let most = 4032;
+    let mut taken = 0;
+    let stuck_volume = |taken: &mut usize| {
+        let mut held = Held::default();
+        loop {
+            let tight = short(*taken, most);
+            let (now, verdict) = request(held, CAPS, false, tight, *taken >= most, false);
+            held = now;
+            if verdict != Verdict::Run {
+                return held.requests;
+            }
+            *taken += 1;
+        }
+    };
+    for _ in 0..500 {
+        stuck_volume(&mut taken);
+    }
+    assert!(taken < most, "{taken} threads taken");
+    assert_eq!(stuck_volume(&mut taken), CAPS.short);
+}
+
 /// Caps small enough to fill.
 const SMALL: Caps = Caps {
     requests: 3,
     parked: 2,
     owners: 1,
+    short: 1,
 };
 /// Requests that need the lent folder, and ones that do not.
 const NEEDY: usize = 4;
@@ -74,6 +114,8 @@ struct State {
     held: Held,
     calls: [Call; NEEDY + PLAIN],
     release: Call,
+    /// The server is short of threads, for good once it is.
+    short: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -83,6 +125,7 @@ enum Action {
     Finish(usize),
     Release,
     Released,
+    RunShort,
 }
 
 struct Volume;
@@ -96,6 +139,7 @@ impl Model for Volume {
             held: Held::default(),
             calls: [Call::Coming; NEEDY + PLAIN],
             release: Call::Coming,
+            short: false,
         }]
     }
 
@@ -112,6 +156,9 @@ impl Model for Volume {
                 Call::Parked | Call::Done | Call::Delayed => {}
             }
         }
+        if !s.short {
+            actions.push(Action::RunShort);
+        }
         match s.release {
             Call::Coming => actions.push(Action::Release),
             Call::Running => actions.push(Action::Released),
@@ -123,7 +170,7 @@ impl Model for Volume {
         let mut s = last.clone();
         match action {
             Action::Arrive(i) => {
-                let (held, verdict) = request(s.held, SMALL, false, false, false);
+                let (held, verdict) = request(s.held, SMALL, false, s.short, false, false);
                 s.held = held;
                 *s.calls.get_mut(i)? = match verdict {
                     Verdict::Run => Call::Running,
@@ -144,6 +191,7 @@ impl Model for Volume {
                 s.held = answered(s.held, SMALL);
                 *s.calls.get_mut(i)? = Call::Done;
             }
+            Action::RunShort => s.short = true,
             Action::Release => {
                 let (held, verdict) = owner(s.held, SMALL);
                 if verdict != Verdict::Run {

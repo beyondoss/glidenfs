@@ -19,6 +19,7 @@ test-util = []
 
 [dependencies]
 glidenfs-kernels = { path = "../kernels" }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 
 [dev-dependencies]
 stateright = "=0.31.0"

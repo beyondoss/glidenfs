@@ -138,6 +138,72 @@ impl Backchannels {
     }
 }
 
+/// One session's callback state, as the next instance takes it up. Which
+/// connections carry it comes with the connections.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CarriedBackchannel {
+    session: SessionId,
+    client: ClientId,
+    back: Channel,
+    epoch: u64,
+    recall: Recall,
+    config: Callback,
+    window: u32,
+    fault: bool,
+    lost: bool,
+    advancing: bool,
+    granted: Vec<u32>,
+}
+
+impl Backchannels {
+    pub(crate) fn carry(&self) -> Option<Vec<CarriedBackchannel>> {
+        let table = self.table.read().ok()?;
+        table
+            .open
+            .iter()
+            .map(|(&session, channel)| {
+                let routes = lock(&channel.routes).ok()?;
+                Some(CarriedBackchannel {
+                    session,
+                    client: channel.client,
+                    back: channel.back,
+                    epoch: routes.epoch,
+                    recall: routes.recall,
+                    config: (*routes.config).clone(),
+                    window: channel.window.load(Ordering::Acquire),
+                    fault: channel.fault.load(Ordering::Acquire),
+                    lost: channel.lost.load(Ordering::Acquire),
+                    advancing: channel.advancing.load(Ordering::Acquire),
+                    granted: channel
+                        .granted
+                        .iter()
+                        .map(|g| g.load(Ordering::Acquire))
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore(&self, carried: Vec<CarriedBackchannel>) -> Option<()> {
+        for c in carried {
+            let highest = u32::try_from(c.granted.len().checked_sub(1)?).ok()?;
+            self.open(c.session, c.client, Arc::new(c.config), c.back, highest);
+            let channel = self.get(c.session)?;
+            let mut routes = lock(&channel.routes).ok()?;
+            routes.epoch = c.epoch;
+            routes.recall = c.recall;
+            channel.window.store(c.window, Ordering::Release);
+            channel.fault.store(c.fault, Ordering::Release);
+            channel.lost.store(c.lost, Ordering::Release);
+            channel.advancing.store(c.advancing, Ordering::Release);
+            for (to, from) in channel.granted.iter().zip(c.granted) {
+                to.store(from, Ordering::Release);
+            }
+        }
+        Some(())
+    }
+}
+
 #[cfg(test)]
 impl Backchannels {
     /// Test control for the rows that need the server to have lowered the

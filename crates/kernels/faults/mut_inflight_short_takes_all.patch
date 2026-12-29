@@ -1,0 +1,13 @@
+verus: refused
+tests: stuck_volumes_leave_threads_to_the_others
+--- a/crates/kernels/src/inflight.rs
++++ b/crates/kernels/src/inflight.rs
+@@ -125,7 +125,7 @@
+ {
+     if stuck || full {
+         (h, Verdict::Delay)
+-    } else if h.requests < (if short { caps.short } else { caps.requests }) {
++    } else if h.requests < caps.requests {
+         (Held { requests: h.requests + 1, ..h }, Verdict::Run)
+     } else if holder {
+         (h, Verdict::Delay)

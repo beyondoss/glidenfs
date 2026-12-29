@@ -306,6 +306,14 @@ impl Batch {
         Batch { names: Vec::new() }
     }
 
+    /// The changes it holds, for a server that takes over.
+    pub fn entries(&self) -> (result: &Vec<Touch>)
+        ensures
+            result@ == self@,
+    {
+        &self.names
+    }
+
     /// Whether the mark has to move before `change` runs: the batch ends only
     /// when it must.
     pub fn ends_before(&self, change: &Touch) -> (result: bool)

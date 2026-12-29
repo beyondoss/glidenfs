@@ -71,6 +71,12 @@ impl Store {
         }
     }
 
+    /// The store of a server that goes on: the files are there, and hold the
+    /// table as of `written`.
+    pub(super) fn at(directory: DurableDirectory, written: u64) -> Self {
+        Self { directory, written }
+    }
+
     /// Make the table's files, if a volume does not have them yet.
     pub(super) fn provision(&self) -> io::Result<()> {
         self.directory.provision(NAME, TEMPORARY)

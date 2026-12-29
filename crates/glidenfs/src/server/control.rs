@@ -5,7 +5,10 @@
 //! here waits for a client, as the one thread that runs this also adds and
 //! stops every volume: what a client's socket has no room for is kept for it,
 //! and one that takes none of it is dropped.
-use super::protocol::{COMMAND_MAX, Line, Said, Unread};
+use super::{
+    protocol::{COMMAND_MAX, Line, Said, Unread},
+    takeover::{Fds, Received},
+};
 use crate::{handover, report::report};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -92,6 +95,15 @@ pub(super) enum Source {
     Client(ClientId),
 }
 
+/// The socket and its clients, as a successor takes them up: each client with
+/// the messages it has not taken.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct CarriedControl {
+    listener: u32,
+    clients: Vec<(u64, u32, Vec<String>)>,
+    next: u64,
+}
+
 struct Client {
     socket: OwnedFd,
     /// Messages its socket had no room for, oldest first.
@@ -110,6 +122,44 @@ pub(super) struct Control {
 }
 
 impl Control {
+    pub(super) fn carry<'a>(&'a self, fds: &mut Fds<'a>) -> CarriedControl {
+        let clients = self
+            .clients
+            .iter()
+            .map(|(id, client)| {
+                let at = fds.add(client.socket.as_fd());
+                (id.0, at, client.owed.iter().cloned().collect())
+            })
+            .collect();
+        CarriedControl {
+            listener: fds.add(self.listener.as_fd()),
+            clients,
+            next: self.next,
+        }
+    }
+
+    pub(super) fn adopted(carried: CarriedControl, fds: &mut Received) -> io::Result<Self> {
+        let clients = carried
+            .clients
+            .into_iter()
+            .map(|(id, at, owed)| {
+                let client = Client {
+                    socket: fds.take(at)?,
+                    owed_bytes: owed.iter().map(String::len).sum(),
+                    owed: owed.into(),
+                    stalled: None,
+                };
+                Ok((ClientId(id), client))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            listener: fds.take(carried.listener)?,
+            clients,
+            next: carried.next,
+            command: vec![0; COMMAND_MAX].into_boxed_slice(),
+        })
+    }
+
     /// What to wait on: every client, then the listener.
     pub(super) fn polled(&self) -> impl Iterator<Item = (Source, BorrowedFd<'_>, PollFlags)> {
         let clients = self.clients.iter().map(|(&id, client)| {

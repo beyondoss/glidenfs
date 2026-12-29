@@ -19,7 +19,7 @@ restart.
 ### Starting it
 
 ```text
-glidenfs --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners]
+glidenfs [--handoff-from SOCKET.handoff] --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners]
 ```
 
 The server starts as root and, before anyone can connect, gives up all it does
@@ -53,6 +53,77 @@ table: the server sees only that its root's owner is inside the window.
 A fixture build (never released) runs without `--ids`, unconfined, and also
 takes `ADD ... direct` and `ADDRESS PORT ROOT GRANT` groups on its command line:
 the tests use it without root.
+
+### Handing over to a new server
+
+A new binary takes over from the running one, and no client can tell: it is the
+same instance going on, so there is no grace period, no `NFS4ERR_BADSESSION`
+and nothing resent. `glidenfs upgrade`, given the running server's arguments,
+starts the new binary as `glidenfs --handoff-from SOCKET.handoff ...`, where
+`SOCKET` is the control socket (the door is mode 0600, root or the server's own
+user), and returns 0 once it serves. The successor confines itself as at any
+start. The server cannot start its successor itself: it can run no program.
+
+Under systemd ([`deploy/glidenfs.service`](deploy/glidenfs.service)) that
+command is `ExecReload=`, so `systemctl reload glidenfs` is the upgrade and the
+successor is in the unit's cgroup. A server started from nothing says `READY=1`;
+after a commit the old server says `MAINPID=` of its successor before it exits
+([`server/service.rs`](crates/glidenfs/src/server/service.rs)), and systemd
+follows that process and restarts it on failure. The unit needs
+`NotifyAccess=exec`: with `main`, systemd gives the reload command no socket,
+and the second upgrade ends the unit. An old server killed between its commit
+and that message takes the unit down with it, to be started again.
+[`verify/service/upgrade.sh`](verify/service/upgrade.sh) runs the unit under a
+real systemd: five reloads under a writing client, a refused one, and a kill.
+[`verify/service/handover.py`](verify/service/handover.py) does to the confined
+server what a lab cannot make it do by chance: a volume on a frozen file system
+(given up after 5 s, the old server goes on), `kill -9` of either side at every
+step, and 30 handovers while volumes are added, stopped and put to sleep.
+
+What moves, by `SCM_RIGHTS` and one memfd: the listeners, the control socket
+and its clients, each volume's two mounts and the descriptor that holds its
+tree lock (the lock is never let go), every connection with the part of a
+record it had read and the replies not yet sent, every descriptor State holds
+(with what it has been told of writeback errors), and State itself: clients,
+sessions, slots with their cached replies, opens, locks, the callback paths,
+the write verifier and the clock. Lease time does not pass while the server is
+stopped. A grace period that runs goes on, with who has reclaimed.
+
+Where folders are lent (`--owners`), ownership moves too
+([`owner/takeover.rs`](crates/glidenfs/src/owner/takeover.rs)): the table of
+grants and logs, waiting recalls and requests, what each owner's log made and
+the batch under its mark, the applied positions, the connection each owner is
+on, and the files an owner wrote that no sync covers, each with its descriptor
+and any writeback error it has not been told of. A holder says no HELLO again,
+claims nothing back, and no change of its log runs twice or is lost. What is
+only looked up again is left behind, as after a restart: descriptors kept
+between changes, folder chains and the indexes of lent folders.
+
+Exactly one server serves at any moment.
+[`handover`](crates/kernels/src/handover.rs) decides it, and its
+[model](crates/kernels/tests/handover.rs) crashes either side at every step:
+
+The successor takes the volumes up on a thread of their own: a volume that
+recovers reads its files as their owner, which its main thread never does.
+
+1. The old server stops every connection between two records and waits for
+   what runs. If it does not end within 5 s, the handover is abandoned.
+2. It sends what it holds. The successor takes it up with nothing read,
+   accepted or ticked, and says it is ready.
+3. The old server says the commit and exits at once, running no destructor.
+   Only then does the successor serve. If the old server dies once the
+   successor holds everything, the successor sees its process end and serves.
+
+Any failure before the commit leaves the old server serving with everything,
+and it says `handover ABORTED` with the reason. It refuses a successor started
+with another command line or carrying another layout (`VERSION` in
+`server/takeover.rs`), and while a volume is opening or closing. The successor
+logs how long the old server had been stopped.
+
+Measured over 30 handovers in a row under load on 2 cores (release build,
+`pauses_of_handovers_under_load`), p50 / p95 / max: 1 / 2 / 2 ms with 1 volume,
+33 / 48 / 53 ms with 40, 629 / 802 / 984 ms with 1,000. A client's longest call
+was that pause.
 
 ### A volume
 
@@ -728,7 +799,7 @@ another needs (`glidenfs/src/account.rs`; the decision is
 
 | Pool | Size | A volume's floor | What draws on it |
 | --- | --- | --- | --- |
-| State memory | `--memory MIB`, else a quarter of the machine's | 512 KiB, and 1 MiB for its record of removed names | clients, sessions and their replay bytes, stateids, ranges, handles |
+| State memory | `--memory MIB`, else a quarter of the machine's | 512 KiB, and 1 MiB for its record of removed names | clients, sessions and their replay bytes, stateids, ranges, handles; with `--owners`, each owner's log (24 KiB) and the indexes of lent folders (21 bytes an inode) |
 | Descriptors | what the descriptor plan leaves for objects | 11 for itself and 1 for an owner's write, 16 handles and 8 more, 4 data | pins, opens' data descriptors, owners' files |
 | Buffers | half of `--memory` | 2 MiB | request and reply buffers |
 
@@ -740,24 +811,44 @@ DESTROY_SESSION and expiry go on. Refusals are counted
 `process_buffers_refused`). The pools bound what they count and no more: small
 buffers are never refused, one operation can add up to 256 KiB past what was
 drawn, a LOCKU that splits a range is not gated, and a State resumed at a
-restart is taken as it is. The ids owners' logs keep for what they made add at
-most 96 MiB a volume and are not pooled (see *The server's side of giving
-back*). The server turns transparent huge pages off for itself.
+restart is taken as it is, as are owners' logs read from disk. With no room for
+another log a GRANT is refused and the holder carries on with plain NFS; an
+index with no room is given up, and its grant is taken back for any file. The
+server turns transparent huge pages off for itself.
 
-A write that is not synced starts its 8 MiB window's writeback once it reaches
-the window's end. Without that a fast writer fills the server's memory with dirty
-pages, and Linux 6.12's multi-generational LRU kills it at `memory.max` without
-writing them out, as it does a plain `dd` in a cgroup of the same size. Writes
-that stay inside a window start nothing: a client that writes small pieces all
-over a large file, faster than the kernel's periodic writeback and without a
-COMMIT, can still get the server killed there, with every volume. It restarts
-and the clients send those writes again.
+#### Unwritten pages
+
+One page cache serves every volume, and a cgroup full of unwritten pages is
+killed by Linux 6.12's multi-generational LRU without writing them out. So the
+server counts, per volume and in all, the bytes written and not yet flushed
+([`dirty.rs`](crates/glidenfs/src/dirty.rs); unstable WRITEs and owners'
+writes, by file). COMMIT, a FILE_SYNC4 write and an owner's sync take a file's
+bytes off the count.
+
+A write that takes its volume past its share is answered only after the volume
+has written out its own files (`sync_file_range` on each witness and owner's
+file) and they have all arrived. It never waits for another volume's. The
+decision is [`glidenfs_kernels::dirty`](crates/kernels/src/dirty.rs) (Verus):
+
+| All volumes together hold | A volume's share |
+| --- | --- |
+| up to half of `--memory` | 256 MiB |
+| more | 4 MiB |
+
+A volume within 4 MiB never waits (so small writers get through), nor does a
+COMMIT. A volume counted as having written more than 1,024 files writes out
+too. A write-out that fails fences the volume as a failed flush does. A write
+that is not synced also starts its 8 MiB window's write-out once it reaches the
+window's end, so that a fast writer's disk stays busy before the limit.
+
+The launcher gives the server's cgroup `memory.high` below `memory.max`
+([README](README.md)): reclaim then slows the server before anything is killed.
 
 ### Who reads a connection
 
 No connection has a thread. One [`rpc::Loop`](crates/glidenfs/src/rpc/event.rs) a process
 holds one `epoll` set with every connection of every volume in it, each armed one-shot, the
-threads that serve that set, and one timer thread.
+threads that wait on that set, and one timer thread.
 
 * A connection's reading side is one owned value: the role (session bindings, callback
   path), what has arrived and the record it is assembling
@@ -769,12 +860,12 @@ threads that serve that set, and one timer thread.
   callback to send and room in the connection's budget come through the same set
   (`EPOLLOUT`, or the loop's own queue). Deadlines are the timer thread's.
 * A thread that takes an event makes another first if none is left waiting, so one is
-  always idle. One idle thread waits on the set; the others are parked and it wakes the
-  last of them to take its place ([`idle.rs`](crates/glidenfs/src/rpc/event/idle.rs)):
-  threads that all waited on the set spent most of their time on its lock in the kernel.
-  A parked thread goes after half a second unchosen, the waiting one after a second
-  without an event, and the last idle one stays. At most
+  always waiting; it goes after a second without work, except the last. At most
   `MAX_THREADS` = 4,096, of which requests may hold all but `RESERVED_THREADS` = 64.
+  Once requests hold half of those, a volume starts no request past 4 of its own
+  ([`inflight::short`](crates/kernels/src/inflight.rs)), so volumes whose disks
+  answer nothing leave threads to the others: it takes about 500 of them,
+  not 64, to take every thread.
 * A request that may block is run after the reading side is given back and the socket
   armed, so the next record is another thread's.
 * A panic in a request, or anywhere in a connection's turn or in accepting
@@ -1373,6 +1464,7 @@ and unwind. A new lock is added here and to `Rank`.
 | `Accept` | a listener's accept callback ([`rpc/event.rs`](crates/glidenfs/src/rpc/event.rs)) | taking a connection in |
 | `OwnersGate` | `Ownership::gate` ([`owner/mod.rs`](crates/glidenfs/src/owner/mod.rs)) | a whole plain request while no owner has come |
 | `OwnerLog` | one owner's log, a value of `Ownership::applying` | the owner's changes, run through the volume and State |
+| `WriteOut` | a volume's write-out of its own pages ([`dirty.rs`](crates/glidenfs/src/dirty.rs)) | the files' `sync_file_range`, listing them from State and the ownership table |
 | `OwnerApplying` | the map `Ownership::applying` | finding or dropping a log |
 | `OwnerStore` | `Ownership::store` | writing the table and marks |
 | `OwnerView` | the grants as plain requests see them ([`owner/looks.rs`](crates/glidenfs/src/owner/looks.rs)) | deciding a grant |

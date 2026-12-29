@@ -12,7 +12,9 @@
 //! name under the folder, a folder moved under the walk) gives the index up for
 //! good.
 use super::{Ownership, Table};
-use crate::{core::ObjectId, export::Export, report::Counter, sync::lock, xdr::Result};
+use crate::{
+    account::Account, core::ObjectId, export::Export, report::Counter, sync::lock, xdr::Result,
+};
 use glidenfs_kernels::ownership::{
     GrantId, Node, OwnerId, Principal, is_covered,
     parents::{Indexed, answer, index_room, places},
@@ -20,7 +22,7 @@ use glidenfs_kernels::ownership::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
 };
 
 /// The most inodes of one index: what a table of 2^18 buckets holds, 2,359,312
@@ -71,6 +73,8 @@ impl Index {
 
 pub(crate) struct Indexes {
     grants: HashMap<u64, Index>,
+    /// Who pays for the inodes, out of the machine's memory.
+    account: Arc<Account>,
     /// The most inodes of one index; the budget of all is `FULL` of these.
     pub(crate) most: usize,
     /// About how many names one step of a walk reads.
@@ -79,21 +83,32 @@ pub(crate) struct Indexes {
     pub(crate) refused: Counter,
 }
 
-impl Default for Indexes {
-    fn default() -> Self {
+impl Indexes {
+    pub(crate) fn charged(account: Arc<Account>) -> Self {
         Self {
+            account,
             grants: HashMap::new(),
             most: MOST,
             slice: SLICE,
             refused: Counter::new(),
         }
     }
-}
 
-impl Indexes {
     pub(super) fn retain(&mut self, grants: &[Grant]) {
         self.grants
             .retain(|number, _| grants.iter().any(|g| g.number.0 == *number));
+        self.settle();
+    }
+
+    /// The inodes all indexes hold.
+    fn held(&self) -> usize {
+        let of_each = self.grants.values().map(|index| index.inodes.len());
+        of_each.fold(0, usize::saturating_add)
+    }
+
+    /// Give the machine back what no index holds any more.
+    fn settle(&self) {
+        self.account.indexed(self.held());
     }
 
     /// Put the inodes in the grant's index, or give it up when it, its
@@ -120,10 +135,12 @@ impl Indexes {
             if index.inodes.contains(&inode) {
                 continue;
             }
-            if room == 0 || index.inodes.len() >= self.most {
+            total = total.saturating_add(1);
+            if room == 0 || index.inodes.len() >= self.most || !self.account.indexed(total) {
                 index.give_up();
                 self.refused
                     .bump("index_refused", &"a lent folder not indexed");
+                self.settle();
                 return;
             }
             index.inodes.insert(inode);

@@ -32,7 +32,7 @@ use crate::{
     session::Bindings,
     xdr::Output,
 };
-pub(crate) use conn::configure;
+pub(crate) use conn::{CarriedConn, configure};
 pub(crate) use event::Listening;
 pub(crate) use event::{Loop, Served};
 pub(crate) use frame::ReplyFrame;

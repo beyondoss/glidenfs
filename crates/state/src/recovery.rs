@@ -2,6 +2,7 @@
 //! decisions are the `grace` kernel's.
 
 use crate::bounded::{Bounded, Limit, Weigh};
+use crate::carry::{CarriedBook, CarriedRecovered};
 use crate::plan::{Done, Owner, Work};
 use crate::reply::{Res, Status};
 use crate::session::{Busy, Next};
@@ -138,6 +139,41 @@ impl Book {
 
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// What a server that takes over goes on with; `None` while a record is
+    /// being deleted.
+    pub(crate) fn carry(&self) -> Option<CarriedBook> {
+        if self.expiring.is_some() {
+            return None;
+        }
+        let pending = self.pending.iter();
+        Some(CarriedBook {
+            deadline: self.deadline,
+            latest: self.latest,
+            pending: pending
+                .map(|(at, record)| CarriedRecovered::of(at, record))
+                .collect(),
+        })
+    }
+
+    /// The grace period of the server this one takes over from. `None` when
+    /// the records do not fit.
+    pub(crate) fn restore(&mut self, carried: CarriedBook) -> Option<()> {
+        let count = carried.pending.len();
+        let mut pending = Bounded::new(Limit {
+            count,
+            bytes: usize::MAX,
+            share: count,
+        });
+        for record in carried.pending {
+            let (at, record) = record.taken();
+            pending.insert(at, &Principal::Peer(0), record).ok()?;
+        }
+        self.pending = pending;
+        self.deadline = carried.deadline;
+        self.latest = carried.latest;
+        Some(())
     }
 
     /// Some client may still reclaim, so no new state is granted.

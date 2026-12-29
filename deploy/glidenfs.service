@@ -1,0 +1,38 @@
+# GlideNFS: one server for every volume.
+#
+#   sudo install -m 755 glidenfs /usr/local/bin/glidenfs
+#   sudo install -m 644 deploy/glidenfs.service /etc/systemd/system/
+#   sudo systemctl enable --now glidenfs
+#
+# Upgrade with no client noticing: install the new binary, then
+#
+#   sudo systemctl reload glidenfs
+#
+# A reload that fails leaves the old server serving. A change to GNFS_ARGS is
+# not an upgrade and needs `systemctl restart`.
+[Unit]
+Description=GlideNFS server
+Documentation=https://github.com/beyondoss/glidenfs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The server says READY=1, and after a handover the old one names the new
+# MainPID before it exits. `exec`, not `main`: systemd gives the reload command,
+# and so the successor, its socket only then.
+Type=notify
+NotifyAccess=exec
+# The server and its successor must have the same arguments.
+Environment="GNFS_ARGS=--control /run/glidenfs.sock --ids 268435456 --recovery --attested"
+ExecStart=/usr/local/bin/glidenfs $GNFS_ARGS
+ExecReload=/usr/local/bin/glidenfs upgrade $GNFS_ARGS
+# A server started again holds no volume until its launcher adds them.
+Restart=on-failure
+RestartSec=1
+KillMode=mixed
+TimeoutStopSec=90
+MemoryHigh=75%
+MemoryMax=85%
+
+[Install]
+WantedBy=multi-user.target

@@ -125,7 +125,7 @@ pub(crate) struct Session<T: Types> {
     pub fore: Channel,
     pub back_channel: Channel,
     pub callback: T::Callback,
-    conns: Vec<Conn>,
+    pub(crate) conns: Vec<Conn>,
     /// The connection callbacks go out on.
     pub back: Option<Conn>,
 }

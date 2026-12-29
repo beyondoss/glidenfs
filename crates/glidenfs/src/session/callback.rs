@@ -12,8 +12,8 @@ use crate::{
 };
 use glidenfs_kernels::callback_security::{Choice, Offered, choose};
 use std::sync::Arc;
-pub(crate) use table::{Backchannel, Backchannels};
-pub(crate) use transport::Links;
+pub(crate) use table::{Backchannel, Backchannels, CarriedBackchannel};
+pub(crate) use transport::{CarriedLinks, Links};
 
 /// SEQ4_STATUS_CB_PATH_DOWN, SEQ4_STATUS_CB_PATH_DOWN_SESSION and
 /// SEQ4_STATUS_BACKCHANNEL_FAULT (RFC 8881 §18.46.3).
@@ -21,7 +21,7 @@ pub(crate) const CB_PATH_DOWN: u32 = 1;
 pub(crate) const CB_PATH_DOWN_SESSION: u32 = 0x200;
 pub(crate) const BACKCHANNEL_FAULT: u32 = 0x400;
 
-#[derive(Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
 pub(super) enum Security {
     #[default]
     Unavailable,
@@ -37,7 +37,7 @@ pub(super) enum Security {
 
 /// A backchannel's program and credential, as CREATE_SESSION and
 /// BACKCHANNEL_CTL negotiate them.
-#[derive(Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Callback {
     pub(super) program: u32,
     pub(super) security: Security,
@@ -136,7 +136,7 @@ impl Offer {
 
 /// How a callback's reply is verified. Retained per call: BACKCHANNEL_CTL
 /// can change a session's credentials while an earlier callback is on the wire.
-#[derive(Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
 pub(super) enum Reply {
     Plain,
     Sys,

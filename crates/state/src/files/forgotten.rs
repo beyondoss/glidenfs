@@ -22,6 +22,9 @@ impl Hasher for Fnv {
     }
 }
 
+/// A table's written buckets: each one's place and value.
+pub(crate) type Sparse = Vec<(usize, u64)>;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Forgotten {
     /// The highest change value anything given up from each bucket had; 0 is
@@ -33,6 +36,30 @@ pub(crate) struct Forgotten {
 }
 
 impl Forgotten {
+    /// The buckets ever written, of both.
+    pub(crate) fn written(&self) -> (Sparse, Sparse) {
+        let set = |all: &[u64]| {
+            let all = all.iter().copied().enumerate();
+            all.filter(|&(_, n)| n != 0).collect()
+        };
+        (set(&self.floors), set(&self.unnamed))
+    }
+
+    /// Put [`Forgotten::written`] into an empty one; `None` for a bucket there
+    /// is not.
+    pub(crate) fn restore(
+        &mut self,
+        floors: &[(usize, u64)],
+        unnamed: &[(usize, u64)],
+    ) -> Option<()> {
+        for (all, set) in [(&mut self.floors, floors), (&mut self.unnamed, unnamed)] {
+            for &(at, n) in set {
+                *all.get_mut(at)? = n;
+            }
+        }
+        Some(())
+    }
+
     pub fn new(buckets: usize) -> Self {
         Self {
             floors: vec![0; buckets.max(1)],

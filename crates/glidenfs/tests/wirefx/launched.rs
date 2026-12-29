@@ -55,6 +55,9 @@ pub(crate) struct Launched {
     /// The control socket.
     control: Option<Arc<OwnedFd>>,
     pub(crate) socket: PathBuf,
+    /// What it was started with, after the socket.
+    pub(crate) flags: Vec<String>,
+    env: Vec<(String, String)>,
     lines: mpsc::Receiver<String>,
     said: Arc<Mutex<String>>,
     /// `BUSY` and `IDLE` lines, which come between any others, not yet asked
@@ -86,36 +89,17 @@ impl Launched {
         let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
         command.arg("--control").arg(&path).args(flags);
         command.envs(env.iter().copied());
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let stdout = child.stdout.take().ok_or("no stdout")?;
-        let stderr = child.stderr.take().ok_or("no stderr")?;
         let said = Arc::new(Mutex::new(String::new()));
-        let log = Arc::clone(&said);
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
-                log.push_str(&line);
-                log.push('\n');
-            }
-        });
-        let mut ready = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut ready)
-            .map_err(|e| e.to_string())?;
-        if ready.trim() != "READY" {
-            let _ = child.kill();
-            let _ = child.wait();
-            return fail(format!("the server did not start: {ready:?}"));
-        }
+        let child = spawn(command, &said)?;
         let (control, lines) = connect(&path)?;
         let mut server = Self {
             control: Some(control),
             socket: path,
+            flags: flags.iter().map(|&f| f.to_owned()).collect(),
+            env: env
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
             child,
             lines,
             said,
@@ -126,6 +110,41 @@ impl Launched {
             server.add(folder, "")?;
         }
         Ok(server)
+    }
+
+    /// Start the next server, which takes over from this one with the same
+    /// flags, and wait for this one to exit. The control connection goes on.
+    pub(crate) fn hand_over(&mut self) -> Res<()> {
+        match self.hand_over_with(&[])? {
+            status if status.success() => Ok(()),
+            status => fail(format!("the old server: {status}")),
+        }
+    }
+
+    /// [`Self::hand_over`] to a successor with `env` added: how the old
+    /// server ended.
+    pub(crate) fn hand_over_with(&mut self, env: &[(&str, &str)]) -> Res<ExitStatus> {
+        let mut from = self.socket.clone().into_os_string();
+        from.push(".handoff");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
+        command.arg("--handoff-from").arg(from);
+        command.arg("--control").arg(&self.socket).args(&self.flags);
+        command.envs(self.env.iter().cloned());
+        command.envs(env.iter().copied());
+        let next = spawn(command, &self.said).map_err(|e| format!("{e}; {}", self.stderr()))?;
+        let mut old = std::mem::replace(&mut self.child, next);
+        let end = Instant::now() + WAIT;
+        loop {
+            match old.try_wait().map_err(|e| e.to_string())? {
+                Some(status) => return Ok(status),
+                None if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+                None => {
+                    let _ = old.kill();
+                    let _ = old.wait();
+                    return fail(format!("the old server did not exit: {}", self.stderr()));
+                }
+            }
+        }
     }
 
     /// One command, which is one message.
@@ -404,6 +423,36 @@ pub(crate) fn receive(socket: impl AsFd) -> Option<String> {
             Err(_) => return None,
         }
     }
+}
+
+/// Run `command`, keep what it says on stderr in `said`, and wait for `READY`.
+fn spawn(mut command: Command, said: &Arc<Mutex<String>>) -> Res<Child> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let stderr = child.stderr.take().ok_or("no stderr")?;
+    let log = Arc::clone(said);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+            log.push_str(&line);
+            log.push('\n');
+        }
+    });
+    let mut ready = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut ready)
+        .map_err(|e| e.to_string())?;
+    if ready.trim() != "READY" {
+        let _ = child.kill();
+        let _ = child.wait();
+        return fail(format!("the server did not start: {ready:?}"));
+    }
+    Ok(child)
 }
 
 /// The control socket at `path`, and the lines it says.

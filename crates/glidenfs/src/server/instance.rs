@@ -47,7 +47,7 @@ impl Source {
         }
     }
 
-    fn root(&self, _path: &str) -> io::Result<VolumeRoot> {
+    pub(super) fn root(&self, _path: &str) -> io::Result<VolumeRoot> {
         match self {
             Self::Mounts {
                 tree,
@@ -132,6 +132,8 @@ pub(super) struct Serving {
     pub(super) listening: rpc::Listening,
     pub(super) served: rpc::Served,
     pub(super) export: Arc<Export>,
+    /// Who the listener admits, and what it counts.
+    pub(super) gate: Arc<super::gate::Gate>,
 }
 
 /// What a close left.
@@ -148,7 +150,9 @@ pub(super) fn close(serving: Serving, port: u16) -> Closed {
         listening,
         served,
         export,
+        gate,
     } = serving;
+    drop(gate);
     drop(listening);
     served.close();
     // A disk that does not answer holds this thread, asleep, and the volume's

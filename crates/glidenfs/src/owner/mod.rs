@@ -53,6 +53,7 @@ mod room;
 pub(crate) mod rpc;
 mod store;
 mod table;
+mod takeover;
 pub(crate) mod touched;
 
 use crate::sync::{Rank, Ranked, RankedRw};
@@ -63,6 +64,7 @@ use parents::{Parents, Reached};
 use plain::Claim;
 pub(crate) use plain::{Pass, Reach, Running};
 pub(crate) use push::{Pusher, StreamPusher};
+pub(crate) use takeover::CarriedOwners;
 use touched::{Idle, Touched, Written};
 
 use crate::{
@@ -163,6 +165,9 @@ pub(crate) struct Table {
     marks: HashMap<OwnerId, Position>,
     /// The owners each sandbox announced a sleep of, the latest last.
     sleepers: HashMap<Principal, Vec<OwnerId>>,
+    /// Owners a predecessor had on connections this server has not taken up
+    /// yet ([`Ownership::returned`]).
+    returning: Vec<takeover::CarriedPeer>,
 }
 
 /// A walk, or the call that has it.
@@ -255,6 +260,8 @@ impl Ownership {
             }
         }
         let kept_room = promised(&server.grants, &server.rooms, None);
+        // What an earlier instance left is taken as it is, past the pool too.
+        account.owner_logs(server.logs.len());
         let table = Table {
             server,
             generation: 0,
@@ -279,10 +286,11 @@ impl Ownership {
             owed: HashSet::new(),
             touched: HashMap::new(),
             kept: Kept::default(),
-            indexes: Indexes::default(),
+            indexes: Indexes::charged(Arc::clone(&account)),
             flushes: Vec::new(),
             marks: HashMap::new(),
             sleepers: HashMap::new(),
+            returning: Vec::new(),
         };
         Ok(Self {
             looks: Looks::new(View::of(&table)),
