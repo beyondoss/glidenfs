@@ -104,7 +104,10 @@ impl Control {
                     fds: Vec::new(),
                     gone: false,
                 };
-                match now.iter().try_for_each(|said| tell(&mut client.stream, said)) {
+                match now
+                    .iter()
+                    .try_for_each(|said| tell(&mut client.stream, said))
+                {
                     Ok(()) => self.clients.push(client),
                     Err(e) => report(format_args!("control: a new client took no line: {e}")),
                 }
@@ -121,7 +124,9 @@ impl Control {
             let took = tell(&mut c.stream, said);
             // Not silently: a launcher dropped hears no STOPPED or DOWN.
             if let Err(e) = &took {
-                report(format_args!("control: a client that took no line was dropped: {e}"));
+                report(format_args!(
+                    "control: a client that took no line was dropped: {e}"
+                ));
             }
             took.is_ok()
         });
@@ -206,7 +211,7 @@ mod tests {
             gone: false,
         });
         let before = crate::report::reported();
-        let said = Said::Held((std::net::Ipv4Addr::LOCALHOST.into(), 2049), true);
+        let said = Said::Held((std::net::Ipv4Addr::LOCALHOST, 2049), true);
         for _ in 0..100_000 {
             control.say(&said);
             if control.clients.is_empty() {

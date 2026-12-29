@@ -424,7 +424,7 @@ impl Loop {
     fn dequeue(&self) -> Option<Ready> {
         // Another thread may have taken the count first.
         rustix::io::read(&self.queued, &mut [0; 8]).ok()?;
-        lock_io(&self.queue).ok()?.pop_front()
+        self.queue.lock_or_die().pop_front()
     }
 
     fn take(self: &Arc<Self>, ready: Ready, writable: bool) {
@@ -626,7 +626,7 @@ impl Served {
     /// How the first connection to end did, once one has.
     #[cfg(test)]
     pub(crate) fn ended(&self) -> Option<Result<(), io::ErrorKind>> {
-        self.0.probe.ended.lock().ok()?.first().copied()
+        lock_io(&self.0.probe.ended).ok()?.first().copied()
     }
 
     /// Run `work` for the volume: a panic in it fences the volume.

@@ -155,6 +155,13 @@ impl<T> Ranked<T> {
         held(self.lock.lock(), token).map_err(|e| self.lost(e))
     }
 
+    /// The guard of a lock every volume needs, for a caller that has nothing
+    /// to answer without it: a poisoned one ends the process.
+    pub(crate) fn lock_or_die(&self) -> Held<MutexGuard<'_, T>> {
+        self.lock()
+            .unwrap_or_else(|_| die(&"a lock every volume needs was held through a panic"))
+    }
+
     pub(crate) fn try_lock(&self) -> std::result::Result<Held<MutexGuard<'_, T>>, Untaken> {
         let guard = match self.lock.try_lock() {
             Ok(guard) => guard,

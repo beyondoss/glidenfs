@@ -47,7 +47,7 @@ pub(crate) struct Permit(Share);
 impl Pool {
     pub(crate) fn new(shape: Shape) -> Arc<Self> {
         Arc::new(Self {
-            free: Ranked::new(Rank::Shared, shape.total),
+            free: Ranked::vital(Rank::Shared, shape.total),
             refused: crate::report::Counter::new(),
             shape,
         })
@@ -64,16 +64,15 @@ impl Pool {
     /// Units nobody holds now.
     #[cfg(test)]
     pub(crate) fn free(&self) -> usize {
-        self.free.lock().map_or(0, |free| *free)
+        *self.free.lock_or_die()
     }
 }
 
 impl Share {
-    /// Refuse, never queue. A poisoned pool refuses too: `lock` poisoning
-    /// means a panic was reported.
+    /// Refuse, never queue.
     pub(crate) fn acquire(&self) -> Option<Permit> {
         let held = {
-            let mut free = self.pool.free.lock().ok()?;
+            let mut free = self.pool.free.lock_or_die();
             let held = self.held.load(Ordering::Relaxed);
             let shape = self.pool.shape;
             if budget::acquire(held, shape.ceiling, *free, shape.reserve) {
@@ -106,9 +105,7 @@ impl Share {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let Ok(mut free) = self.0.pool.free.lock() else {
-            return;
-        };
+        let mut free = self.0.pool.free.lock_or_die();
         *free = free.saturating_add(1);
         let held = self.0.held.load(Ordering::Relaxed);
         self.0.held.store(held.saturating_sub(1), Ordering::Relaxed);

@@ -92,7 +92,7 @@ impl Export {
         };
         core.root(volume.root_entry()?)
             .map_err(|status| io::Error::other(format!("export root refused: {}", status.0)))?;
-        core.charge_to(Arc::clone(volume.account()));
+        core.charge_to(Arc::clone(volume.account()))?;
         Ok(Self {
             fence: Arc::clone(core.fence()),
             core,

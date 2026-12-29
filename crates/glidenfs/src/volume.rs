@@ -249,6 +249,25 @@ impl Pools {
     }
 }
 
+/// How a volume serves before [`Volume::serve_as`] gives it its own identity.
+fn first_policy() -> io::Result<(Policy, PortPolicy)> {
+    if disk::identity::confined() {
+        let policy = Policy {
+            window: disk::identity::ids(),
+            root_squash: false,
+            forced: None,
+        };
+        return Ok((policy, PortPolicy::Privileged));
+    }
+    // An unconfined fixture server acts as itself and takes any source port.
+    #[cfg(any(test, feature = "fixture"))]
+    {
+        Ok((credentials::own_identity()?, PortPolicy::Any))
+    }
+    #[cfg(not(any(test, feature = "fixture")))]
+    Err(io::Error::other("a volume is served only confined"))
+}
+
 impl Shares {
     /// Pools for one volume that serves nothing else, as fixtures need.
     #[cfg(test)]
@@ -336,34 +355,15 @@ impl Volume {
             key,
             file,
         };
+        let (identity, ports) = first_policy()?;
         let volume = Self {
             root,
             max_file_size,
             times: OnceLock::new(),
             max_transfer: crate::limits::TRANSFER,
             identity_key,
-            identity: if disk::identity::confined() {
-                // Until [`Self::serve_as`] gives this volume its own.
-                Policy {
-                    window: disk::identity::ids(),
-                    root_squash: false,
-                    forced: None,
-                }
-            } else {
-                // An unconfined fixture server acts as itself.
-                #[cfg(any(test, feature = "fixture"))]
-                {
-                    credentials::own_identity()?
-                }
-                #[cfg(not(any(test, feature = "fixture")))]
-                return Err(io::Error::other("a volume is served only confined"));
-            },
-            // An unconfined fixture server takes any source port.
-            ports: if disk::identity::confined() {
-                PortPolicy::Privileged
-            } else {
-                PortPolicy::Any
-            },
+            identity,
+            ports,
             unmapped: crate::report::Counter::new(),
             open_limit: shares.opens,
             table: shares.table,

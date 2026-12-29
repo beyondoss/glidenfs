@@ -11,7 +11,6 @@ use crate::{
     account::Account,
     digest::Digest,
     fence::Fence,
-    report::report,
     session::callback::{Backchannels, Callback},
     status,
     sync::{Held, Rank, Ranked},
@@ -23,8 +22,8 @@ use glidenfs_kernels::{
     session_replay::{self as replay, IDENTITY_BYTES, Identity},
 };
 use glidenfs_state::{
-    self as state, Channel, ClientId, Conn, Done, Entry, Flags, Handle, Host, Limits, Op, Outcome,
-    Plan, RequestId, Res, SessionId, State, Turn, View, Work,
+    self as state, Channel, ClientId, Conn, Done, Entry, Flags, Handle, Limits, Op, Outcome, Plan,
+    RequestId, Res, SessionId, State, Turn, View, Work,
 };
 use std::{
     collections::HashMap,
@@ -62,6 +61,10 @@ const PAUSES_PER_TRY: u32 = 4;
 const PARK_LOOK: Duration = Duration::from_millis(100);
 /// How long a parked operation waits before it is told to retry (DELAY).
 const PARK_DEADLINE: Duration = Duration::from_secs(10);
+
+mod host;
+use host::Run;
+pub(crate) use host::wire;
 
 /// The server's side of [`state::Types`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -368,9 +371,12 @@ impl Core {
     }
 
     /// Draw what State keeps from `account`. Once, before the first request.
-    pub(crate) fn charge_to(&self, account: Arc<Account>) {
+    pub(crate) fn charge_to(&self, account: Arc<Account>) -> io::Result<()> {
         // A second account would mean a second instance on one Core.
-        let _ = self.account.set(account);
+        if self.account.set(account).is_err() {
+            return Err(io::Error::other("a core is charged to one account"));
+        }
+        Ok(())
     }
 
     fn lock_state(&self) -> Option<Held<MutexGuard<'_, State<Server>>>> {
@@ -899,126 +905,5 @@ impl Core {
     )]
     pub(crate) fn state_for_test<R>(&self, read: impl FnOnce(&mut State<Server>) -> R) -> R {
         read(&mut self.lock().expect("state is whole"))
-    }
-}
-
-/// One call's [`state::Host`].
-struct Run<'a, 'd, 'e> {
-    core: &'a Core,
-    disk: Option<&'d mut Disk<'e>>,
-}
-
-impl Run<'_, '_, '_> {
-    fn work(&mut self, work: Work<Server>) -> Done<Server> {
-        match work {
-            Work::Confirm { .. } | Work::Record { .. } | Work::Expire { .. } => {
-                let Some(records) = &self.core.records else {
-                    return Done::Ok;
-                };
-                crate::seam::before_record();
-                // A poisoned book may or may not match the disk.
-                crate::sync::lock(records)
-                    .map_or(Done::FlushFailed, |mut records| records.execute(work))
-            }
-            work => match self.disk.as_mut() {
-                Some(disk) => disk(work),
-                None => {
-                    report(format_args!("a plan with no request to run it"));
-                    Done::Err
-                }
-            },
-        }
-    }
-}
-
-impl Host<Server> for Run<'_, '_, '_> {
-    fn locked(
-        &mut self,
-        call: impl FnOnce(&mut State<Server>, u64) -> Outcome<Server>,
-    ) -> Outcome<Server> {
-        let now = self.core.now();
-        let Some(mut state) = self.core.lock() else {
-            return Outcome::default();
-        };
-        let mut outcome = call(&mut state, now);
-        for session in outcome.ended.drain(..) {
-            self.core.backchannels.close(session);
-        }
-        drop(state);
-        if let Some(table) = outcome.full.take() {
-            self.core.refused_full(table);
-        }
-        outcome
-    }
-
-    fn execute(&mut self, work: Work<Server>) -> Done<Server> {
-        self.work(work)
-    }
-
-    fn resume(&mut self, id: RequestId, turn: Turn<Server>) {
-        let Ok(mut mail) = crate::sync::lock(&self.core.mail) else {
-            return;
-        };
-        mail.insert(id, turn);
-        drop(mail);
-        self.core.arrived.notify_all();
-    }
-
-    fn close(&mut self, fd: Arc<Descriptor>) {
-        drop(fd);
-    }
-}
-
-/// The NFS number of a status State decided.
-pub(crate) fn wire(status: state::Status) -> Status {
-    use state::Status as S;
-    match status {
-        S::Ok => status::OK,
-        S::NoEnt => status::NOENT,
-        S::Exist => status::EXIST,
-        S::ShareDenied => status::SHARE_DENIED,
-        S::Denied => status::DENIED,
-        S::Locked => status::LOCKED,
-        S::LockRange => status::LOCK_RANGE,
-        S::LocksHeld => status::LOCKS_HELD,
-        S::OpenMode => status::OPENMODE,
-        S::FileOpen => status::FILE_OPEN,
-        S::Delay => status::DELAY,
-        S::Io => status::IO,
-        S::Perm => status::PERM,
-        S::Inval => status::INVAL,
-        S::NoSpace => status::NO_SPACE,
-        S::Quota => status::DQUOT,
-        S::ServerFault => status::SERVERFAULT,
-        S::NoFileHandle => status::NO_FH,
-        S::IsDir => status::ISDIR,
-        S::NotDir => status::NOTDIR,
-        S::Symlink => status::SYMLINK,
-        S::WrongType => status::WRONG_TYPE,
-        S::BadStateid => status::BAD_STATE,
-        S::OldStateid => status::OLD_STATEID,
-        S::Expired => status::EXPIRED,
-        S::Grace => status::GRACE,
-        S::NoGrace => status::NO_GRACE,
-        S::ReclaimConflict => status::RECLAIM_CONFLICT,
-        S::CompleteAlready => status::COMPLETE_ALREADY,
-        S::StaleClientId => status::STALE_CLIENT,
-        S::ClidInUse => status::CLID_INUSE,
-        S::NotSame => status::NOT_SAME,
-        S::WrongCred => status::WRONG_CRED,
-        S::ClientIdBusy => status::CLIENTID_BUSY,
-        S::BadSession => status::BAD_SESSION,
-        S::BadSlot => status::BADSLOT,
-        S::SeqMisordered => status::MISORDERED,
-        S::SeqFalseRetry => status::FALSE_RETRY,
-        S::RetryUncached => status::RETRY_UNCACHED_REP,
-        S::NotOnlyOp => status::NOT_ONLY_OP,
-        S::OpNotInSession => status::OP_NOT_IN_SESSION,
-        S::ConnNotBound => status::CONN_NOT_BOUND_TO_SESSION,
-        S::TooManyOps => status::TOO_MANY_OPS,
-        S::ReqTooBig => status::REQ_TOO_BIG,
-        S::RepTooBig => status::REP_TOO_BIG,
-        S::RepTooBigToCache => status::REP_TOO_BIG_TO_CACHE,
-        S::TooSmall => status::TOOSMALL,
     }
 }

@@ -2,8 +2,8 @@
 //! protocol state, the descriptors their handles and opens pin, and their
 //! request buffers. Each has a floor, taken at `ADD` and its own until the
 //! volume ends, and above it draws on what is free; no volume has a share of
-//! that. The decision is [`glidenfs_kernels::budget::lease`]; this keeps the
-//! counts. One lock, under which nothing is locked, taken only when a volume
+//! that. A leaf. The decision is [`glidenfs_kernels::budget::lease`]; this
+//! keeps the counts. One lock, under which nothing is locked, taken only when a volume
 //! crosses one of its steps.
 use crate::sync::{Rank, Ranked};
 use glidenfs_kernels::{budget::lease, descriptors::PER_VOLUME};
@@ -54,7 +54,7 @@ pub(crate) struct Machine {
 impl Machine {
     pub(crate) fn new(memory: usize, descriptors: usize, buffers: usize) -> Arc<Self> {
         Arc::new(Self {
-            free: Ranked::new(Rank::Shared, [memory, descriptors, buffers]),
+            free: Ranked::vital(Rank::Shared, [memory, descriptors, buffers]),
             refused: std::array::from_fn(|_| crate::report::Counter::new()),
         })
     }
@@ -97,9 +97,7 @@ impl Holding {
         if held == first.clamp(self.floor, self.ceiling) {
             return (held, first);
         }
-        let Ok(mut free) = machine.free.lock() else {
-            return (held, first);
-        };
+        let mut free = machine.free.lock_or_die();
         let Some(free) = free.get_mut(self.of as usize) else {
             return (held, first);
         };
@@ -112,9 +110,7 @@ impl Holding {
     }
 
     fn give_back(&self, machine: &Machine) {
-        let Ok(mut free) = machine.free.lock() else {
-            return;
-        };
+        let mut free = machine.free.lock_or_die();
         if let Some(free) = free.get_mut(self.of as usize) {
             *free = free.saturating_add(self.held.swap(0, Ordering::Relaxed));
         }
