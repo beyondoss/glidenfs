@@ -433,9 +433,7 @@ impl Loop {
                 }
             }
             Ready::Tick(volume) => {
-                if catch_unwind(AssertUnwindSafe(|| tick(&volume.export))).is_err() {
-                    volume.fence();
-                }
+                volume.export.fence.run("tick", || tick(&volume.export));
                 volume.ticked();
             }
         }
