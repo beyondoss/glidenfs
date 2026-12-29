@@ -620,6 +620,8 @@ impl World {
         };
         let (key, held, range) = self.lost.remove(at);
         let fh = self.file(key.2)?;
+        // The reclaim helpers go on slot 0: its kept reply is theirs now.
+        self.sent.remove(&(key.0, 0));
         let client = self.clients.get_mut(key.0).ok_or("no client")?;
         let share = (held.access, held.deny);
         let (status, open) = reclaim(client, &fh, share, &owner_name(key.0, key.1))?;
