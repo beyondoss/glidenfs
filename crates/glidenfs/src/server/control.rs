@@ -230,7 +230,11 @@ mod tests {
     // run of one shows it.
     #[test]
     fn descriptors_with_two_lines_are_refused() -> io::Result<()> {
-        for (first, rest) in [("", "STOP a 1\nSTOP b 2\n"), ("STOP a", " 1\nSTOP b 2\n")] {
+        // Both lines are good ones: only the descriptors are wrong with them.
+        for (first, rest) in [
+            ("", "STOP 127.0.0.1 1\nSTOP 127.0.0.1 2\n"),
+            ("STOP 127.0.0.1", " 1\nSTOP 127.0.0.1 2\n"),
+        ] {
             let (mut far, near) = UnixStream::pair()?;
             let mut client = Client {
                 stream: near,
