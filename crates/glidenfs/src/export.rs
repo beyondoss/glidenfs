@@ -117,6 +117,7 @@ impl Export {
             .map_err(|status| io::Error::other(format!("export root not opened: {status:?}")))?;
         let policy = self.volume.policy();
         let owners = Ownership::load(directory, filesystem, lease, policy)?;
+        owners.charge_to(Arc::clone(self.volume.account()));
         self.owners = Some(Box::new(owners));
         Ok(())
     }

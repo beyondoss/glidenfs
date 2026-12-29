@@ -207,6 +207,11 @@ impl Account {
         false
     }
 
+    /// [`Account::take_data`], given back when dropped.
+    pub(crate) fn data(self: &Arc<Self>) -> Option<Data> {
+        self.take_data().then(|| Data(Arc::clone(self)))
+    }
+
     /// A data descriptor was closed.
     pub(crate) fn give_data(&self) {
         let used = self
@@ -225,6 +230,15 @@ impl Account {
             .max(bytes);
         let want = if bytes <= BUFFER_FLOOR { bytes } else { want };
         self.buffers.settle(&self.machine, want) >= bytes
+    }
+}
+
+/// One data descriptor of a volume, held outside its slots.
+pub(crate) struct Data(Arc<Account>);
+
+impl Drop for Data {
+    fn drop(&mut self) {
+        self.0.give_data();
     }
 }
 

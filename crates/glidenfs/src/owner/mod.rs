@@ -66,6 +66,7 @@ pub(crate) use push::{Pusher, StreamPusher};
 use touched::Touched;
 
 use crate::{
+    account::{Account, Data},
     core::{Core, ObjectId},
     report::{Counter, report},
     status::{DELAY, IO, SERVERFAULT},
@@ -89,7 +90,7 @@ use std::{
     fs::File,
     io,
     sync::{
-        Arc, RwLockReadGuard,
+        Arc, OnceLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -173,6 +174,8 @@ enum Walking {
 /// One export's ownership.
 pub(crate) struct Ownership {
     pub(crate) table: Ranked<Table>,
+    /// What the volume may hold open; unit tests have none.
+    account: OnceLock<Arc<Account>>,
     looks: Looks,
     store: Ranked<store::Store>,
     /// Plain requests hold it while no owner has come, so that the first HELLO
@@ -233,6 +236,18 @@ struct Effects {
 }
 
 impl Ownership {
+    pub(crate) fn charge_to(&self, account: Arc<Account>) {
+        let _ = self.account.set(account);
+    }
+
+    /// A descriptor held for an owner: `None` if the volume has none.
+    fn charge(&self) -> Option<Option<Data>> {
+        match self.account.get() {
+            Some(account) => account.data().map(Some),
+            None => Some(None),
+        }
+    }
+
     /// The table the last instance left in `directory`, in grace.
     pub(crate) fn load(
         directory: DurableDirectory,
@@ -282,6 +297,7 @@ impl Ownership {
         };
         Ok(Self {
             looks: Looks::new(View::of(&table)),
+            account: OnceLock::new(),
             table: Ranked::new(Rank::OwnerTable, table),
             store: Ranked::new(Rank::OwnerStore, store),
             gate: RankedRw::new(Rank::OwnersGate, ()),
