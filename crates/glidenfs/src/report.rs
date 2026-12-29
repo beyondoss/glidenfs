@@ -3,20 +3,29 @@
 use std::{
     io::{self, Write},
     sync::{
-        OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     thread,
 };
 
-/// The export this process serves, when it serves one of several: it names
-/// each diagnostic, since every process writes the same stderr.
-static EXPORT: OnceLock<u16> = OnceLock::new();
+thread_local! {
+    /// The port of the export this thread works for now: it names each
+    /// diagnostic, since every volume writes the same stderr.
+    static EXPORT: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
 
-/// Name every later diagnostic of this process after the export on `port`.
-pub(crate) fn scope(port: u16) {
-    // Set once, at the start of an export's process.
-    EXPORT.get_or_init(|| port);
+/// Names this thread's diagnostics after an export until it drops.
+pub(crate) struct Labelled(Option<u16>);
+
+impl Drop for Labelled {
+    fn drop(&mut self) {
+        EXPORT.set(self.0);
+    }
+}
+
+/// Name this thread's diagnostics after the export on `port`.
+pub(crate) fn labelled(port: Option<u16>) -> Labelled {
+    Labelled(EXPORT.replace(port))
 }
 
 // A failed diagnostic must not unwind a worker or poison filesystem locks.

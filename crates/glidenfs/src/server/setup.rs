@@ -1,123 +1,70 @@
-//! The command line, checked, and the exports built from it.
+//! A volume's words, checked, and the volume built from them.
 #[cfg(feature = "fixture")]
 use super::access::Peers;
 use super::{
-    Export, Serving,
     access::{Access, attested, tenant_path},
-    admission, run_listeners, usage,
+    usage,
 };
-use crate::export::Start;
-use crate::volume::Token;
-use crate::volume::VolumeRoot;
-use std::{
-    ffi::OsString,
-    fs::File,
-    io,
-    net::{Ipv4Addr, TcpListener},
-    os::fd::OwnedFd,
-    path::Path,
-    sync::{Arc, atomic::AtomicBool},
-};
+use crate::export::{Export, Start};
+use crate::volume::{Token, VolumeRoot};
+use std::{ffi::OsString, io, net::Ipv4Addr, path::Path, sync::Arc};
 
 /// One `ADDRESS PORT VOLUME_ROOT GRANT` group that has passed every check the
-/// command line alone allows.
-pub(crate) struct Group<'a> {
-    /// The four words, as given: what an export's own process is started with.
-    pub(crate) words: &'a [OsString],
-    pub(crate) port: u16,
-    pub(crate) root: &'a Path,
-    bind: Ipv4Addr,
-    access: Access,
+/// words alone allow.
+pub(super) struct Group<'a> {
+    /// Where its volume is, which a fixture opens by path.
+    #[cfg_attr(not(any(test, feature = "fixture")), allow(dead_code))]
+    pub(super) root: &'a Path,
+    pub(super) access: Access,
 }
 
-impl Group<'_> {
-    pub(crate) fn address(&self) -> (Ipv4Addr, u16) {
-        (self.bind, self.port)
-    }
-}
-
-/// Every group of a command line: `least` to 256 of them, each with a grant, a
-/// tenant address and a root that neither nests with nor equals another's.
-///
-/// `handed` names the groups whose volume root another program checked and
-/// handed over as descriptors: their paths are not looked at here.
-pub(crate) fn groups<'a>(
-    flags: &Flags,
-    args: &'a [OsString],
-    handed: &dyn Fn((Ipv4Addr, u16)) -> bool,
-    least: usize,
-) -> io::Result<Vec<Group<'a>>> {
-    let count = args.len() / 4;
-    if !args.len().is_multiple_of(4)
-        || !(least..=glidenfs_kernels::descriptors::MAX_EXPORTS).contains(&count)
-    {
+/// The groups of a fixture's command line: each with a grant, a tenant
+/// address and a root that neither nests with nor equals another's.
+#[cfg(any(test, feature = "fixture"))]
+pub(super) fn groups<'a>(flags: &Flags, args: &'a [OsString]) -> io::Result<Vec<&'a [OsString]>> {
+    if args.is_empty() || !args.len().is_multiple_of(4) {
         return Err(usage());
     }
-    let mut groups = Vec::with_capacity(count);
-    #[cfg(any(test, feature = "fixture"))]
-    let mut roots: Vec<std::path::PathBuf> = Vec::with_capacity(count);
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
     for words in args.chunks(4) {
-        let group = group(flags, words, count)?;
-        if handed(group.address()) {
-            groups.push(group);
-            continue;
+        let group = group(flags, words)?;
+        if !group.root.join("v000").is_dir() {
+            return Err(usage());
         }
-        #[cfg(not(any(test, feature = "fixture")))]
-        return Err(super::handed_only());
-        #[cfg(any(test, feature = "fixture"))]
+        let data = group.root.join("v000").canonicalize()?;
+        if roots
+            .iter()
+            .any(|other| data.starts_with(other) || other.starts_with(&data))
         {
-            if !group.root.join("v000").is_dir() {
-                return Err(usage());
-            }
-            let data = group.root.join("v000").canonicalize()?;
-            if roots
-                .iter()
-                .any(|other| data.starts_with(other) || other.starts_with(&data))
-            {
-                return Err(usage());
-            }
-            roots.push(data);
-            groups.push(group);
+            return Err(usage());
         }
+        roots.push(data);
     }
-    Ok(groups)
+    Ok(args.chunks(4).collect())
 }
 
-/// One group of a command line that names `exports` of them.
-pub(crate) fn group<'a>(
-    flags: &Flags,
-    words: &'a [OsString],
-    exports: usize,
-) -> io::Result<Group<'a>> {
+/// One group of four words.
+pub(super) fn group<'a>(flags: &Flags, words: &'a [OsString]) -> io::Result<Group<'a>> {
     let [address, port, root, grant] = words else {
         return Err(usage());
     };
     let address = address.to_str().ok_or_else(usage)?;
     let grant = grant.to_str().ok_or_else(usage)?;
-    let (bind, access) = access(flags, exports, address, grant)?;
+    let (bind, access) = access(flags, address, grant)?;
     let root = Path::new(root);
-    let port = port
-        .to_str()
-        .and_then(|p| p.parse().ok())
+    // A port only root may bind is no tenant's own.
+    port.to_str()
+        .and_then(|p| p.parse::<u16>().ok())
         .filter(|&p| p >= 1024)
         .ok_or_else(usage)?;
-    Ok(Group {
-        words,
-        port,
-        root,
-        bind,
-        access,
-    })
+    if bind.is_unspecified() {
+        return Err(usage());
+    }
+    Ok(Group { root, access })
 }
 
-/// The bind address and admission mode of one group of a command line that
-/// names `exports` of them.
-fn access(
-    flags: &Flags,
-    #[cfg_attr(not(feature = "fixture"), allow(unused_variables))] exports: usize,
-    address: &str,
-    grant: &str,
-) -> io::Result<(Ipv4Addr, Access)> {
+/// The bind address and admission mode of one group.
+fn access(flags: &Flags, address: &str, grant: &str) -> io::Result<(Ipv4Addr, Access)> {
     Ok(match flags.attestation {
         true => {
             let bind = tenant_path(address)?;
@@ -126,7 +73,7 @@ fn access(
         #[cfg(feature = "fixture")]
         false => {
             // Only the disposable, restricted QEMU fixture binds the guest interface.
-            let guest = exports == 1 && Path::new("/run/glidenfs-fixture").is_file();
+            let guest = Path::new("/run/glidenfs-fixture").is_file();
             let local = if guest {
                 Ipv4Addr::new(10, 0, 2, 15)
             } else {
@@ -145,7 +92,7 @@ fn access(
 
 /// The leading flags of the command line, in their fixed order.
 pub(crate) struct Flags {
-    recovery: bool,
+    pub(super) recovery: bool,
     attestation: bool,
     /// Folders may be lent to owners (`owner`).
     owners: bool,
@@ -177,148 +124,58 @@ impl Flags {
     }
 }
 
-/// The listeners built so far, and the cross-export state each new group is
-/// checked against. A process that serves one export of many sizes its shares
-/// as one of `exports`, exactly as a process serving all of them would.
-pub(crate) struct Setup<'a> {
-    flags: &'a Flags,
-    exports: usize,
-    /// Connections this export and its neighbours share.
-    connections: usize,
-    pools: crate::volume::Pools,
-    listeners: Vec<(TcpListener, Arc<Export>, Access)>,
-    /// The folder is a restored copy: its client records go before it is read.
-    restored: bool,
-    /// Readable once the server is told to stop.
-    woken: Option<OwnedFd>,
-    identities: std::collections::HashSet<[u8; 18]>,
+/// What one instance of a volume is opened with.
+pub(super) struct Opening<'a> {
+    pub(super) flags: &'a Flags,
+    pub(super) access: &'a Access,
+    /// A restored copy: its client records go before it is read, and it takes
+    /// up nothing its original saved.
+    pub(super) restored: bool,
+    /// What the last clean stop saved.
+    pub(super) saved: Option<&'a Token>,
 }
 
-impl<'a> Setup<'a> {
-    pub(crate) fn new(flags: &'a Flags, exports: usize) -> io::Result<Self> {
-        // The process's own descriptor limit, divided as for `exports`.
-        let plan = crate::descriptors::plan(exports)?;
-        Ok(Self {
-            flags,
-            exports,
-            connections: plan.connections,
-            pools: crate::volume::Pools::new(exports, &plan)?,
-            listeners: Vec::new(),
-            restored: false,
-            woken: None,
-            identities: std::collections::HashSet::new(),
-        })
+/// One instance of a volume: its export and, when it recovers, its server
+/// identity.
+pub(super) fn open(
+    opening: &Opening<'_>,
+    root: VolumeRoot,
+    shares: crate::volume::Shares,
+) -> io::Result<(Arc<Export>, Option<[u8; 18]>)> {
+    let locked = crate::volume::LockedRoot::lock(root.tree)?;
+    if opening.restored {
+        // Under the lock: no other instance is writing them.
+        crate::volume::discard_records(&root.private)?;
     }
-
-    /// The first export, when it is served.
-    pub(crate) fn export(&self) -> Option<Arc<Export>> {
-        self.listeners.first().map(|l| Arc::clone(&l.1))
+    let mut volume = crate::volume::Volume::attach(
+        locked,
+        &root.private,
+        1,
+        opening.flags.recovery,
+        shares,
+    )?;
+    // Before the recovery records, which are compared under the policy.
+    if let Some(owned) = root.owned {
+        volume.serve_as(owned);
     }
-
-    /// The server identity of a recovering export, when this process has one.
-    pub(crate) fn identity(&self) -> Option<[u8; 18]> {
-        self.identities.iter().next().copied()
+    // A saved state and the client records are compared under the flavors the
+    // export takes: AUTH_SYS alone.
+    let security = "None";
+    let members = opening.access.members();
+    let owner = if opening.flags.recovery {
+        Some(volume.configure_recovery(security.as_bytes())?)
+    } else {
+        None
+    };
+    let start = Start {
+        token: opening.saved.filter(|_| !opening.restored),
+        security: security.as_bytes(),
+        members: &members,
+    };
+    let mut export = Export::new(volume, Export::replay_bytes(1), start)?;
+    export.owner = owner.unwrap_or(export.owner);
+    if opening.flags.owners {
+        export.lend()?;
     }
-
-    /// Have the listeners wake on `told` instead of at their next turn.
-    pub(crate) fn wake_on(&mut self, told: OwnedFd) {
-        self.woken = Some(told);
-    }
-
-    /// Every folder added from now on is a restored copy.
-    pub(crate) fn restored(&mut self) {
-        self.restored = true;
-    }
-
-    /// Attach one group's export and take its listener from `listen`.
-    pub(crate) fn add(
-        &mut self,
-        group: Group<'_>,
-        root: VolumeRoot,
-        saved: Option<&Token>,
-        listen: impl FnOnce() -> io::Result<TcpListener>,
-    ) -> io::Result<()> {
-        let locked = crate::volume::LockedRoot::lock(root.tree)?;
-        if self.restored {
-            // Under the lock: no other server is writing them.
-            crate::volume::discard_records(&root.private)?;
-        }
-        let settings = root.owned;
-        let export = self.attach(locked, settings, &root.private, &group, saved)?;
-        self.listeners.push((listen()?, export, group.access));
-        Ok(())
-    }
-
-    /// Serve every listener until `stop`. `ready` is called once all of them
-    /// run, and `beat` by each accept loop on every turn.
-    pub(crate) fn run(
-        self,
-        stop: &AtomicBool,
-        ready: &dyn Fn() -> io::Result<()>,
-        beat: &(dyn Fn() + Sync),
-    ) -> io::Result<()> {
-        let shape = crate::pool::Shape {
-            total: self.connections,
-            ..admission::CONNECTIONS
-        };
-        let pool = crate::pool::Pool::new(shape, self.exports)?;
-        let Setup {
-            listeners, woken, ..
-        } = self;
-        let serving = Serving {
-            stop,
-            pool: &pool,
-            beat,
-            woken: woken.as_ref(),
-        };
-        run_listeners(listeners, &serving, ready)
-    }
-
-    /// Attach the volume and its sessions for the next listener.
-    fn attach(
-        &mut self,
-        locked: crate::volume::LockedRoot,
-        owned: Option<crate::identity::Owned>,
-        private: &File,
-        group: &Group<'_>,
-        saved: Option<&Token>,
-    ) -> io::Result<Arc<Export>> {
-        let shares = self.pools.share(self.listeners.len())?;
-        let mut volume = crate::volume::Volume::attach(
-            locked,
-            private,
-            self.exports,
-            self.flags.recovery,
-            shares,
-        )?;
-        // Before the recovery records, which are compared under the policy.
-        if let Some(owned) = owned {
-            volume.serve_as(owned);
-        }
-        // A saved state and the client records are compared under the flavors
-        // the export takes: AUTH_SYS alone.
-        let security = "None";
-        let members = group.access.members();
-        let owner = if self.flags.recovery {
-            let owner = volume.configure_recovery(security.as_bytes())?;
-            if !self.identities.insert(owner) {
-                return Err(io::Error::other("duplicate export identity"));
-            }
-            Some(owner)
-        } else {
-            None
-        };
-        let start = Start {
-            // A restored copy takes up nothing its original saved.
-            token: saved.filter(|_| !self.restored),
-            security: security.as_bytes(),
-            members: &members,
-        };
-        let mut export = Export::new(volume, Export::replay_bytes(self.exports), start)?;
-        export.owner = owner.unwrap_or(export.owner);
-        if self.flags.owners {
-            export.lend()?;
-        }
-        Ok(Arc::new(export))
-    }
+    Ok((Arc::new(export), owner))
 }

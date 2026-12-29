@@ -1,10 +1,14 @@
-//! What the server does to itself before it serves a volume: it keeps the
-//! capabilities that acting as a file's owner takes and gives up the rest,
-//! and refuses the calls serving never makes (design: real file owners,
-//! section 4.2). It is done once, on the main thread, after the one thread
-//! that keeps the host's privilege ([`crate::host::Host`]) is made: every
-//! thread made later inherits it.
-use crate::identity::{KEPT, RAISED, Window, act_as_owners};
+//! What the server does to itself before anyone can ask it anything: it leaves
+//! the host's files behind, keeps the capabilities that acting as a file's
+//! owner takes and no other, and refuses the calls serving never makes
+//! (onep/privilege.md, design: real file owners, section 4.2). It is done on
+//! the main thread before any other is made, so every thread inherits it.
+use crate::identity::{KEPT, RAISED, act_as_owners};
+use glidenfs_kernels::identity::Window;
+use nix::sched::{CloneFlags, unshare};
+use rustix::mount::{
+    MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_change, mount_remount, unmount,
+};
 use rustix::thread::{
     CapabilitySet, CapabilitySets, Gid, Uid, remove_capability_from_bounding_set,
     set_capabilities, set_no_new_privs, set_thread_groups, set_thread_res_gid,
@@ -18,6 +22,13 @@ const CAPABILITY_BITS: u32 = 64;
 
 /// The calls refused with EPERM: kernel surface that serving never needs.
 const REFUSED: &[libc::c_long] = &[
+    // Another program: serving runs none.
+    libc::SYS_execve,
+    libc::SYS_execveat,
+    // Kernel modules.
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
     // Namespaces: a new one is full capabilities again.
     libc::SYS_unshare,
     libc::SYS_setns,
@@ -68,6 +79,34 @@ const X32_BIT: u32 = 0x4000_0000;
 const NR_AT: u32 = 0;
 const ARCH_AT: u32 = 4;
 const FIRST_ARGUMENT_AT: u32 = 16;
+
+/// Where the empty root is made: a directory every Linux has. The mount is in
+/// a namespace of the server's own and hides nothing from the host.
+const EMPTY: &str = "/proc";
+
+/// Leave the host's files: a mount namespace of this thread's own whose root
+/// is an empty read-only directory with nothing in it but a `/proc` of
+/// processes alone, for `/proc/self`. Volumes arrive as detached mounts, so
+/// nothing is looked up by a path of the host after this.
+pub(super) fn isolate() -> io::Result<()> {
+    unshare(CloneFlags::CLONE_NEWNS)?;
+    mount_change(
+        "/",
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )?;
+    let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+    mount("tmpfs", EMPTY, "tmpfs", flags, None)?;
+    let proc = std::path::Path::new(EMPTY).join("proc");
+    rustix::fs::mkdir(&proc, rustix::fs::Mode::RUSR | rustix::fs::Mode::XUSR)?;
+    mount("proc", &proc, "proc", flags, Some(c"subset=pid"))?;
+    rustix::process::chdir(EMPTY)?;
+    // The old root ends up over the new one, where it is detached.
+    rustix::process::pivot_root(".", ".")?;
+    unmount(".", UnmountFlags::DETACH)?;
+    rustix::process::chdir("/")?;
+    mount_remount("/", flags | MountFlags::BIND | MountFlags::RDONLY, "")?;
+    Ok(())
+}
 
 /// Drop this thread, and every one made from it, to what serving needs, with
 /// the ids of `window` to act as.

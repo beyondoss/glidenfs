@@ -27,7 +27,9 @@ seccompiler = "0.5.0"
 name-to-handle-at = "0.1.0"
 getrandom = "0.4.3"
 signal-hook = { version = "0.4.4", default-features = false }
-rustix = { version = "1.1.6", features = ["fs", "event", "net", "process", "thread"] }
+rustix = { version = "1.1.6", features = ["fs", "event", "mount", "net", "process", "thread"] }
+# `unshare` only: rustix has no safe one.
+nix = { version = "0.31.4", default-features = false, features = ["sched"] }
 
 [dev-dependencies]
 # The integration targets drive the trusted loopback fixture (D6), so tests

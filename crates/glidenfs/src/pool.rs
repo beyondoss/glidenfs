@@ -91,6 +91,7 @@ impl Share {
     }
 
     /// Units this volume holds now.
+    #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.held.load(Ordering::Relaxed)
     }

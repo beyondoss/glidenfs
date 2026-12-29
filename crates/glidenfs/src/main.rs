@@ -1,4 +1,5 @@
-//! The server binary: a supervisor and, started by it, one process per export.
+//! The server binary: one process for every volume, and `add`, which hands it
+//! one.
 use std::{io::Write, process::ExitCode};
 
 fn main() -> ExitCode {

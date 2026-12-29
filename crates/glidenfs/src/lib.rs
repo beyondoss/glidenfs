@@ -1,8 +1,9 @@
 //! GlideNFS is a userspace NFSv4.1 server project.
 //!
-//! `supervisor` runs one server process per export. In each, `server` admits
-//! connections, `rpc` carries records, `nfs` runs COMPOUNDs
-//! against `session` (clients, slots, leases) and `volume` (files).
+//! One process serves every volume. `server` takes the control socket's
+//! commands and admits connections, `rpc` carries records, `nfs` runs COMPOUNDs
+//! against `session` (clients, slots, leases) and `volume` (files). `add` is
+//! the one command that needs the host's privilege, and it ends.
 //!
 //! The local listener is experimental. Only use private test fixtures.
 //!
@@ -35,14 +36,13 @@ use glidenfs_wire::{status, xdr};
     clippy::disallowed_macros,
     clippy::disallowed_methods
 )]
+mod add;
 mod admission;
 mod budget;
 mod buffers;
 mod core;
 mod digest;
 mod export;
-// Lanes ONE and LOOP call it: the batch removes the allow.
-#[allow(dead_code)]
 mod fence;
 mod ids;
 mod lease;
@@ -67,20 +67,7 @@ mod wake;
     clippy::disallowed_methods
 )]
 mod rpc;
-// Lane ONE or LOOP rewrites it: the batch removes this.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::disallowed_macros,
-    clippy::disallowed_methods
-)]
 mod server;
-// Lane ONE or LOOP rewrites it: the batch removes this.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::disallowed_macros,
-    clippy::disallowed_methods
-)]
-mod supervisor;
 /// Shorten the lease in this process. Fixture builds only.
 #[cfg(feature = "fixture")]
 pub use core::fixture_parked_requests;
@@ -88,7 +75,18 @@ pub use core::fixture_parked_requests;
 pub use lease::set_fixture_lease_seconds;
 #[cfg(any(test, feature = "fixture"))]
 pub use server::serve_until;
-pub use supervisor::run;
+
+/// The binary's arguments: `add ...` ([`add`]), or the server's
+/// (`server::run`), which serves until `stop`.
+pub fn run(
+    args: &[std::ffi::OsString],
+    stop: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    match args.split_first() {
+        Some((first, rest)) if first == "add" => add::run(rest),
+        _ => server::run(args, stop),
+    }
+}
 
 /// A malformed or corrupt input, named by `what`: the one `InvalidData` error
 /// every module that rejects stored or received bytes builds.

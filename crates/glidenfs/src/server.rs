@@ -1,74 +1,57 @@
-//! Listeners: one per export, each with its grant and its bounded connection
-//! admission. What is admitted is served by the event loop ([`rpc::Loop`]).
+//! The server: one process for every volume. One thread, this one, takes the
+//! control socket's commands and the word of every volume's threads and hands
+//! both to [`volumes::Volumes`]; connections and requests run on the event
+//! loop ([`rpc::Loop`]).
 mod access;
-pub(crate) mod child;
 pub(crate) mod commands;
 mod confine;
+mod control;
+mod gate;
+mod instance;
 pub(crate) mod owned;
+pub(crate) mod protocol;
 mod setup;
-pub(crate) use setup::{Flags, Group, Setup, group, groups};
-#[cfg(test)]
-mod tests;
-use crate::{
-    admission::{self, PreAuthSlot},
-    export::Export,
-    report::{Counter, joined, report},
-    rpc::{self, stream::socket::Socket},
-};
+mod volumes;
+
+use crate::{export::Export, rpc};
 pub(crate) use access::MOST_PEERS;
-use access::{Access, Admitted};
-use glidenfs_kernels::{
-    admission::{Flavor, Principal},
-    claim::{PortPolicy, port_admission},
+use glidenfs_kernels::{descriptors::Plan, identity::Window};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::OFlags,
 };
-#[cfg(any(test, feature = "fixture"))]
-use std::ffi::OsString;
+use setup::Flags;
 use std::{
-    io::{self, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
-    os::fd::OwnedFd,
+    ffi::OsString,
+    io::{self, PipeReader, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
+};
+use volumes::{Done, Mail, Volumes, Watched};
+
+/// How often each volume is asked whether clients hold it.
+const BEAT_EVERY: Duration = Duration::from_millis(500);
+/// How long the control thread sleeps with nothing to wake it: a signal wakes
+/// it, this is only the fixture's stop flag.
+const TURN: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 100_000_000,
 };
 
 /// The command line or a control command does not match the grammar.
 pub(crate) fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected [--recovery] --attested [--owners] groups of ADDRESS PORT VOLUME_ROOT GRANT",
+        "expected --control SOCKET --ids BASE[:COUNT] [--recovery] --attested [--owners], or a control line",
     )
-}
-
-/// A release build serves only what `glidenfs-prepare` hands over.
-#[cfg(not(any(test, feature = "fixture")))]
-pub(crate) fn handed_only() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "this server serves only volumes glidenfs-prepare hands over: start it, or add to it, through glidenfs-prepare",
-    )
-}
-
-/// Fixture builds only: run local listeners until cancellation, all in this
-/// process and unconfined. Each admitted
-/// RPC gets a reply attempt. A slow write or filesystem call can delay
-/// termination. The server binary runs each export in a process of its own
-/// ([`crate::supervise`]); this is the in-process form tests embed.
-#[cfg(any(test, feature = "fixture"))]
-pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
-    let (flags, args) = Flags::parse(args)?;
-    let groups = groups(&flags, args, &|_| false, 1)?;
-    let mut setup = Setup::new(&flags, groups.len())?;
-    for group in groups {
-        let bind = group.address();
-        let root = crate::volume::VolumeRoot::open(group.root)?;
-        setup.add(group, root, None, || TcpListener::bind(bind))?;
-    }
-    let ready = || say(format_args!("READY"));
-    setup.run(stop, &ready, &|| {})
 }
 
 /// One line to whoever started this process, in one write.
@@ -78,178 +61,9 @@ pub(crate) fn say(line: std::fmt::Arguments<'_>) -> io::Result<()> {
     stdout.flush()
 }
 
-/// What every listener of one process shares.
-#[derive(Clone, Copy)]
-struct Serving<'a> {
-    stop: &'a AtomicBool,
-    pool: &'a Arc<crate::pool::Pool>,
-    beat: &'a (dyn Fn() + Sync),
-    /// Readable once `stop` is being set, so that no listener sleeps on it.
-    woken: Option<&'a OwnedFd>,
-}
-
-/// Run every listener until `stop`, then drain each export. Each has a thread
-/// of its own, but for the last, which this one serves. `started` runs once all of
-/// them are listening.
-fn run_listeners(
-    mut listeners: Vec<(TcpListener, Arc<Export>, Access)>,
-    serving: &Serving<'_>,
-    started: &dyn Fn() -> io::Result<()>,
-) -> io::Result<()> {
-    let stop = serving.stop;
-    let mine = listeners.pop();
-    let event_loop = rpc::Loop::new()?;
-    let _end = EndLoop(&event_loop);
-    thread::scope(|scope| {
-        // Also stop listeners started before a spawn or READY failure.
-        let _stop = StopOnExit(stop);
-        let event_loop = &event_loop;
-        let run = move |index, (listener, export, access): (_, Arc<Export>, _)| {
-            let _stop = StopOnExit(stop);
-            let result = listen(event_loop, listener, &export, access, serving, index);
-            stop.store(true, Ordering::Release);
-            let drained = export.drain();
-            result.and(drained)
-        };
-        // Starts State's clock, so grace runs from here.
-        let tick = |export: &Arc<Export>| export.core.tick();
-        let mut workers = Vec::new();
-        let others = listeners.len();
-        for (index, one) in listeners.into_iter().enumerate() {
-            tick(&one.1);
-            workers.push(thread::Builder::new().spawn_scoped(scope, move || run(index, one))?);
-        }
-        if let Some(one) = &mine {
-            tick(&one.1);
-        }
-        started()?;
-        if let Some(one) = mine {
-            run(others, one)?;
-        }
-        for worker in workers {
-            joined("listener", worker.join())??;
-        }
-        Ok(())
-    })
-}
-
-struct StopOnExit<'a>(&'a AtomicBool);
-impl Drop for StopOnExit<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-struct EndLoop<'a>(&'a rpc::Loop);
-impl Drop for EndLoop<'_> {
-    fn drop(&mut self) {
-        self.0.shutdown();
-    }
-}
-
-fn resource_pressure(error: &io::Error) -> bool {
-    use rustix::io::Errno;
-    matches!(
-        Errno::from_io_error(error),
-        Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM | Errno::AGAIN)
-    )
-}
-
-const RETRY: Duration = Duration::from_millis(100);
-
-/// Connections one listener refused, by why.
-#[derive(Default)]
-struct Refusals {
-    /// The export's socket table was full.
-    sockets: Counter,
-    /// Their source port.
-    unprivileged: Counter,
-}
-
-/// The admission state of one listener. The checks run in a fixed order. A
-/// refusal closes the connection without a reply, except a source port's,
-/// whose calls are answered with the reason.
-struct Gate<'a> {
-    access: &'a Access,
-    /// The source ports the export's callers may use.
-    ports: PortPolicy,
-    sources: &'a admission::Sources,
-    pool: &'a Arc<crate::pool::Pool>,
-    index: usize,
-    /// Peers being told their source port is not taken: a small pool of
-    /// their own, so they use none of the export's connections.
-    denials: &'a admission::PreAuth,
-    refused: Refusals,
-}
-
-/// What becomes of an accepted connection.
-enum Entry {
-    Serve(Admission),
-    /// Answer its calls with the refusal (a NULL probe without a credential
-    /// is answered as usual), then close.
-    Deny(PreAuthSlot),
-    Close,
-}
-
-/// What an admitted connection holds until its handler ends.
-struct Admission {
-    principal: Option<Arc<Principal>>,
-    source: admission::Slot<IpAddr>,
-    permit: crate::pool::Permit,
-}
-
-impl Gate<'_> {
-    fn admit(&self, stream: &TcpStream, peer: SocketAddr, connections: usize) -> Entry {
-        let principal = match self.access.admit(stream, peer) {
-            Admitted::Refused => return Entry::Close,
-            Admitted::As(who) => Some(who),
-        };
-        // AUTH_SYS calls are taken only from a source port below
-        // 1024, which only a privileged process on the peer can bind, unless
-        // the export switches it off. Asked after the grant: a stranger is
-        // told nothing. Every call is AUTH_SYS, so once per connection
-        // is once per call.
-        if !port_admission(self.ports, Flavor::Sys, peer.port()) {
-            self.refused.unprivileged.bump(
-                "unprivileged_source_ports_refused",
-                &format_args!("port {}", peer.port()),
-            );
-            return self
-                .denials
-                .acquire(peer.ip())
-                .map_or(Entry::Close, Entry::Deny);
-        }
-        self.take(peer, principal, connections)
-            .map_or(Entry::Close, Entry::Serve)
-    }
-
-    /// The connection's places, if the listener has them.
-    fn take(
-        &self,
-        peer: SocketAddr,
-        principal: Option<Arc<Principal>>,
-        connections: usize,
-    ) -> Option<Admission> {
-        if connections >= admission::PER_EXPORT {
-            self.refused.sockets.bump(
-                "export_sockets_refused",
-                &format_args!("{} live", admission::PER_EXPORT),
-            );
-            return None;
-        }
-        // One address cannot take the whole listener (Linux nconnect
-        // stays legal): a grant names up to 1,024 of them.
-        let source = self.sources.acquire(&peer.ip())?;
-        let permit = self.pool.acquire(self.index)?;
-        Some(Admission {
-            principal,
-            source,
-            permit,
-        })
-    }
-}
-
-/// Once a second, drop expired leases.
+/// Once a second, drop expired leases: the loop does so for what it serves,
+/// and tests for what they drive by hand.
+#[cfg(test)]
 pub(crate) fn expire_leases(export: Option<&Export>) {
     if let Some(export) = export {
         export.core.tick_if_due();
@@ -259,159 +73,291 @@ pub(crate) fn expire_leases(export: Option<&Export>) {
     }
 }
 
-/// Wait up to a second for one connection, or until woken (`fds` after the
-/// listener's). `None` means nothing to serve yet: a timeout, a signal, a transient error or resource pressure (retried
-/// after [`RETRY`]).
-fn next_connection(
-    listener: &TcpListener,
-    fds: &mut [rustix::event::PollFd<'_>],
-) -> io::Result<Option<(TcpStream, SocketAddr)>> {
-    use rustix::event::{Timespec, poll};
-    let timeout = Timespec {
-        tv_sec: 1,
-        tv_nsec: 0,
+/// Serve what the control socket asks until `stop`, then stop every volume
+/// side by side. `args` is `--control SOCKET --ids BASE[:COUNT]` and the
+/// server's flags. `READY` on stdout says that the socket takes commands.
+pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
+    let [control, socket, ids, window, rest @ ..] = args else {
+        return Err(usage());
     };
-    let ready = polled(poll(fds, Some(&timeout)))?;
-    if !ready || fds.first().is_none_or(|fd| fd.revents().is_empty()) {
-        return Ok(None);
+    if control != "--control" || ids != "--ids" {
+        return Err(usage());
     }
-    settled(listener.accept())
+    let window = protocol::window(window).ok_or_else(usage)?;
+    let (flags, rest) = Flags::parse(rest)?;
+    if !rest.is_empty() {
+        return Err(usage());
+    }
+    // In this order: the socket's path and the limit are the host's, the root
+    // and the capabilities go, and only then can anyone connect.
+    let bound = control::bind(Path::new(socket))?;
+    let signalled = termination()?;
+    let plan = crate::descriptors::plan()?;
+    confine::isolate()?;
+    confine::confine(window)?;
+    let control = bound.listen()?;
+    let serving = Serving::new(flags, Some(window), &plan)?;
+    say(format_args!("READY"))?;
+    serving.run(stop, Some(control), Some(signalled))
 }
 
-/// What the accept loop does with poll(2)'s result: serve (`true`), look
-/// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end
-/// the listener with the error.
-fn polled(result: Result<usize, rustix::io::Errno>) -> io::Result<bool> {
-    match result {
-        Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),
-        Err(e) if resource_pressure(&e.into()) => {
-            thread::sleep(RETRY);
-            Ok(false)
+/// Fixture builds only: serve the groups of a command line, `ADDRESS PORT
+/// VOLUME_ROOT GRANT` each, unconfined, until `stop`. `READY` is said once all
+/// of them serve.
+#[cfg(any(test, feature = "fixture"))]
+pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
+    let (flags, args) = Flags::parse(args)?;
+    let groups = setup::groups(&flags, args)?;
+    let plan = crate::descriptors::plan()?;
+    let mut serving = Serving::new(flags, None, &plan)?;
+    for words in groups {
+        let line = words
+            .iter()
+            .map(|w| w.to_str().ok_or_else(usage))
+            .collect::<io::Result<Vec<_>>>()?
+            .join(" ");
+        let line = protocol::Line::parse(format!("ADD {line} direct").as_bytes())?;
+        serving.volumes.command(line, Vec::new());
+        if let Some(e) = serving.volumes.failed() {
+            return Err(e);
         }
-        Err(e) => Err(e.into()),
-        Ok(_) => Ok(true),
+    }
+    serving.fixture = true;
+    serving.run(stop, None, None)
+}
+
+/// What the control thread holds.
+struct Serving {
+    volumes: Volumes,
+    done: mpsc::Receiver<Done>,
+    woken: PipeReader,
+    event_loop: Arc<rpc::Loop>,
+    /// A fixture's server: it says `READY` when every volume serves, and ends
+    /// when one cannot.
+    #[cfg(any(test, feature = "fixture"))]
+    fixture: bool,
+}
+
+impl Serving {
+    fn new(flags: Flags, window: Option<Window>, plan: &Plan) -> io::Result<Self> {
+        let event_loop = rpc::Loop::new()?;
+        let (woken, wake) = io::pipe()?;
+        rustix::io::ioctl_fionbio(&woken, true)?;
+        let (send, done) = mpsc::channel();
+        let mail = Mail::new(send, wake)?;
+        let volumes = Volumes::new(flags, window, plan, Arc::clone(&event_loop), mail.clone());
+        beat(volumes.watched(), mail)?;
+        Ok(Self {
+            volumes,
+            done,
+            woken,
+            event_loop,
+            #[cfg(any(test, feature = "fixture"))]
+            fixture: false,
+        })
+    }
+
+    fn run(
+        mut self,
+        stop: &AtomicBool,
+        mut control: Option<control::Control>,
+        signalled: Option<OwnedFd>,
+    ) -> io::Result<()> {
+        #[cfg(any(test, feature = "fixture"))]
+        let mut announced = false;
+        let ended = loop {
+            while let Ok(done) = self.done.try_recv() {
+                self.volumes.done(done);
+            }
+            if stop.load(Ordering::Acquire) {
+                self.volumes.stop_all();
+            }
+            for said in self.volumes.said() {
+                if let Some(control) = &mut control {
+                    control.say(&said);
+                }
+            }
+            #[cfg(any(test, feature = "fixture"))]
+            if self.fixture && !stop.load(Ordering::Acquire) {
+                if let Some(e) = self.volumes.failed() {
+                    break Err(e);
+                }
+                if !announced && self.volumes.all_serve_now() {
+                    announced = true;
+                    say(format_args!("READY"))?;
+                }
+            }
+            if let Some(ended) = self.volumes.ended() {
+                break ended;
+            }
+            if let Err(e) = self.wait(control.as_mut(), signalled.as_ref()) {
+                break Err(e);
+            }
+        };
+        self.event_loop.shutdown();
+        ended
+    }
+
+    /// Sleep until there is something to do, and take what the control
+    /// socket has.
+    fn wait(
+        &mut self,
+        control: Option<&mut control::Control>,
+        signalled: Option<&OwnedFd>,
+    ) -> io::Result<()> {
+        let own: Vec<BorrowedFd<'_>> = std::iter::once(self.woken.as_fd())
+            .chain(signalled.map(AsFd::as_fd))
+            .collect();
+        let ready: Vec<bool> = {
+            let mut fds: Vec<_> = own
+                .iter()
+                .copied()
+                .chain(control.iter().flat_map(|c| c.descriptors()))
+                .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
+                .collect();
+            match poll(&mut fds, Some(&TURN)) {
+                Ok(_) => fds.iter().map(|fd| !fd.revents().is_empty()).collect(),
+                Err(rustix::io::Errno::INTR) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        // What woke is all taken at the top of the loop.
+        let mut drain = [0; 64];
+        while matches!((&self.woken).read(&mut drain), Ok(n) if n > 0) {}
+        let Some(control) = control else {
+            return Ok(());
+        };
+        let listener = own.len();
+        // From the last: dropping a client moves none before it.
+        for at in (0..ready.len().saturating_sub(listener.saturating_add(1))).rev() {
+            if ready.get(listener.saturating_add(1).saturating_add(at)) == Some(&true) {
+                for (line, fds) in control.read(at) {
+                    self.volumes.command(line, fds);
+                    for said in self.volumes.said() {
+                        control.say(&said);
+                    }
+                }
+            }
+        }
+        if ready.get(listener) == Some(&true) {
+            control.accept(&self.volumes.now());
+        }
+        Ok(())
     }
 }
 
-/// What the accept loop does with accept(2)'s result: serve, look again (the
-/// connection went away, a signal, or resource pressure after [`RETRY`]), or
-/// end the listener with the error.
-fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {
-    match result {
-        Ok(pair) => Ok(Some(pair)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock
-                    | io::ErrorKind::Interrupted
-                    | io::ErrorKind::ConnectionAborted
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(e) if resource_pressure(&e) => {
-            thread::sleep(RETRY);
-            Ok(None)
-        }
-        Err(e) => Err(e),
+/// A thread of its own asks each volume whether clients hold it: the question
+/// takes the volume's state lock, and a volume that sits on it must not hold up
+/// the control thread.
+fn beat(watched: Watched, mail: Mail) -> io::Result<()> {
+    thread::Builder::new()
+        .name("glidenfs-beat".into())
+        .spawn(move || {
+            loop {
+                thread::sleep(BEAT_EVERY);
+                let Ok(now) = crate::sync::lock_io(&watched).map(|w| w.clone()) else {
+                    return;
+                };
+                for (name, (instance, export)) in now {
+                    if let Some(export) = export.upgrade() {
+                        let busy = export.fence.run("beat", || export.core.busy());
+                        if let Some(busy) = busy {
+                            mail.send(Done::Beat(name, instance, busy));
+                        }
+                    }
+                }
+            }
+        })
+        .map(drop)
+}
+
+/// A pipe that SIGTERM and SIGINT write to, registered after the flag they
+/// set: whoever wakes on it finds the flag set.
+fn termination() -> io::Result<OwnedFd> {
+    let (told, tell) = io::pipe()?;
+    let (told, tell) = (OwnedFd::from(told), OwnedFd::from(tell));
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::low_level::pipe::register(signal, tell.try_clone()?)?;
+    }
+    Ok(told)
+}
+
+/// The launcher's socket is this volume's only if it listens on exactly its
+/// address: any other would serve the folder to another tenant's clients.
+fn owned_listener(name: (Ipv4Addr, u16), fds: Vec<OwnedFd>) -> io::Result<TcpListener> {
+    let [fd]: [OwnedFd; 1] = fds
+        .try_into()
+        .map_err(|_: Vec<OwnedFd>| crate::invalid("LISTEN takes one descriptor"))?;
+    let listening = rustix::net::sockopt::socket_acceptconn(&fd)?;
+    let listener = TcpListener::from(fd);
+    if listening && listener.local_addr()? == SocketAddr::from(name) {
+        Ok(listener)
+    } else {
+        Err(crate::invalid("not a socket listening on that address"))
     }
 }
 
-/// Run one listener, its connections on the loop, until `stop`; then wait for
-/// every request to finish and its reply to leave.
-fn listen(
-    event_loop: &Arc<rpc::Loop>,
-    listener: TcpListener,
-    export: &Arc<Export>,
-    access: Access,
-    serving: &Serving<'_>,
-    index: usize,
+/// What the server can see of the two mounts of an `ADD`, which it does not
+/// take on the sender's word: each is the root of a detached mount with no
+/// device files and no set-id programs, its owner is shown as one of the
+/// server's host ids, so the mount is mapped, both are of one file system that
+/// keeps what it is given, and no volume here has the tree.
+fn accept_mounts<'a>(
+    window: Window,
+    tree: &OwnedFd,
+    private: &OwnedFd,
+    served: impl Iterator<Item = &'a instance::Source>,
 ) -> io::Result<()> {
-    // A volume whose request panicked ends this process, as a panic did.
-    let fenced = Arc::new(AtomicBool::new(false));
-    let served = event_loop.serve(Arc::clone(export), {
-        let fenced = Arc::clone(&fenced);
-        Box::new(move || fenced.store(true, Ordering::Release))
-    });
-    let result = accept(listener, export, &access, serving, &served, &fenced, index);
-    served.close();
-    while !served.closed_within(Duration::from_secs(1)) {}
-    result
-}
-
-fn accept(
-    listener: TcpListener,
-    export: &Export,
-    access: &Access,
-    serving: &Serving<'_>,
-    served: &rpc::Served,
-    fenced: &AtomicBool,
-    index: usize,
-) -> io::Result<()> {
-    use rustix::event::{PollFd, PollFlags};
-    let Serving {
-        stop,
-        pool,
-        beat,
-        woken,
-    } = *serving;
-    listener.set_nonblocking(true)?;
-    let sources = admission::sources();
-    let denials = admission::PreAuth::named("port_denial_pool_full", "port_denial_source_full");
-    let gate = Gate {
-        access,
-        ports: export.volume.ports(),
-        sources: &sources,
-        pool,
-        index,
-        denials: &denials,
-        refused: Refusals::default(),
+    let refused = |what| Err(crate::invalid(what));
+    let mut stats = Vec::with_capacity(2);
+    for mount in [tree, private] {
+        let root = rustix::fs::fstat(mount)?;
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let above = rustix::fs::openat(mount, "..", flags, rustix::fs::Mode::empty())?;
+        let above = rustix::fs::fstat(above)?;
+        if (above.st_dev, above.st_ino) != (root.st_dev, root.st_ino) {
+            return refused("ADD takes the root of a detached mount");
+        }
+        let options = rustix::fs::fstatvfs(mount)?.f_flag;
+        let wanted = rustix::fs::StatVfsMountFlags::NODEV | rustix::fs::StatVfsMountFlags::NOSUID;
+        if !options.contains(wanted) {
+            return refused("ADD takes mounts with nodev and nosuid");
+        }
+        // The private directory may be the private id's, one past the window.
+        let mapped = |id: u32| {
+            id.checked_sub(window.base())
+                .is_some_and(|at| at <= window.count())
+        };
+        if !mapped(root.st_uid) || !mapped(root.st_gid) {
+            return refused("ADD takes mounts mapped to the server's ids");
+        }
+        stats.push(root);
+    }
+    let [tree_at, private_at] = stats.as_slice() else {
+        return refused("ADD takes two mounts");
     };
-    let mut fds: Vec<_> = std::iter::once(PollFd::new(&listener, PollFlags::IN))
-        .chain(woken.map(|fd| PollFd::new(fd, PollFlags::IN)))
-        .collect();
-    while !stop.load(Ordering::Acquire) && !fenced.load(Ordering::Acquire) {
-        expire_leases(Some(export));
-        // After the sweep, which takes the export's state locks: a
-        // deadlocked export stops beating.
-        beat();
-        let Some((stream, peer)) = next_connection(&listener, &mut fds)? else {
+    if tree_at.st_dev != private_at.st_dev || tree_at.st_ino == private_at.st_ino {
+        return refused("ADD takes two directories of one volume");
+    }
+    crate::volume::require_durable(&std::fs::File::from(tree.try_clone()?))?;
+    for source in served {
+        let Some(other) = source.tree() else {
             continue;
         };
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        let added = match gate.admit(&stream, peer, served.connections()) {
-            Entry::Serve(admitted) => {
-                let socket = Arc::new(Socket::new(stream, false));
-                let Admission {
-                    principal,
-                    permit,
-                    source,
-                } = admitted;
-                rpc::configure(&socket)
-                    .and_then(|()| served.add(socket, principal, Box::new((source, permit))))
-            }
-            Entry::Deny(slot) => {
-                let socket = Arc::new(Socket::new(stream, true));
-                socket
-                    .configure(rpc::stream::socket::PRE_AUTH)
-                    .and_then(|()| served.deny(socket, Box::new(slot)))
-            }
-            Entry::Close => continue,
-        };
-        // A connection that could not be served has given back its places.
-        if let Err(e) = added {
-            report(format_args!("connection: {e}"));
+        let other = rustix::fs::fstat(other)?;
+        if (other.st_dev, other.st_ino) == (tree_at.st_dev, tree_at.st_ino) {
+            return refused("another export serves this folder");
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod tests;
 #[cfg(feature = "fixture")]
 #[test]
 fn paired_peers_are_explicit_and_recovery_guest_only() {
-    use access::Peers;
+    use super::access::Peers;
     use std::net::Ipv4Addr;
     let pair = "10.0.2.2,10.0.2.3";
     for (guest, recovery) in [(false, false), (false, true), (true, false)] {
@@ -433,7 +379,7 @@ fn paired_peers_are_explicit_and_recovery_guest_only() {
 #[cfg(all(test, not(feature = "fixture")))]
 mod production {
     use super::*;
-    use access::{attested, tenant_path};
+    use super::access::{attested, tenant_path};
     use std::net::Ipv4Addr;
 
     fn root(name: &str) -> io::Result<std::path::PathBuf> {
@@ -522,33 +468,3 @@ mod production {
     }
 }
 
-#[cfg(test)]
-mod admit_tests {
-    use super::*;
-
-    /// The bound on a listener's connections, apart from the permit pool: at
-    /// 1,088 the next is refused even where the pool has a free permit. Kept
-    /// as a unit test: the state cannot be held open by a wire client.
-    #[test]
-    fn a_listener_refuses_the_connection_past_its_bound() -> io::Result<()> {
-        let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
-        let sources = admission::sources();
-        let denials = admission::PreAuth::default();
-        let gate = Gate {
-            access: &Access::Attested(glidenfs_kernels::admission::Grant::Attested {
-                path: 0,
-                peers: Vec::new(),
-            }),
-            ports: PortPolicy::Any,
-            sources: &sources,
-            pool: &pool,
-            index: 0,
-            denials: &denials,
-            refused: Refusals::default(),
-        };
-        let peer: SocketAddr = ([10, 9, 9, 9], 4000).into();
-        assert!(gate.take(peer, None, admission::PER_EXPORT).is_none());
-        assert!(gate.take(peer, None, admission::PER_EXPORT - 1).is_some());
-        Ok(())
-    }
-}

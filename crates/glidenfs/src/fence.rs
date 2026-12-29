@@ -5,7 +5,7 @@
 //! memory, and whoever serves it (`Fence::on_trip`) drops it and opens it
 //! again from disk, as after a kill: its clients reclaim in a grace period.
 use crate::{
-    report::{Counter, panicked, report},
+    report::{Counter, labelled, panicked, report},
     sync::serving,
 };
 use std::{
@@ -24,6 +24,8 @@ pub(crate) struct Fence {
     down: AtomicBool,
     told: OnceLock<Box<dyn Fn() + Send + Sync>>,
     signalled: AtomicBool,
+    /// The port its diagnostics are named after.
+    port: OnceLock<u16>,
 }
 
 impl Fence {
@@ -34,6 +36,7 @@ impl Fence {
         if self.down() {
             return None;
         }
+        let _label = labelled(self.port.get().copied());
         let _serving = serving(std::ptr::from_ref(self).addr());
         // What a panic leaves broken is never looked at again: the volume is
         // dropped whole, and a lock held through it is poisoned.
@@ -44,6 +47,11 @@ impl Fence {
                 None
             }
         }
+    }
+
+    /// Name what is reported of the volume's requests after `port`.
+    pub(crate) fn name(&self, port: u16) {
+        self.port.get_or_init(|| port);
     }
 
     /// Whether the volume is fenced.

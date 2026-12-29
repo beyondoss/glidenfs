@@ -5,7 +5,9 @@
 //! descriptors.
 use glidenfs_kernels::identity::PRIVATE;
 use nix::sched::{CloneFlags, unshare};
-use rustix::mount::{MountPropagationFlags, OpenTreeFlags, mount_change, open_tree};
+use rustix::mount::{
+    MountFlags, MountPropagationFlags, OpenTreeFlags, mount_change, mount_remount, open_tree,
+};
 use std::{
     ffi::OsStr,
     io,
@@ -86,6 +88,13 @@ fn alone(option: &OsStr, sources: [&Path; 2]) -> io::Result<[OwnedFd; 2]> {
                 String::from_utf8_lossy(&mounted.stderr).trim()
             )));
         }
+        // No device file of a volume opens a device, and no program in it
+        // gains an id: the server refuses a mount without both.
+        mount_remount(
+            source,
+            MountFlags::BIND | MountFlags::NODEV | MountFlags::NOSUID,
+            "",
+        )?;
         let flags = OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC;
         Ok(open_tree(rustix::fs::CWD, source, flags)?)
     };

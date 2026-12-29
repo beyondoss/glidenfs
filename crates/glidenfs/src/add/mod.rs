@@ -1,90 +1,104 @@
-//! What needs the host's privilege, all of it done for an ADD: the volume
-//! root's checks, its reserve, and its two idmapped mounts. One thread does
-//! this ([`Host`]), made before the server drops its capabilities; it runs no
-//! request and acts as no file's owner.
+//! `glidenfs add`: what needs the host's privilege for one volume, done by a
+//! command that ends. It checks the volume root, sets its reserve, makes its
+//! two idmapped mounts, sends them to the running server with the `ADD` line
+//! and prints the answer. The server itself never holds `CAP_SYS_ADMIN`
+//! (onep/privilege.md, ARCHITECTURE.md).
 mod checks;
 mod ids;
 mod mounts;
 mod reserve;
 
-use crate::identity::Window;
+use crate::{
+    handover,
+    server::protocol::{Add, Line, window},
+};
 use std::{
-    io,
-    os::fd::OwnedFd,
-    path::PathBuf,
-    sync::mpsc,
-    thread,
+    ffi::OsString,
+    fs::File,
+    io::{self, BufRead, BufReader},
+    os::{fd::AsFd, unix::net::UnixStream},
+    path::{Path, PathBuf},
 };
 
-/// A volume's two directories, as the server serves them.
-pub(crate) struct Mounts {
-    pub(crate) tree: OwnedFd,
-    pub(crate) private: OwnedFd,
-}
-
-struct Job {
-    root: PathBuf,
-    answer: mpsc::SyncSender<io::Result<Mounts>>,
-}
-
-/// The way to the privileged thread.
-#[derive(Clone)]
-pub(crate) struct Host {
-    jobs: mpsc::Sender<Job>,
-}
-
-impl Host {
-    /// Check the host once and start the thread, which keeps the capabilities
-    /// of the caller: call this before they are dropped.
-    pub(crate) fn start(window: Window) -> io::Result<Self> {
-        mounts::require_util_linux()?;
-        ids::require_free(window.base(), window.count())?;
-        let (jobs, taken) = mpsc::channel::<Job>();
-        thread::Builder::new()
-            .name("glidenfs-host".into())
-            .spawn(move || {
-                for job in taken {
-                    each(window, job);
-                }
-            })?;
-        Ok(Self { jobs })
+/// `glidenfs add --control SOCKET --ids BASE[:COUNT] ADDRESS PORT ROOT GRANT
+/// [restored] [resume=TOKEN] [SETTING]...`: returns once the server has said
+/// what became of the volume, `Ok` only if it serves.
+pub(crate) fn run(args: &[OsString]) -> io::Result<()> {
+    let usage = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected add --control SOCKET --ids BASE[:COUNT] ADDRESS PORT ROOT GRANT [restored] [resume=TOKEN] [squash] [any-port] [identity=UID:GID[:GID,...]]",
+        )
+    };
+    let [control, socket, ids, window_of, words @ ..] = args else {
+        return Err(usage());
+    };
+    if control != "--control" || ids != "--ids" {
+        return Err(usage());
     }
-
-    /// The mounts of the volume at `root`. Slow: an ext4 remount and two
-    /// runs of `mount`.
-    pub(crate) fn mounts(&self, root: PathBuf) -> io::Result<Mounts> {
-        let (answer, answered) = mpsc::sync_channel(1);
-        let gone = || io::Error::other("the host thread is gone");
-        self.jobs
-            .send(Job { root, answer })
-            .map_err(|_gone| gone())?;
-        answered.recv().map_err(|_gone| gone())?
+    let window = window(window_of).ok_or_else(usage)?;
+    let words: Vec<&str> = words
+        .iter()
+        .map(|w| w.to_str())
+        .collect::<Option<_>>()
+        .ok_or_else(usage)?;
+    if words.iter().any(|w| w.contains(char::is_whitespace)) {
+        return Err(io::Error::other("a word with a space in it"));
     }
+    let line = format!("ADD {}", words.join(" "));
+    let add = match Line::parse(line.as_bytes())? {
+        Line::Add(add) => *add,
+        Line::Stop(_) | Line::Listen(_) => return Err(usage()),
+    };
+    if !rustix::process::geteuid().is_root() {
+        return Err(io::Error::other("glidenfs add must run as root"));
+    }
+    let [tree, private] = prepare(window, &add)?;
+    let stream = UnixStream::connect(Path::new(socket))?;
+    handover::send(
+        &stream,
+        format!("{line}\n").as_bytes(),
+        &[tree.as_fd(), private.as_fd()],
+    )?;
+    answer(stream, &add)
 }
 
-/// One job on a thread of its own, so that a slow disk holds up no other ADD.
-/// It inherits this thread's capabilities.
-fn each(window: Window, job: Job) {
-    let answer = job.answer.clone();
-    let started = thread::Builder::new()
-        .name("glidenfs-add".into())
-        .spawn(move || {
-            // The asker is gone only with the server.
-            job.answer.send(volume(window, &job.root)).ok();
-        });
-    if let Err(e) = started {
-        answer.send(Err(e)).ok();
-    }
-}
-
-fn volume(window: Window, root: &std::path::Path) -> io::Result<Mounts> {
-    checks::volume_root(root)?;
+/// The checks of the host, then the reserve, then the mounts.
+fn prepare(
+    window: glidenfs_kernels::identity::Window,
+    add: &Add,
+) -> io::Result<[std::os::fd::OwnedFd; 2]> {
+    let root = PathBuf::from(&add.root);
+    mounts::require_util_linux()?;
+    ids::require_free(window.base(), window.count())?;
+    checks::volume_root(&root)?;
+    // The server sees neither the host's mount table nor `/sys`: whether the
+    // volume's file system keeps what it acknowledges is asked here.
+    crate::volume::require_durable(&File::open(root.join("v000"))?)?;
     // The reserve first: a volume refused for it gets no mount.
-    reserve::give(root, window.private_host())?;
-    let [tree, private] = mounts::idmapped(
+    reserve::give(&root, window.private_host())?;
+    mounts::idmapped(
         window.base(),
         window.count(),
         [&root.join("v000"), &root.join("private")],
-    )?;
-    Ok(Mounts { tree, private })
+    )
+}
+
+/// Print the first line the server says of this volume.
+fn answer(stream: UnixStream, add: &Add) -> io::Result<()> {
+    let (address, port) = add.name;
+    let ready = format!("READY {address} {port}");
+    let refused = format!("REFUSED ADD {address} {port} ");
+    let down = format!("DOWN {address} {port}");
+    for said in BufReader::new(stream).lines() {
+        let said = said?;
+        if said == ready {
+            return crate::server::say(format_args!("{said}"));
+        }
+        if said == down || said.starts_with(&refused) {
+            crate::server::say(format_args!("{said}"))?;
+            return Err(io::Error::other("the volume is not served"));
+        }
+    }
+    Err(io::Error::other("the server closed the control socket"))
 }

@@ -116,6 +116,13 @@ fn device_options(mountinfo: &str, dev: &str) -> Vec<String> {
 /// Fail before READY unless the export's store can persist acknowledged writes.
 pub(crate) fn require_durable(file: &File) -> io::Result<()> {
     let st = fs::fstatfs(file)?;
+    // A confined server has neither the host's mount table nor `/sys`:
+    // `glidenfs add` asked for the options, and this asks what the descriptor
+    // itself says.
+    if crate::identity::confined() {
+        let kind = st.f_type.cast_unsigned();
+        return verdict(kind, []).map_err(io::Error::other);
+    }
     let dev = file.metadata()?.dev();
     let id = format!("{}:{}", fs::major(dev), fs::minor(dev));
     #[allow(

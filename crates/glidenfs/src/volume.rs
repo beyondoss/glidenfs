@@ -116,6 +116,7 @@ mod shared;
 mod state_gaps;
 mod stateid;
 mod storage;
+pub(crate) use storage::require_durable;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

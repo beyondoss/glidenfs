@@ -1,0 +1,163 @@
+//! The control socket: a Unix stream socket only root can connect to. Any
+//! client may send a command; every client is told every line, and picks out
+//! the volumes it asked about. A client that reads nothing is dropped rather
+//! than waited for.
+use super::{
+    commands::Commands,
+    protocol::{LINE_MAX, Line, Said},
+};
+use crate::report::report;
+use rustix::{
+    fs::Mode,
+    net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
+};
+use std::{
+    io::{self, Write},
+    os::{
+        fd::{AsFd, BorrowedFd, OwnedFd},
+        unix::net::{UnixListener, UnixStream},
+    },
+    path::Path,
+    time::Duration,
+};
+
+/// Clients at once: the launcher and the `glidenfs add` commands it runs.
+const CLIENTS: usize = 64;
+/// How long a line may wait for a client to take it.
+const SEND_WITHIN: Duration = Duration::from_secs(1);
+/// What one read takes.
+const READ: usize = 4096;
+
+/// A socket bound and not yet listening: no one can connect until the server
+/// has given up what it must.
+pub(super) struct Bound(OwnedFd);
+
+/// Bind `path`, mode 0600, over a socket no server answers on.
+pub(super) fn bind(path: &Path) -> io::Result<Bound> {
+    match UnixStream::connect(path) {
+        Ok(_) => return Err(io::Error::other("a server already answers on it")),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            #[allow(clippy::disallowed_methods, reason = "the control socket, not a volume")]
+            std::fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let socket = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let before = rustix::process::umask(Mode::RWXG | Mode::RWXO | Mode::XUSR);
+    let bound = rustix::net::bind(&socket, &SocketAddrUnix::new(path)?);
+    rustix::process::umask(before);
+    bound?;
+    Ok(Bound(socket))
+}
+
+impl Bound {
+    pub(super) fn listen(self) -> io::Result<Control> {
+        rustix::net::listen(&self.0, i32::try_from(CLIENTS).unwrap_or(i32::MAX))?;
+        let listener = UnixListener::from(self.0);
+        listener.set_nonblocking(true)?;
+        Ok(Control {
+            listener,
+            clients: Vec::new(),
+        })
+    }
+}
+
+struct Client {
+    stream: UnixStream,
+    commands: Commands,
+    /// Descriptors that came and whose line is not yet whole.
+    fds: Vec<OwnedFd>,
+}
+
+pub(super) struct Control {
+    listener: UnixListener,
+    clients: Vec<Client>,
+}
+
+impl Control {
+    /// What to wait on: the listener, then every client.
+    pub(super) fn descriptors(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        std::iter::once(self.listener.as_fd())
+            .chain(self.clients.iter().map(|c| c.stream.as_fd()))
+    }
+
+    /// Take a waiting client, which is told `now`: what it missed.
+    pub(super) fn accept(&mut self, now: &[Said]) {
+        let taken = self.listener.accept().and_then(|(stream, _)| {
+            stream.set_write_timeout(Some(SEND_WITHIN))?;
+            Ok(stream)
+        });
+        match taken {
+            Ok(stream) if self.clients.len() < CLIENTS => {
+                let mut client = Client {
+                    stream,
+                    commands: Commands::longest(LINE_MAX),
+                    fds: Vec::new(),
+                };
+                if now.iter().all(|said| tell(&mut client.stream, said)) {
+                    self.clients.push(client);
+                }
+            }
+            Ok(_) => report(format_args!("control: too many clients")),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => report(format_args!("control: {e}")),
+        }
+    }
+
+    /// Say `said` to every client.
+    pub(super) fn say(&mut self, said: &Said) {
+        self.clients.retain_mut(|c| tell(&mut c.stream, said));
+    }
+
+    /// One read of client `at`, which poll said has something: its commands,
+    /// each with the descriptors sent with it. A client that says no command,
+    /// or has gone, is dropped.
+    pub(super) fn read(&mut self, at: usize) -> Vec<(Line, Vec<OwnedFd>)> {
+        let Some(client) = self.clients.get_mut(at) else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        match client.read(&mut lines) {
+            Ok(true) => {}
+            Ok(false) => drop(self.clients.remove(at)),
+            Err(e) => {
+                report(format_args!("control: {e}"));
+                drop(self.clients.remove(at));
+            }
+        }
+        lines
+    }
+}
+
+impl Client {
+    /// Whether the client is still there.
+    fn read(&mut self, lines: &mut Vec<(Line, Vec<OwnedFd>)>) -> io::Result<bool> {
+        let mut buffer = [0; READ];
+        let (count, fds) = crate::handover::message(&self.stream, &mut buffer)?;
+        // A read never crosses into another send's descriptors, so these
+        // belong to the line this read ends, or to the one it leaves open.
+        self.fds.extend(fds);
+        if self.fds.len() > super::protocol::HANDED {
+            return Err(super::usage());
+        }
+        let Self {
+            commands, fds: held, ..
+        } = self;
+        commands.feed(buffer.get(..count).unwrap_or_default(), |line| {
+            lines.push((Line::parse(line)?, std::mem::take(held)));
+            Ok(())
+        })?;
+        Ok(count != 0)
+    }
+}
+
+/// Whether the client took the line.
+fn tell(stream: &mut UnixStream, said: &Said) -> bool {
+    stream.write_all(format!("{said}\n").as_bytes()).is_ok()
+}
