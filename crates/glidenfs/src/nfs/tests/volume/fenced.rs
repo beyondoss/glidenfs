@@ -162,9 +162,7 @@ fn a_panic_ends_its_volume_alone_and_loses_nothing_acknowledged() -> Result<()> 
         let _ = volume.f.on(&mut volume.peer, ITEM, &again);
 
         let fence = Arc::clone(&other.f.export.fence);
-        let served = fence.run("compound", || {
-            other.f.on(&mut other.peer, ITEM, &commit())
-        });
+        let served = fence.run("compound", || other.f.on(&mut other.peer, ITEM, &commit()));
         assert_eq!(served.transpose()?.map(|reply| reply.status), Some(OK.0));
 
         drop(volume);
