@@ -277,7 +277,7 @@ impl Conn {
     pub(super) fn restore(&mut self, carried: CarriedConn) -> io::Result<()> {
         let CarriedConn {
             peer,
-            bindings,
+            mut bindings,
             unread,
             partial,
             held,
@@ -297,12 +297,19 @@ impl Conn {
             record.0.extend_from_slice(bytes);
             Ok(record)
         };
+        let none = || io::Error::other("a new connection has no state");
+        // Nothing reads the connection yet: its callback paths are out of it
+        // while they are taken up.
+        let held_links = lock_io(&self.slot)?
+            .state
+            .as_mut()
+            .map(|state| std::mem::take(&mut state.role.bindings.back));
+        let mut links = held_links.ok_or_else(none)?;
+        bindings.take_links(&mut links, &export)?;
         let mut slot = lock_io(&self.slot)?;
-        let Some(state) = slot.state.as_mut() else {
-            return Err(io::Error::other("a new connection has no state"));
-        };
+        let state = slot.state.as_mut().ok_or_else(none)?;
         state.role.principal = peer.map(|a| Arc::new(Principal::Peer(a)));
-        state.role.bindings.restore(bindings, &export)?;
+        state.role.bindings.restore(bindings, links);
         if !unread.is_empty() {
             let mut inbox = Inbox::new();
             let to = inbox.bytes.get_mut(..unread.len());
