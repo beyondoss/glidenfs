@@ -277,6 +277,10 @@ impl Serving {
         control: Option<&mut control::Control>,
         signalled: Option<&OwnedFd>,
     ) -> io::Result<()> {
+        let mut control = control;
+        if let Some(control) = control.as_deref_mut() {
+            control.reap();
+        }
         let own: Vec<BorrowedFd<'_>> = std::iter::once(self.woken.as_fd())
             .chain(signalled.map(AsFd::as_fd))
             .collect();
@@ -300,8 +304,7 @@ impl Serving {
             return Ok(());
         };
         let listener = own.len();
-        // From the last: dropping a client moves none before it.
-        for at in (0..ready.len().saturating_sub(listener.saturating_add(1))).rev() {
+        for at in 0..ready.len().saturating_sub(listener.saturating_add(1)) {
             if ready.get(listener.saturating_add(1).saturating_add(at)) == Some(&true) {
                 for (line, fds) in control.read(at) {
                     self.volumes.command(line, fds);
@@ -312,6 +315,7 @@ impl Serving {
             }
         }
         if ready.get(listener) == Some(&true) {
+            control.reap();
             control.accept(&self.volumes.now());
         }
         Ok(())

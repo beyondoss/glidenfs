@@ -85,6 +85,13 @@ pub(super) struct Control {
 }
 
 impl Control {
+    /// Forget the clients that have gone. Only between turns: until the next
+    /// call, `read` knows a client by its place in `descriptors`, so a client
+    /// lost meanwhile keeps its place.
+    pub(super) fn reap(&mut self) {
+        self.clients.retain(|c| !c.gone);
+    }
+
     /// What to wait on: the listener, then every client.
     pub(super) fn descriptors(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
         std::iter::once(self.listener.as_fd()).chain(self.clients.iter().map(|c| c.stream.as_fd()))
@@ -120,23 +127,22 @@ impl Control {
 
     /// Say `said` to every client.
     pub(super) fn say(&mut self, said: &Said) {
-        self.clients.retain_mut(|c| {
-            let took = tell(&mut c.stream, said);
+        for client in self.clients.iter_mut().filter(|c| !c.gone) {
             // Not silently: a launcher dropped hears no STOPPED or DOWN.
-            if let Err(e) = &took {
+            if let Err(e) = tell(&mut client.stream, said) {
                 report(format_args!(
                     "control: a client that took no line was dropped: {e}"
                 ));
+                client.gone = true;
             }
-            took.is_ok()
-        });
+        }
     }
 
     /// One read of client `at`, which poll said has something: its commands,
     /// each with the descriptors sent with it. A client that says no command,
     /// or has gone, is dropped.
     pub(super) fn read(&mut self, at: usize) -> Vec<(Line, Vec<OwnedFd>)> {
-        let Some(client) = self.clients.get_mut(at) else {
+        let Some(client) = self.clients.get_mut(at).filter(|c| !c.gone) else {
             return Vec::new();
         };
         let mut lines = Vec::new();
@@ -148,8 +154,6 @@ impl Control {
                 client.gone = true;
             }
         }
-        // Keeps the order: an earlier client's number does not change.
-        self.clients.retain(|c| !c.gone);
         lines
     }
 }
@@ -161,28 +165,44 @@ impl Client {
         let (count, fds) = crate::handover::message(&self.stream, &mut buffer)?;
         // A read never crosses into another send's descriptors, so these
         // belong to the line this read ends, or to the one it leaves open.
+        let arrived = !fds.is_empty();
         self.fds.extend(fds);
         if self.fds.len() > super::protocol::HANDED {
             return Err(super::usage());
         }
-        let Self {
-            commands,
-            fds: held,
-            ..
-        } = self;
-        // Descriptors with more than one line could be either's.
-        let carried = !held.is_empty();
+        let data = buffer.get(..count).unwrap_or_default();
+        // The kernel ends a read with the send that carried descriptors, and
+        // may put earlier sends in front of it: ones that came just now with
+        // an unfinished line are that line's.
+        let unfinished = arrived && !data.ends_with(b"\n");
         let before = lines.len();
-        commands.feed(buffer.get(..count).unwrap_or_default(), |line| {
-            lines.push((Line::parse(line)?, std::mem::take(held)));
+        self.commands.feed(data, |line| {
+            lines.push((Line::parse(line)?, Vec::new()));
             Ok(())
         })?;
-        if carried && lines.len() > before.saturating_add(1) {
-            lines.truncate(before);
-            return Err(super::usage());
+        let read = lines.get_mut(before..).unwrap_or_default();
+        if !unfinished && !self.fds.is_empty() && !read.is_empty() {
+            let Some((_, held)) = owner(read) else {
+                lines.truncate(before);
+                return Err(super::usage());
+            };
+            *held = std::mem::take(&mut self.fds);
         }
         Ok(count != 0)
     }
+}
+
+/// Whose the descriptors are, of the lines one read ended: the only line, or
+/// the only one of a kind that takes any.
+fn owner(read: &mut [(Line, Vec<OwnedFd>)]) -> Option<&mut (Line, Vec<OwnedFd>)> {
+    if read.len() == 1 {
+        return read.first_mut();
+    }
+    let mut takers = read
+        .iter_mut()
+        .filter(|(line, _)| matches!(line, Line::Listen(_) | Line::Add(_)));
+    let taker = takers.next()?;
+    takers.next().is_none().then_some(taker)
 }
 
 /// Give the client the line; an error when it did not take it in time.
@@ -214,6 +234,7 @@ mod tests {
         let said = Said::Held((std::net::Ipv4Addr::LOCALHOST, 2049), true);
         for _ in 0..100_000 {
             control.say(&said);
+            control.reap();
             if control.clients.is_empty() {
                 break;
             }
@@ -223,6 +244,42 @@ mod tests {
         assert!(control.clients.is_empty(), "it was waited for");
         let said = crate::report::reports_since(before);
         assert!(said.iter().any(|l| l.contains("was dropped")), "{said:?}");
+        Ok(())
+    }
+
+    /// ARCHITECTURE, control socket: losing a client between the poll and the
+    /// read leaves the others where the poll saw them. A read of another
+    /// client would block the control thread for good. A unit test: the loss
+    /// has to fall between two calls of one turn.
+    #[test]
+    fn a_client_lost_after_the_poll_moves_no_other() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("gnfs-control-lost-{}", std::process::id()));
+        let mut control = bind(&path)?.listen()?;
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let (stream, peer) = UnixStream::pair()?;
+            stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+            control.clients.push(Client {
+                stream,
+                commands: Commands::longest(LINE_MAX),
+                fds: Vec::new(),
+                gone: false,
+            });
+            peers.push(peer);
+        }
+        // The first has gone, the second has said something, the third nothing.
+        drop(peers.remove(0));
+        peers
+            .first_mut()
+            .ok_or_else(|| io::Error::other("no second client"))?
+            .write_all(b"STOP 127.0.0.1 2049\n")?;
+        control.say(&Said::Held((std::net::Ipv4Addr::LOCALHOST, 2049), true));
+        let lines = control.read(1);
+        #[allow(clippy::disallowed_methods, reason = "the test's own socket")]
+        std::fs::remove_file(&path)?;
+        assert!(matches!(lines.as_slice(), [(Line::Stop(_), _)]));
+        control.reap();
+        assert_eq!(control.clients.len(), 2);
         Ok(())
     }
 
@@ -254,6 +311,32 @@ mod tests {
             assert!(client.read(&mut lines).is_err(), "{first:?}");
             assert!(lines.is_empty(), "a line was taken");
         }
+        Ok(())
+    }
+
+    // Unit: the kernel joins two sends only when the server reads late, which
+    // no run can arrange.
+    #[test]
+    fn descriptors_read_behind_an_earlier_line_are_the_listens() -> io::Result<()> {
+        let (far, near) = UnixStream::pair()?;
+        let mut client = Client {
+            stream: near,
+            commands: Commands::longest(LINE_MAX),
+            fds: Vec::new(),
+            gone: false,
+        };
+        (&far).write_all(b"STOP 127.0.0.1 1\n")?;
+        let fd = far.try_clone()?;
+        crate::handover::send(&far, b"LISTEN 127.0.0.1 2\n", &[fd.as_fd()])?;
+        let mut lines = Vec::new();
+        assert!(client.read(&mut lines)?);
+        assert!(
+            matches!(
+                lines.as_slice(),
+                [(Line::Stop(_), none), (Line::Listen(_), one)] if none.is_empty() && one.len() == 1
+            ),
+            "one read took both, and the descriptor is the second's"
+        );
         Ok(())
     }
 }
