@@ -1,5 +1,6 @@
 //! The volumes of the process, carried to the next one (`server::takeover`).
 use super::super::{
+    access::Access,
     gate,
     instance::Serving,
     setup,
@@ -58,6 +59,79 @@ struct CarriedServing {
     /// What owners wrote and no sync covers yet.
     written: Vec<u32>,
     connections: Vec<(u32, rpc::CarriedConn)>,
+}
+
+/// A carried volume that serves, until its export is made and then installed.
+struct Adopting {
+    name: Name,
+    spec: Arc<Spec>,
+    access: Access,
+    connections: Vec<(u32, rpc::CarriedConn)>,
+}
+
+/// What [`setup::adopt`] makes an export of.
+struct Export {
+    tree: OwnedFd,
+    shares: crate::volume::Shares,
+    carried: CarriedExport,
+    descriptors: Vec<(OwnedFd, CarriedDescriptor)>,
+    written: Vec<OwnedFd>,
+}
+
+/// An export made, with its server identity.
+type Made = (Arc<crate::export::Export>, Option<[u8; 18]>);
+
+/// Make every export, as many at once as there are CPUs: nobody is served
+/// until the last is made. Never on the main thread: a volume that recovers
+/// reads its files as their owner.
+fn side_by_side(
+    flags: &Flags,
+    adopting: Vec<(Adopting, Export)>,
+) -> io::Result<Vec<(Adopting, Made)>> {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let each = adopting.len().div_ceil(workers).max(1);
+    let mut rest = adopting.into_iter();
+    let shares: Vec<Vec<(Adopting, Export)>> =
+        std::iter::from_fn(|| Some(rest.by_ref().take(each).collect::<Vec<_>>()))
+            .take_while(|share| !share.is_empty())
+            .collect();
+    let make = |share: Vec<(Adopting, Export)>| -> io::Result<Vec<(Adopting, Made)>> {
+        share
+            .into_iter()
+            .map(|(volume, export)| {
+                let root = volume.spec.source.root(&volume.spec.root)?;
+                let made = setup::adopt(
+                    flags,
+                    root,
+                    export.tree,
+                    export.shares,
+                    export.carried,
+                    export.descriptors,
+                    export.written,
+                )?;
+                Ok((volume, made))
+            })
+            .collect()
+    };
+    std::thread::scope(|scope| {
+        let threads = shares
+            .into_iter()
+            .map(|share| {
+                std::thread::Builder::new()
+                    .name("glidenfs-take".into())
+                    .spawn_scoped(scope, || make(share))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut made = Vec::new();
+        for thread in threads {
+            made.extend(
+                thread
+                    .join()
+                    .map_err(|_| unfit("taking up a volume panicked"))??,
+            );
+        }
+        Ok(made)
+    })
 }
 
 const ENDS: [End; 4] = [End::Clean, End::Failed, End::Crashed, End::Down];
@@ -239,13 +313,23 @@ impl Volumes {
                 .map_err(|e| unfit(&format!("a saved token: {e}")))?;
             self.gone.push_back((name, end, saved));
         }
+        let mut adopting = Vec::new();
         for entry in carried.entries {
-            self.take_entry(entry, fds)?;
+            adopting.extend(self.take_entry(entry, fds)?);
+        }
+        let flags = Arc::clone(&self.flags);
+        for (volume, made) in side_by_side(&flags, adopting)? {
+            self.install(volume, made, fds)?;
         }
         Ok(())
     }
 
-    fn take_entry(&mut self, carried: CarriedEntry, fds: &mut Received) -> io::Result<()> {
+    /// Keep the entry, and take what its export is made of if it serves.
+    fn take_entry(
+        &mut self,
+        carried: CarriedEntry,
+        fds: &mut Received,
+    ) -> io::Result<Option<(Adopting, Export)>> {
         let name = carried.name;
         let (folder, source) = match carried.source {
             Some(from) => {
@@ -304,7 +388,7 @@ impl Volumes {
             },
         );
         let Some(serving) = carried.serving else {
-            return Ok(());
+            return Ok(None);
         };
         let words: [OsString; 4] = spec.words(name);
         let group = setup::group(&self.flags, &words)?;
@@ -319,21 +403,34 @@ impl Volumes {
             .into_iter()
             .map(|at| fds.take(at))
             .collect::<io::Result<Vec<_>>>()?;
-        let shares = self.pools.share(account);
-        let (export, identity) = setup::adopt(
-            &self.flags,
-            spec.source.root(&spec.root)?,
+        let export = Export {
             tree,
-            shares,
-            serving.export,
+            shares: self.pools.share(account),
+            carried: serving.export,
             descriptors,
             written,
-        )?;
+        };
+        let volume = Adopting {
+            name,
+            spec,
+            access: group.access,
+            connections: serving.connections,
+        };
+        Ok(Some((volume, export)))
+    }
+
+    fn install(
+        &mut self,
+        volume: Adopting,
+        (export, identity): Made,
+        fds: &mut Received,
+    ) -> io::Result<()> {
+        let name = volume.name;
         self.serve(
             name,
             Opened {
                 export,
-                access: group.access,
+                access: volume.access,
                 identity,
             },
         )?;
@@ -342,7 +439,7 @@ impl Volumes {
         else {
             return Err(unfit("a carried one does not serve"));
         };
-        for (at, state) in serving.connections {
+        for (at, state) in volume.connections {
             gate::adopt(gate, served, TcpStream::from(fds.take(at)?), state)?;
         }
         Ok(())

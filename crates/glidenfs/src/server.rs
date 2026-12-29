@@ -177,8 +177,9 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             (control, serving)
         }
         (None, Some(successor)) => {
-            let offered = successor.ask()?;
+            // Made before the old server is asked: it stops when it is.
             let mut serving = Serving::new(flags, window, &plan, memory)?;
+            let offered = successor.ask()?;
             // Nothing is read, accepted or ticked before the commit.
             serving.event_loop.pause();
             let control = takeover::take(&mut serving, offered, args);

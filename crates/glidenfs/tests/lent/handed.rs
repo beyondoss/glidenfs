@@ -30,6 +30,26 @@ use std::{
 const ALONE: usize = 30;
 const LOOKED_AT: usize = 30;
 
+/// Volumes the server holds beside the lent one, idle:
+/// `GLIDENFS_HANDED_VOLUMES` says how many there are in all.
+fn idle_volumes() -> usize {
+    std::env::var("GLIDENFS_HANDED_VOLUMES")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .map_or(0, |n| n.saturating_sub(1))
+}
+
+/// The server's `taken over, N ms after the old server stopped`, sorted.
+fn pauses(said: &Path) -> io::Result<Vec<u64>> {
+    let mut pauses: Vec<u64> = fs::read_to_string(said)?
+        .lines()
+        .filter_map(|line| line.split_once("handover: taken over, "))
+        .filter_map(|(_, rest)| rest.split_once(" ms")?.0.parse().ok())
+        .collect();
+    pauses.sort_unstable();
+    Ok(pauses)
+}
+
 /// A server with a control socket, which a successor takes over from.
 struct Served {
     socket: PathBuf,
@@ -47,6 +67,9 @@ fn start(socket: &Path, said: &Path, taking_over: bool) -> io::Result<Child> {
         command.arg("--handoff-from").arg(from);
     }
     command.arg("--control").arg(socket);
+    // Every volume takes its floors at ADD (ARCHITECTURE: the sum over volumes).
+    let memory = idle_volumes().saturating_mul(6).max(256).to_string();
+    command.args(["--memory", &memory]);
     command.args(["--recovery", "--attested", "--owners"]);
     command.env("GLIDENFS_FIXTURE_AS_CLAIMED", "1");
     command.env("GLIDENFS_FIXTURE_IDS", IDS.to_string());
@@ -67,6 +90,26 @@ fn start(socket: &Path, said: &Path, taking_over: bool) -> io::Result<Child> {
     Ok(child)
 }
 
+/// Add the volume at `root` and wait until it serves.
+fn add(control: &OwnedFd, root: &Path, port: u16) -> io::Result<()> {
+    let add = format!("ADD 127.0.0.1 {port} {} 127.0.0.1 direct", root.display());
+    send(control, add.as_bytes(), SendFlags::NOSIGNAL)?;
+    let ready = format!("READY 127.0.0.1 {port}");
+    let mut answer = [0; 512];
+    loop {
+        let (_, length) = recv(control, &mut answer[..], RecvFlags::empty())?;
+        let answer = String::from_utf8_lossy(answer.get(..length).unwrap_or_default());
+        // What is said of the other volumes comes between.
+        if answer == ready {
+            return Ok(());
+        }
+        check(
+            || format!("the ADD answered {answer}"),
+            !answer.starts_with("REFUSED") && !answer.starts_with("DOWN"),
+        )?;
+    }
+}
+
 impl Served {
     /// A server that lends folders, serving `root` on `port`.
     fn new(dir: &Path, root: &Path, port: u16) -> io::Result<Self> {
@@ -81,15 +124,14 @@ impl Served {
             None,
         )?;
         connect(&control, &SocketAddrUnix::new(&socket)?)?;
-        let add = format!("ADD 127.0.0.1 {port} {} 127.0.0.1 direct", root.display());
-        send(&control, add.as_bytes(), SendFlags::NOSIGNAL)?;
-        let mut answer = [0; 512];
-        let (_, length) = recv(&control, &mut answer[..], RecvFlags::empty())?;
-        let answer = String::from_utf8_lossy(answer.get(..length).unwrap_or_default());
-        check(
-            || format!("the ADD answered {answer}"),
-            answer.starts_with("READY "),
-        )?;
+        add(&control, root, port)?;
+        for at in 0..idle_volumes() {
+            let idle = fresh_root(&format!("handed-idle-{at}"))?;
+            provision(&idle)?;
+            // Below the ports the kernel picks from, on a machine of our own.
+            let port = 10_000_u16.saturating_add(u16::try_from(at).map_err(io::Error::other)?);
+            add(&control, &idle, port)?;
+        }
         Ok(Self {
             socket,
             said,
@@ -270,6 +312,27 @@ pub(crate) fn run() -> io::Result<()> {
         );
     }
     result?;
+    for line in fs::read_to_string(&server.said)?
+        .lines()
+        .filter(|l| l.contains("T ") || l.contains("taken over"))
+        .collect::<Vec<_>>()
+        .iter()
+        .rev()
+        .take(21)
+        .rev()
+    {
+        println!("LENT {line}");
+    }
+    let pauses = pauses(&server.said)?;
+    let at = |percent: usize| pauses.get(pauses.len() * percent / 100).copied();
+    println!(
+        "LENT {} volumes, {} pauses: p50={:?} p95={:?} max={:?} ms",
+        idle_volumes() + 1,
+        pauses.len(),
+        at(50),
+        at(95),
+        pauses.last()
+    );
     unmounted(&dir, "h", h)?;
     unmounted(&dir, "i", i)?;
     drop(server);
