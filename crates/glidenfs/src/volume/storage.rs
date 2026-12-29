@@ -126,6 +126,13 @@ pub(crate) fn require_durable(file: &File) -> io::Result<()> {
     let options = device_options(&info, &id);
     let f_type = st.f_type.cast_unsigned();
     verdict(f_type, options.iter().map(String::as_str)).map_err(io::Error::other)?;
+    // A detached mount of a device mounted nowhere this process sees has no
+    // line there. ext4 lists its own options below; nothing else is judged.
+    if f_type != EXT4 && options.is_empty() {
+        return Err(io::Error::other(
+            "export's mount options are not to be seen: it is not on ext4",
+        ));
+    }
     if f_type == EXT4 {
         ordered(&ext4_options(&id)?).map_err(io::Error::other)?;
     }
