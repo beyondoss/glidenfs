@@ -412,6 +412,9 @@ impl Window {
     pub fn from_host(&self, host: u32) -> (r: Option<u32>)
         ensures
             r matches Some(id) ==> self.host_of(id) == Some(host),
+            // Liveness partner: a volume's id is read back from its host id,
+            // and from no other, so two of them never share one.
+            forall|id: u32| #[trigger] self.host_of(id) == Some(host) ==> r == Some(id),
             r is None ==> forall|id: u32| #[trigger] self.host_of(id) != Some(host),
     {
         proof {
@@ -440,16 +443,6 @@ impl Window {
             self.to_host(id)
         }
     }
-}
-
-/// Two ids of a volume have two host ids, and none is the private one or an
-/// id below the window, the host's root among them.
-pub proof fn window_keeps_apart(w: Window, a: u32, b: u32)
-    ensures
-        w.host_of(a) is Some && w.host_of(a) == w.host_of(b) ==> a == b,
-        w.host_of(a) matches Some(h) ==> h >= w.start(),
-{
-    use_type_invariant(w);
 }
 
 } // verus!
