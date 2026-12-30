@@ -1,0 +1,19 @@
+# The simulator
+
+Runs the real server and clients that speak NFS to it as one process, under [simos](https://github.com/beyondoss/glidefs/tree/simos-nfs/sim/os):
+threads, time and the network are decided by a seed. A *story* is a plan of what clients do and what goes wrong. The world runs it and writes
+down what each client asked and was answered, and the checks judge that history alone.
+
+It needs Linux and root, and makes its volumes on the machine's own disk.
+
+    sim/go.sh sweep 1 1000                  # stories of seeds 1 to 1000; what broke, and which situations were reached
+    sim/go.sh same 1 100                    # each story twice: do they agree?
+    sim/go.sh seeds 100 $PWD/sim/stories/*  # each written story under 100 schedules
+    sim/exam/blind.sh 0 1                   # every planted bug of crates/state/faults against random stories
+
+* `story/`: plans, histories, the generator (`generate.rs` says how stories are drawn), the checks, and what a run must reach (`reach.rs`).
+* `world/`: one story: the server, the clients, the faults. `link/`: a client's network. `run/`: the command.
+* `stories/`: stories of bugs that were fixed, each written from its fix.
+
+Not simulated: the disk is a real file system, so a rare failure does not play again from its seed (failed stories are kept in
+`sim/failures/`), and there is no loss of power. Tables are never full.

@@ -3,7 +3,6 @@
 [workspace]
 resolver = "2"
 members = ["link", "run", "server-node", "story", "world"]
-exclude = [".simos"]
 
 [workspace.package]
 edition = "2024"
