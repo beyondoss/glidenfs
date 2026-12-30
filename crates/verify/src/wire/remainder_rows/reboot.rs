@@ -273,11 +273,13 @@ pub(crate) fn many(
             }
         };
         let open = open_read(boot.client, Claim::Null("data"))?;
-        exchange(
+        let reply = exchange(
             &mut rec,
             &mut boot,
             ("open-before", &[], &ctx.directory, open),
         )?;
+        // A client refused here has nothing to reclaim.
+        open_stateid(&reply)?;
         lost.push(Lost::of(&boot));
     }
 

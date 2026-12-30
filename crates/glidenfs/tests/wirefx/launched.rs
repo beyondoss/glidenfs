@@ -45,6 +45,21 @@ impl Folder {
         Client::join(2, owner, &boot)
     }
 
+    /// [`Folder::client`] of a volume that is being opened again after a
+    /// panic: until it is, a connection may still reach the instance that
+    /// ended, which drops it, and a client connects again.
+    pub(crate) fn client_reopened(&self, owner: &[u8]) -> Res<Client> {
+        let end = Instant::now() + WAIT;
+        loop {
+            match self.client(owner, true) {
+                Err(_) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                joined => return joined,
+            }
+        }
+    }
+
     pub(crate) fn listening(&self) -> bool {
         TcpStream::connect((LO, self.port)).is_ok()
     }

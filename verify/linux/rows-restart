@@ -54,5 +54,8 @@ if [ -x /bin/glidenfs ]; then
     umask 077
     seed_volume /export
     chmod 700 /export
+    # What systemd gives a service. A volume gets a part of the limit for its opens, 316 of the
+    # kernel's own 4,096, and a case opens for a thousand clients.
+    ulimit -n 524288
     launch_glidenfs
 fi

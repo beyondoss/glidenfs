@@ -214,7 +214,7 @@ fn a_panic_reopens_its_volume_and_the_others_never_notice() -> Res<()> {
     drop(holder);
     fault(&a.root, "panic")?;
     server.says("volume fenced")?;
-    let mut back = a.client(b"holder", true)?;
+    let mut back = a.client_reopened(b"holder")?;
     let (status, _) = reclaim(&mut back, &open.fh, (BOTH, DENY_NONE), b"o")?;
     assert_eq!(status, 0, "the open was lost: {}", server.stderr());
     assert_eq!(found(&a.root, "f")?, b"kept", "a committed write");
@@ -531,7 +531,7 @@ fn a_restored_folder_forgets_its_clients_once() -> Res<()> {
 
     fault(&folder.root, "panic")?;
     server.says("volume fenced")?;
-    let mut new = folder.client(b"new", true)?;
+    let mut new = folder.client_reopened(b"new")?;
     let (status, _) = reclaim(&mut new, &open.fh, (BOTH, DENY_NONE), b"n")?;
     assert_eq!(status, 0, "the crash discarded this instance's records");
     Ok(())
