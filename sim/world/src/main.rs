@@ -1,5 +1,6 @@
 //! One story in a world: the plan as JSON on stdin, one event a line on stdout, then `{"fingerprint": n}`. The server is the real
-//! one, in simos; two clients speak NFS to it, each over a link of its own. `sim-world SERVER_LIBRARY`.
+//! one, in simos; clients speak NFS to it, each over a link of its own. `sim-world SERVER_LIBRARY`. With a CLIENT_LIBRARY after it, the plan is
+//! of programs on mounts of the real client.
 
 #[allow(dead_code, unused_imports)]
 #[path = "../../../crates/glidenfs/tests/properties/wire.rs"]
@@ -34,11 +35,11 @@ fn main() {
         std::process::abort();
     }));
     let lib = PathBuf::from(std::env::args().nth(1).expect("the server's library"));
+    let stdin = std::io::stdin().lock();
     if let Some(client) = std::env::args().nth(2) {
-        let seed = std::env::args().nth(3).and_then(|s| s.parse().ok()).expect("a seed");
-        mounted::play(&lib, &PathBuf::from(client), seed);
+        mounted::play(&lib, &PathBuf::from(client), serde_json::from_reader(stdin).expect("a plan on stdin"));
     }
-    let plan: sim_story::plan::Plan = serde_json::from_reader(std::io::stdin().lock()).expect("a plan on stdin");
+    let plan: sim_story::plan::Plan = serde_json::from_reader(stdin).expect("a plan on stdin");
     // One start, and one more for each kill and stop.
     let starts = 1 + plan.steps.iter().filter(|s| matches!(s.what, sim_story::plan::What::Kill { .. } | sim_story::plan::What::Stop { .. })).count();
     let images = server::load(&lib, starts).expect("the server");
@@ -49,7 +50,7 @@ fn main() {
 
 fn schedule(seed: u64) -> simos::Config {
     let config = simos::Config {
-        seed: seed,
+        seed,
         schedule: match seed % 2 {
             0 => simos::Schedule::Random { one_in: 2 },
             _ => simos::Schedule::Pct { depth: 3 },

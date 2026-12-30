@@ -1,6 +1,6 @@
 //! The history as it is written: one event a line on stdout, as it happens, so a world that dies has told what it saw.
 
-use sim_story::history::{Event, Object};
+use sim_story::history::Object;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -51,7 +51,7 @@ impl History {
         at as Object
     }
 
-    pub(crate) fn tell(&self, event: Event) {
+    pub(crate) fn tell(&self, event: impl serde::Serialize) {
         let mut line = serde_json::to_vec(&event).expect("an event is data");
         line.push(b'\n');
         std::io::stdout().write_all(&line).and_then(|()| std::io::stdout().flush()).expect("stdout");

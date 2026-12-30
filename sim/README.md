@@ -10,7 +10,7 @@ It needs Linux and root, and makes its volumes on the machine's own disk.
     sim/go.sh same 1 100                    # each story twice: do they agree?
     sim/go.sh seeds 100 $PWD/sim/stories/*  # each written story under 100 schedules
     sim/exam/blind.sh 0 1                   # every planted bug of crates/state/faults against random stories
-    sim/mounted.sh 0 400                    # the real client under a program, killed while it writes
+    sim/go.sh mount sweep 1 1000            # the real client on two machines, six programs, against one local disk
     sim/exam/client.sh 0 1                  # every planted bug of crates/client/faults against those
 
 * `story/`: plans, histories, the generator (`generate.rs` says how stories are drawn), the checks, and what a run must reach (`reach.rs`).

@@ -490,7 +490,13 @@ impl Client {
                 Next::Again => return Ok(Finished::Again),
                 Next::ResendLater => return Ok(Finished::Later(Later::Resend)),
                 Next::AgainLater => return Ok(Finished::Later(Later::Rebuild)),
-                Next::StepBack => self.resequence(sent, Step::Back)?,
+                Next::StepBack => {
+                    let gone = match sent.step {
+                        Step::Back(gone) => gone,
+                        Step::AsSent | Step::Forward => 0,
+                    };
+                    self.resequence(sent, Step::Back(gone + 1))?;
+                }
                 Next::StepForward => self.resequence(sent, Step::Forward)?,
                 // Also when it was the server that refused the connection.
                 Next::Reconnect => {
@@ -513,7 +519,7 @@ impl Client {
     /// again: one that may be made twice is made anew on the copy's, and any
     /// other fails, as after a lost session.
     fn left_behind(&self, sent: &Sent) -> Finished {
-        let repeatable = sent.class == Class::Repeatable;
+        let repeatable = sent.class.repeatable();
         if !repeatable {
             log(format_args!(
                 "abandoned_total={}: a call out when this machine was copied failed: \
@@ -557,7 +563,7 @@ impl Client {
     /// Move `sent` to the sequence before or after its own, and write it down.
     fn resequence(&self, sent: &mut Sent, step: Step) -> Result<()> {
         sent.ticket.sequence = match step {
-            Step::Back => sent.ticket.sequence.wrapping_sub(1),
+            Step::Back(_) => sent.ticket.sequence.wrapping_sub(1),
             Step::AsSent | Step::Forward => sent.ticket.sequence.wrapping_add(1),
         };
         sent.step = step;

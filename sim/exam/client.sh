@@ -7,11 +7,11 @@ for p in crates/client/faults/*.patch; do
   b=$(basename "$p" .patch); half=$((0x$(echo -n "$b" | sha256sum | cut -c1-6) % 2))
   [ -n "${STUDY:-}" ] && [ "$half" = 1 ] && continue
   if ! patch -p1 -s --no-backup-if-mismatch < "$p" > /dev/null; then echo "a patch does not apply"; exit 1; fi
-  sim/mounted.sh 0 "$N" > out/client.txt 2>&1
-  hits=$(sed -n 's/^[0-9]* good, \([0-9]*\) bad$/\1/p' out/client.txt)
+  sim/go.sh mount sweep 1 "$N" > out/client.txt 2>&1
+  hits=$(sed -nE 's/^([0-9]+) stories, ([0-9]+) broke a promise.*/\2/p' out/client.txt)
   if [ "$half" = 0 ]; then
     studied=$((studied + 1)); [ "${hits:-0}" -gt 0 ] && found=$((found + 1))
-    echo "STUDY $b: ${hits:-does not build} $(grep -hoE 'BROKEN.*|HANG.*|simos: .*|panicked at .*|the client ended.*' out/client.txt | cut -c1-90 | sort | uniq -c | sort -rn | head -2 | paste -sd';')"
+    echo "STUDY $b: ${hits:-does not build} $(grep -hoE '^  (disk|answered)/[a-z0-9-]+: [0-9]+|simos: .*|panicked at .*' out/client.txt | cut -c1-90 | sort | uniq -c | sort -rn | head -2 | paste -sd';')"
   else
     held=$((held + 1)); [ -z "$hits" ] && broken=$((broken + 1)); [ "${hits:-0}" -gt 0 ] && caught=$((caught + 1))
   fi

@@ -1,24 +1,27 @@
 //! One story in a world, which is a process of its own: hand it a plan, read what it says, and judge how it ended.
 
-use sim_story::check::{Violation, judge};
-use sim_story::history::Event;
+use sim_story::Story;
+use sim_story::check::Violation;
 use sim_story::plan::Plan;
+use std::marker::PhantomData;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub struct World {
+pub struct World<S> {
     program: PathBuf,
-    library: PathBuf,
+    /// The server, and for stories of programs the client.
+    libraries: Vec<PathBuf>,
+    of: PhantomData<fn() -> S>,
     /// Where each story's directory is made: on the ext4 the server will take.
     dirs: PathBuf,
 }
 
-pub struct Told {
+pub struct Told<E> {
     pub violation: Option<Violation>,
-    pub history: Vec<Event>,
+    pub history: Vec<E>,
     pub fingerprint: Option<u64>,
     pub stderr: String,
 }
@@ -27,16 +30,17 @@ fn broke(rule: &str, kind: &str, text: String) -> Violation {
     Violation { rule: rule.into(), kind: kind.into(), text }
 }
 
-impl World {
-    pub fn beside_this_program() -> Self {
+impl<S: Story> World<S> {
+    pub fn beside_this_program(with_client: bool) -> Self {
         let here = std::env::current_exe().expect("this program has a path");
         let dirs = std::env::var_os("SIM_DIR").map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from);
         // Another version's library, to play a story against the server as it was.
         let library = std::env::var_os("SIM_SERVER").map_or_else(|| here.with_file_name("libsim_server_node.so"), PathBuf::from);
-        Self { program: here.with_file_name("sim-world"), library, dirs }
+        let client = with_client.then(|| here.with_file_name("libsim_client_node.so"));
+        Self { program: here.with_file_name("sim-world"), libraries: std::iter::once(library).chain(client).collect(), of: PhantomData, dirs }
     }
 
-    pub fn play(&self, plan: &Plan) -> Told {
+    pub fn play(&self, plan: &Plan<S::What>) -> Told<S::Event> {
         static PLAYS: AtomicU64 = AtomicU64::new(0);
         let dir = self.dirs.join(format!("sim-{}-{}", std::process::id(), PLAYS.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).expect("a directory for the story");
@@ -44,7 +48,7 @@ impl World {
         let (out, errors) = (dir.join("out"), dir.join("err"));
         // Its own directory and an environment of its own: whatever differs between two plays can reach the schedule.
         let mut child = Command::new(&self.program)
-            .arg(&self.library)
+            .args(&self.libraries)
             .current_dir(&dir)
             .env_clear()
             .env("TMPDIR", ".")
@@ -79,7 +83,7 @@ impl World {
         std::fs::remove_dir_all(&dir).expect("our own directory");
         let (mut history, mut fingerprint) = (Vec::new(), None);
         for line in out.lines() {
-            if let Ok(event) = serde_json::from_str::<Event>(line) {
+            if let Ok(event) = serde_json::from_str::<S::Event>(line) {
                 history.push(event);
             } else if let Some(n) = line.strip_prefix("{\"fingerprint\":") {
                 fingerprint = n.trim_end_matches('}').parse().ok();
@@ -88,7 +92,7 @@ impl World {
         let said = |what: &str| stderr.lines().find(|l| l.contains(what)).map(str::to_string);
         let violation = match status {
             None => Some(broke("answered", "timeout", "no end after 90 s of real time".into())),
-            Some(s) if s.success() && fingerprint.is_some() => judge(&history).err(),
+            Some(s) if s.success() && fingerprint.is_some() => S::judge(&history).err(),
             Some(s) => Some(if let Some(line) = said("panicked at ") {
                 let place = line.split("panicked at ").nth(1).unwrap_or_default().rsplit('/').next().unwrap_or_default();
                 broke("crash", place.rsplit_once(':').map_or(place, |p| p.0), line.clone())

@@ -31,18 +31,18 @@ pub unsafe extern "C" fn sim_client_lay_out(fuse: i32) -> i32 {
     }
 }
 
-/// Serve the mount of `fuse` and `memory` from the server on `port`, until the device's other end goes. Returns the exit code.
+/// Serve the mount of `fuse` and `memory` from the server on `port`, with its log in the folder of `machine`, until the device's other end goes. Returns the exit code.
 ///
 /// # Safety
 /// Both are open for as long as this runs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sim_client_run(fuse: i32, memory: i32, port: u16) -> i32 {
+pub unsafe extern "C" fn sim_client_run(fuse: i32, memory: i32, port: u16, machine: u8) -> i32 {
     let run = || {
         let device = Arc::new(Device::kept(copy(fuse)?, copy(memory)?, None, None));
         let settings = mount::Settings {
             route: Route { server: SocketAddr::from((Ipv4Addr::LOCALHOST, port)), privileged_port: false, stall: Duration::from_secs(20) },
             folder: vec![b"v000".to_vec()],
-            ring: PathBuf::from("ring"),
+            ring: PathBuf::from(format!("machine-{machine}/ring")),
             patience: PATIENCE,
             boot_id: mount::BOOT_ID.into(),
             snapshots: mount::Snapshots::Never,

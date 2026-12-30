@@ -7,13 +7,15 @@
 //! * `sim-run script FILE...`: written stories, each played twice.
 //! * `sim-run seeds COUNT FILE...`: each written story under that many schedules.
 //!
+//! After `mount`, each of these is about stories of programs on the real client.
+//!
 //! The world and the server's library lie beside this program.
 
 mod world;
 
-use sim_story::history::Event;
-use sim_story::plan::Plan;
-use sim_story::{generate, reach, shrink};
+use sim_story::mount::Mount;
+use sim_story::plan::{Plan, What};
+use sim_story::{Story, Wire, shrink};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,29 +41,24 @@ fn all(first: u64, count: u64, each: impl Fn(u64) + Sync) {
 }
 
 /// The situations a sweep reached, so that what never came up is known.
-fn marks(told: &Told) -> std::collections::BTreeSet<String> {
+fn marks<E>(told: &Told<E>) -> std::collections::BTreeSet<String> {
     told.stderr.lines().filter(|l| l.starts_with("@@")).map(str::to_string).collect()
 }
 
 /// How many steps of each kind the plans had, and how many found nothing to act on.
 type Steps = BTreeMap<String, (u64, u64)>;
 
-fn count(steps: &mut Steps, plan: &Plan, told: &Told) {
-    for s in &plan.steps {
-        if let sim_story::plan::What::Act { act, .. } = s.what {
-            let what = format!("{act:?}");
-            steps.entry(what.split([' ', '{']).next().unwrap_or_default().to_string()).or_default().0 += 1;
-        }
+fn count<S: Story>(steps: &mut Steps, plan: &Plan<S::What>, told: &Told<S::Event>) {
+    for what in plan.steps.iter().filter_map(S::act) {
+        steps.entry(what.split([' ', '{']).next().unwrap_or_default().to_string()).or_default().0 += 1;
     }
-    for e in &told.history {
-        if let Event::Skipped { act, .. } = e {
-            steps.entry(act.clone()).or_default().1 += 1;
-        }
+    for act in told.history.iter().filter_map(S::skipped) {
+        steps.entry(act.to_string()).or_default().1 += 1;
     }
 }
 
 /// What a failed story said, in `failures/` of the working directory: not every failure can be played again. The first of each kind are kept.
-fn keep(plan: &Plan, told: &Told) {
+fn keep<S: Story>(plan: &Plan<S::What>, told: &Told<S::Event>) {
     let Some(v) = &told.violation else { return };
     let kind = format!("{}-{}", v.rule, v.kind).replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
     let dir = std::path::Path::new("failures");
@@ -76,36 +73,45 @@ fn keep(plan: &Plan, told: &Told) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("mount") => run::<Mount>(&args[1..], &World::beside_this_program(true), |_| ()),
+        _ => run::<Wire>(&args, &World::beside_this_program(false), old_server),
+    }
+}
+
+/// A version from before a server could be told to stop: it is killed instead.
+fn old_server(plan: &mut Plan) {
+    if std::env::var_os("SIM_NO_STOP").is_some() {
+        for s in &mut plan.steps {
+            if let What::Stop { down_ms, .. } = s.what {
+                s.what = What::Kill { down_ms };
+            }
+        }
+    }
+}
+
+fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::What>) + Sync) {
     let number = |n: usize| args.get(n).and_then(|a| a.parse::<u64>().ok()).expect("a number");
-    let world = World::beside_this_program();
     match args.first().map(String::as_str) {
         Some("sweep") => {
-            let no_stop = std::env::var_os("SIM_NO_STOP").is_some();
             let found: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::default();
             let reached: Mutex<BTreeMap<&str, u64>> = Mutex::default();
             let marked: Mutex<BTreeMap<String, Vec<u64>>> = Mutex::default();
             let steps: Mutex<Steps> = Mutex::default();
             all(number(1), number(2), |seed| {
-                let mut plan = generate::plan(seed);
-                // A version from before a server could be told to stop: it is killed instead.
-                if no_stop {
-                    for s in &mut plan.steps {
-                        if let sim_story::plan::What::Stop { down_ms, .. } = s.what {
-                            s.what = sim_story::plan::What::Kill { down_ms };
-                        }
-                    }
-                }
+                let mut plan = S::plan(seed);
+                fit(&mut plan);
                 let told = world.play(&plan);
                 for m in marks(&told) {
                     marked.lock().expect("no panic").entry(m).or_default().push(seed);
                 }
                 let mut reached = reached.lock().expect("no panic");
-                count(&mut steps.lock().expect("no panic"), &plan, &told);
-                for s in reach::reach(&told.history) {
+                count::<S>(&mut steps.lock().expect("no panic"), &plan, &told);
+                for s in S::reach(&told.history) {
                     *reached.entry(s).or_default() += 1;
                 }
                 if let Some(v) = &told.violation {
-                    keep(&plan, &told);
+                    keep::<S>(&plan, &told);
                     found.lock().expect("no panic").entry((v.rule.clone(), v.kind.clone())).or_default().push((seed, v.text.clone()));
                 }
             });
@@ -127,16 +133,16 @@ fn main() {
             for (act, (drawn, idle)) in steps {
                 println!("    {act}: {idle} of {drawn}");
             }
-            let never: Vec<_> = reach::SITUATIONS.iter().filter(|s| !reached.contains_key(*s)).collect();
+            let never: Vec<_> = S::SITUATIONS.iter().filter(|s| !reached.contains_key(*s)).collect();
             println!("  NEVER REACHED: {never:?}");
-            for s in reach::SITUATIONS {
+            for &s in S::SITUATIONS {
                 println!("  reached in {:>5}: {s}", reached.get(s).copied().unwrap_or(0));
             }
         }
         Some("same") => {
             let differ = Mutex::new(Vec::new());
             all(number(1), number(2), |seed| {
-                let plan = generate::plan(seed);
+                let plan = S::plan(seed);
                 let (a, b) = (world.play(&plan), world.play(&plan));
                 if a.fingerprint.is_none() || a.fingerprint != b.fingerprint || a.history != b.history {
                     differ.lock().expect("no panic").push((seed, a.fingerprint, b.fingerprint, a.violation));
@@ -149,7 +155,7 @@ fn main() {
             }
         }
         Some("play") => {
-            let plan = generate::plan(number(1));
+            let plan = S::plan(number(1));
             let told = world.play(&plan);
             println!("lease {} s", plan.lease_s);
             for s in &plan.steps {
@@ -162,7 +168,7 @@ fn main() {
         }
         Some("script") => {
             for file in &args[1..] {
-                let plan: Plan = serde_json::from_slice(&std::fs::read(file).expect("a plan's file")).expect("a plan");
+                let plan: Plan<S::What> = serde_json::from_slice(&std::fs::read(file).expect("a plan's file")).expect("a plan");
                 let (told, again) = (world.play(&plan), world.play(&plan));
                 println!("STORY {file}: {}", told.violation.as_ref().map_or("keeps every promise".into(), |v| format!("BREAKS {}/{}: {}", v.rule, v.kind, v.text)));
                 println!("  replays the same: {}", told.fingerprint.is_some() && told.fingerprint == again.fingerprint);
@@ -174,7 +180,7 @@ fn main() {
         }
         Some("seeds") => {
             for file in &args[2..] {
-                let plan: Plan = serde_json::from_slice(&std::fs::read(file).expect("a plan's file")).expect("a plan");
+                let plan: Plan<S::What> = serde_json::from_slice(&std::fs::read(file).expect("a plan's file")).expect("a plan");
                 let found: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::default();
                 let marked: Mutex<BTreeMap<String, u64>> = Mutex::default();
                 all(1, number(1), |seed| {
@@ -197,7 +203,7 @@ fn main() {
             }
         }
         Some("shrink") => {
-            let plan = generate::plan(number(1));
+            let plan = S::plan(number(1));
             let Some(sought) = world.play(&plan).violation else {
                 println!("seed {} breaks nothing", number(1));
                 return;
@@ -213,6 +219,6 @@ fn main() {
             }
             println!("{:?}", told.violation);
         }
-        _ => panic!("sweep|same FIRST COUNT, play|shrink SEED"),
+        _ => panic!("[mount] sweep|same FIRST COUNT, play|shrink SEED"),
     }
 }

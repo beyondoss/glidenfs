@@ -333,17 +333,22 @@ impl Request<'_> {
     }
 
     /// Give `handle` the further name `name` in `folder`.
-    pub fn link(&mut self, cred: &Cred, handle: &[u8], folder: &[u8], name: &[u8]) -> Result<()> {
+    /// The file as it is then, asked in the same call: by the next one another
+    /// client may have removed the name.
+    pub fn link(&mut self, cred: &Cred, handle: &[u8], folder: &[u8], name: &[u8]) -> Result<Node> {
         let answer = self.once(cred, || {
             let mut ops = Ops::on(handle, OpCode::Savefh)?;
             ops.put_handle(folder)?;
             ops.op(OpCode::Link).opaque(name)?;
+            ops.op(OpCode::Restorefh);
+            describe(&mut ops);
             Ok(ops)
         })?;
         let mut results = answer.results();
         results.on(OpCode::Savefh)?;
-        results.on(OpCode::Link)?;
-        Ok(())
+        skip_change(results.on(OpCode::Link)?)?;
+        results.ok(OpCode::Restorefh)?;
+        described(&mut results)
     }
 
     /// Remove `name` of `folder`: a file or an empty directory.

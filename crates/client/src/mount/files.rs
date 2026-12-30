@@ -92,7 +92,7 @@ impl Mount {
         let folder = held(&self.owner.state(), node)?;
         let mode = mode & 0o7777;
         let how = if flags & EXCLUSIVE != 0 {
-            How::Exclusive(mode, asked.unique.to_be_bytes())
+            asked.once.exclusive(mode)
         } else {
             How::Create(mode)
         };

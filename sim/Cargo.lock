@@ -480,6 +480,7 @@ dependencies = [
  "glidenfs",
  "libc",
  "rustix",
+ "serde",
  "serde_json",
  "sim-link",
  "sim-story",
@@ -489,7 +490,7 @@ dependencies = [
 [[package]]
 name = "simos"
 version = "0.0.0"
-source = "git+https://github.com/beyondoss/glidefs?rev=dc1647f89a3cbc560d02382334b9eb6ece8163cf#dc1647f89a3cbc560d02382334b9eb6ece8163cf"
+source = "git+https://github.com/beyondoss/glidefs?rev=5b465f08406451b58fb6a073fe0c03a74b02bb49#5b465f08406451b58fb6a073fe0c03a74b02bb49"
 dependencies = [
  "libc",
  "rustix",

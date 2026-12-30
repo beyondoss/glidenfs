@@ -4,7 +4,7 @@ use super::{Asked, Handled, Mount, Reply, Step, attr::stat, held};
 use crate::{
     cache,
     fuse::{Call, Changes, reply},
-    nfs::{self, How, OpenId, Special},
+    nfs::{self, OpenId, Special},
     owner::State,
     privileges::{self, SET_ID, SetId},
     tree::{self, Handle, Mark, ROOT},
@@ -268,7 +268,7 @@ impl Mount {
     /// A regular file made by name: opened and closed.
     fn make_file(&self, asked: &mut Asked<'_, '_>, name: &[u8], mode: u32) -> Handled {
         let folder = self.target(asked)?;
-        let how = How::Exclusive(mode, asked.unique.to_be_bytes());
+        let how = asked.once.exclusive(mode);
         let mark = self.mark();
         let (id, object) = asked.once.open(
             asked.caller.cred(),
@@ -318,11 +318,10 @@ impl Mount {
             let state = self.owner.state();
             (held(&state, node)?, held(&state, folder)?)
         };
-        asked
+        let mark = self.mark();
+        let linked = asked
             .once
             .link(asked.caller.cred(), &object.0, &into.0, name)?;
-        let mark = self.mark();
-        let linked = asked.once.lookup_made(asked.caller.cred(), &into.0, name)?;
         let entry = self.found(folder, name, &linked, mark)?;
         Ok(Reply::Data(entry.to_vec()))
     }

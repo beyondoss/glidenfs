@@ -1,20 +1,25 @@
-//! Programs on a mount of the real client, over the real server. The client is killed while a program writes, and another process takes the
-//! mount up: no call fails or waits for ever, and what was written is there.
+//! Carry out a plan of programs on mounts: the server, two machines with the real client and a link each, and what fails.
 
-use crate::kernel::{Kernel, ROOT};
+use crate::history::History;
+use crate::kernel::{Handle, Kernel, NEVER, ROOT};
 use crate::server;
 use crate::story::{PORT, machine, start};
+use sim_link::Link;
+use sim_story::mount::{Act, BLOCKS, Event, FDS, FOLDERS, MACHINES, NAMES, Op, Outcome, PROGRAMS, What};
+use sim_story::plan::{LinkState, Plan};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 type LayOut = unsafe extern "C" fn(i32) -> i32;
-type Run = unsafe extern "C" fn(i32, i32, u16) -> i32;
+type Run = unsafe extern "C" fn(i32, i32, u16, u8) -> i32;
 
-/// The process of the client's first start; each later one is the next.
-const CLIENT: u32 = 2001;
-const LEASE_S: u32 = 10;
+const LINKS: u16 = 3000;
+/// The most blocks a looker reads of a file: more than a story appends.
+const MOST: u64 = 200;
 
 struct Image(LayOut, Run);
 
@@ -24,66 +29,429 @@ fn load(lib: &Path, n: usize) -> Result<Image, String> {
     Ok(unsafe { Image(std::mem::transmute::<*mut c_void, LayOut>(found[0]), std::mem::transmute::<*mut c_void, Run>(found[1])) })
 }
 
-/// The client's side of a mount, which outlives its processes.
-struct Mount {
+/// One machine: its kernel, and the client's side of the mount, which outlives the client's processes.
+struct Machine {
+    number: u8,
+    kernel: Arc<Kernel>,
     device: OwnedFd,
     memory: i32,
+    locks: Arc<Locks>,
+    starts: u32,
+    runs: bool,
 }
 
-impl Mount {
-    fn serve(&self, image: &Image, proc: u32) {
-        let (run, device, memory) = (image.1, self.device.as_raw_fd(), self.memory);
-        simos::spawn_in(simos::Proc(proc), move || {
+/// What Linux holds while it asks: a folder's lock, shared to look a name up in it and alone to change it, and a file's to write it.
+#[derive(Default)]
+struct Locks {
+    folders: [RwLock<()>; FOLDERS as usize],
+    files: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
+}
+
+impl Machine {
+    fn new(number: u8, image: &Image) -> Result<Self, String> {
+        std::fs::create_dir(format!("machine-{number}")).map_err(|e| e.to_string())?;
+        let (kernel, device) = Kernel::new(&format!("fuse-{number}.sock")).map_err(|e| format!("the device: {e}"))?;
+        // SAFETY: the device is open.
+        let memory = unsafe { image.0(device.as_raw_fd()) };
+        if memory < 0 {
+            return Err("no mount".into());
+        }
+        Ok(Self { number, kernel, device, memory, locks: Arc::default(), starts: 0, runs: false })
+    }
+
+    /// The process that serves the mount now.
+    fn proc(&self) -> simos::Proc {
+        simos::Proc(2000 + 1000 * u32::from(self.number) + self.starts)
+    }
+
+    fn serve(&mut self, image: Image) {
+        self.starts += 1;
+        self.runs = true;
+        let (run, device, memory, number) = (image.1, self.device.as_raw_fd(), self.memory, self.number);
+        simos::spawn_in(self.proc(), move || {
             // SAFETY: the mount outlives the story.
-            let ended = unsafe { run(device, memory, PORT) };
+            let ended = unsafe { run(device, memory, LINKS + u16::from(number), number) };
             panic!("the client ended with {ended}");
         });
     }
 }
 
-fn tell(server: Vec<server::Image>, clients: &[Image], seed: u64) -> Result<(), String> {
+/// The program's story is over: a call was never answered.
+struct Hung;
+
+struct Program {
+    number: u8,
+    kernel: Arc<Kernel>,
+    locks: Arc<Locks>,
+    history: History,
+    fds: [Option<(Handle, u64)>; FDS as usize],
+    /// Whether it may hold a lock: it then waits for none.
+    holds: bool,
+}
+
+fn folder(name: u8) -> usize {
+    usize::from(name / NAMES)
+}
+
+fn named(name: u8) -> String {
+    format!("n{}", name % NAMES)
+}
+
+impl Program {
+    fn new(number: u8, machine: &Machine, history: &History) -> Self {
+        Self { number, kernel: Arc::clone(&machine.kernel), locks: Arc::clone(&machine.locks), history: history.clone(), fds: [None; FDS as usize], holds: false }
+    }
+
+    /// Ask, and write down the question, and the answer when it comes.
+    fn call<T>(&self, op: impl FnOnce(u64) -> Op, ask: impl FnOnce(&Kernel, u64) -> Result<T, i32>, told: impl FnOnce(&T) -> Outcome) -> Result<(u64, Result<T, i32>), Hung> {
+        let (program, id) = (self.number, self.history.id());
+        self.history.tell(Event::Asked { program, id, at_us: self.history.now(), op: op(id) });
+        let answer = ask(&self.kernel, id);
+        let at_us = self.history.now();
+        let outcome = match &answer {
+            Ok(a) => told(a),
+            Err(NEVER) => {
+                self.history.tell(Event::Unanswered { program, id, at_us });
+                return Err(Hung);
+            }
+            Err(e) => Outcome::Errno(*e),
+        };
+        self.history.tell(Event::Answered { program, id, at_us, outcome });
+        Ok((id, answer))
+    }
+
+    /// The node of a folder, which is there from before the story to its end.
+    fn folder(&self, n: usize) -> Result<u64, Hung> {
+        match self.kernel.lookup(ROOT, &format!("d{n}")) {
+            Ok(node) => Ok(node),
+            Err(NEVER) => {
+                self.history.tell(Event::Unanswered { program: self.number, id: 0, at_us: self.history.now() });
+                Err(Hung)
+            }
+            Err(e) => panic!("the folder d{n} is there, and its lookup says {e}"),
+        }
+    }
+
+    fn lookup(&self, at: u64, name: u8) -> Result<Option<u64>, Hung> {
+        let (_, found) = self.call(|_| Op::Lookup { name }, |k, _| k.lookup(at, &named(name)), |n| Outcome::Node(*n))?;
+        Ok(found.ok())
+    }
+
+    fn open_node(&self, node: u64, append: bool) -> Result<Option<(Handle, u64)>, Hung> {
+        let flags = if append { libc::O_APPEND } else { 0 };
+        let (id, made) = self.call(|_| Op::Open { node, append }, |k, _| k.open(node, flags), |_| Outcome::Ok)?;
+        Ok(made.ok().map(|h| (h, id)))
+    }
+
+    fn close(&self, (handle, open): (Handle, u64)) -> Result<(), Hung> {
+        self.call(|_| Op::Flush { open }, |k, _| k.flush(handle, u64::from(self.number) + 1), |()| Outcome::Ok)?;
+        self.call(|_| Op::Close { open }, |k, _| k.release(handle), |()| Outcome::Ok).map(drop)
+    }
+
+    fn read(&self, (handle, open): (Handle, u64), block: u8) -> Result<(), Hung> {
+        let told = |bytes: &Vec<u8>| match bytes[..] {
+            [] => Outcome::End,
+            _ => Outcome::Value(u64::from_ne_bytes(bytes[..].try_into().expect("a block or the end"))),
+        };
+        self.call(|_| Op::Read { open, block }, |k, _| k.read(handle, u64::from(block) * 8, 8), told).map(drop)
+    }
+
+    fn size(&self, node: u64, by: Option<(Handle, u64)>) -> Result<Option<u64>, Hung> {
+        let told = |&(len, links): &(u64, u32)| {
+            assert_eq!(len % 8, 0, "a length of {len} bytes, of files written by eight");
+            Outcome::Size { blocks: len / 8, links }
+        };
+        let (_, seen) = self.call(|_| Op::Size { open: by.map(|b| b.1), node }, |k, _| k.stat(node, by.map(|b| b.0)), told)?;
+        Ok(seen.ok().map(|s| s.0 / 8))
+    }
+
+    fn list(&self, n: u8) -> Result<(), Hung> {
+        let at = self.folder(usize::from(n))?;
+        let told = |names: &Vec<String>| Outcome::Names((0..NAMES).filter(|m| names.contains(&named(*m))).fold(0, |b, m| b | 1 << m));
+        self.call(|_| Op::List { folder: n }, |k, _| k.list(at), told).map(drop)
+    }
+
+    fn file(&self, node: u64) -> Arc<Mutex<()>> {
+        Arc::clone(self.locks.files.lock().expect("no panic").entry(node).or_default())
+    }
+
+    /// False: there was nothing to act on.
+    fn act(&mut self, act: Act) -> Result<bool, Hung> {
+        let at = |fd: u8| self.fds[usize::from(fd)];
+        let locks = Arc::clone(&self.locks);
+        let alone = |n: usize| locks.folders[n].write().expect("no panic");
+        let shared = |n: usize| locks.folders[n].read().expect("no panic");
+        match act {
+            Act::Open { fd, name, create, exclusive, append } => {
+                if at(fd).is_some() {
+                    return Ok(false);
+                }
+                let (reading, writing) = if create { (None, Some(alone(folder(name)))) } else { (Some(shared(folder(name))), None) };
+                let parent = self.folder(folder(name))?;
+                let made = match self.lookup(parent, name)? {
+                    Some(_) if create && exclusive => None,
+                    Some(node) => {
+                        drop((reading, writing));
+                        self.open_node(node, append)?
+                    }
+                    None if create => {
+                        let flags = if append { libc::O_APPEND } else { 0 } | if exclusive { libc::O_EXCL } else { 0 };
+                        let (id, made) =
+                            self.call(|_| Op::Create { name, exclusive, append }, |k, _| k.create(parent, &named(name), flags), |h| Outcome::Node(h.node))?;
+                        made.ok().map(|h| (h, id))
+                    }
+                    None => None,
+                };
+                self.fds[usize::from(fd)] = made;
+            }
+            Act::Close { fd } => {
+                let Some(open) = self.fds[usize::from(fd)].take() else { return Ok(false) };
+                self.close(open)?;
+            }
+            Act::Write { fd, block } => {
+                let Some((handle, open)) = at(fd) else { return Ok(false) };
+                let file = self.file(handle.node);
+                let _held = file.lock().expect("no panic");
+                // For an append the kernel says where it believes the end is, so it asks.
+                let from = if handle.appends() { self.kernel.stat(handle.node, Some(handle)).map_or(0, |s| s.0) } else { u64::from(block) * 8 };
+                let told = |n: &u32| if *n == 8 { Outcome::Ok } else { panic!("{n} of 8 bytes written") };
+                self.call(|tag| Op::Write { open, block, tag }, |k, tag| k.write(handle, from, &tag.to_ne_bytes()), told)?;
+            }
+            Act::Read { fd, block } => {
+                let Some(open) = at(fd) else { return Ok(false) };
+                self.read(open, block)?;
+            }
+            Act::Fsync { fd } => {
+                let Some((handle, open)) = at(fd) else { return Ok(false) };
+                self.call(|_| Op::Fsync { open }, |k, _| k.fsync(handle), |()| Outcome::Ok)?;
+            }
+            Act::Size { fd } => {
+                let Some(open) = at(fd) else { return Ok(false) };
+                self.size(open.0.node, Some(open))?;
+            }
+            Act::Resize { fd, blocks } => {
+                let Some((handle, open)) = at(fd) else { return Ok(false) };
+                let file = self.file(handle.node);
+                let _held = file.lock().expect("no panic");
+                self.call(|_| Op::Resize { open, blocks }, |k, _| k.resize(handle, u64::from(blocks) * 8), |()| Outcome::Ok)?;
+            }
+            Act::Lock { fd, from, to, exclusive, wait } => {
+                let Some((handle, open)) = at(fd) else { return Ok(false) };
+                let wait = wait && !self.holds;
+                let ask = |k: &Kernel, _| k.lock(handle, u64::from(self.number) + 1, bytes(from, to), u32::from(exclusive), wait);
+                let (_, had) = self.call(|_| Op::Lock { open, from, to, exclusive, wait }, ask, |()| Outcome::Ok)?;
+                self.holds |= had.is_ok();
+            }
+            Act::Unlock { fd, from, to } => {
+                let Some((handle, open)) = at(fd) else { return Ok(false) };
+                let ask = |k: &Kernel, _| k.lock(handle, u64::from(self.number) + 1, bytes(from, to), 2, false);
+                self.call(|_| Op::Unlock { open, from, to }, ask, |()| Outcome::Ok)?;
+            }
+            Act::Stat { name } => {
+                let held = shared(folder(name));
+                let parent = self.folder(folder(name))?;
+                let node = self.lookup(parent, name)?;
+                drop(held);
+                if let Some(node) = node {
+                    self.size(node, None)?;
+                }
+            }
+            Act::Unlink { name } => {
+                let _held = alone(folder(name));
+                let parent = self.folder(folder(name))?;
+                if self.lookup(parent, name)?.is_some() {
+                    self.call(|_| Op::Unlink { name }, |k, _| k.unlink(parent, &named(name)), |()| Outcome::Ok)?;
+                }
+            }
+            Act::Rename { name, to } => {
+                let (a, b) = (folder(name), folder(to));
+                let _held = (alone(a.min(b)), (a != b).then(|| alone(a.max(b))));
+                let (parent, other) = (self.folder(a)?, self.folder(b)?);
+                let (from, over) = (self.lookup(parent, name)?, self.lookup(other, to)?);
+                // Two names of one file: Linux does nothing.
+                if from.is_some() && from != over {
+                    self.call(|_| Op::Rename { name, to }, |k, _| k.rename(parent, &named(name), other, &named(to)), |()| Outcome::Ok)?;
+                }
+            }
+            Act::Link { name, to } => {
+                let held = shared(folder(name));
+                let parent = self.folder(folder(name))?;
+                let node = self.lookup(parent, name)?;
+                drop(held);
+                let Some(node) = node else { return Ok(true) };
+                let _held = alone(folder(to));
+                let other = self.folder(folder(to))?;
+                if self.lookup(other, to)?.is_none() {
+                    self.call(|_| Op::Link { node, name: to }, |k, _| k.link(node, other, &named(to)), |()| Outcome::Ok)?;
+                }
+            }
+            Act::List { folder } => self.list(folder)?,
+        }
+        Ok(true)
+    }
+
+    fn perform(mut self, acts: Vec<(Instant, Act)>) -> Result<(), Hung> {
+        for (at, act) in acts {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            if !self.act(act)? {
+                let act = format!("{act:?}").split(' ').next().unwrap_or_default().to_string();
+                self.history.tell(Event::Skipped { program: self.number, act });
+            }
+        }
+        self.fds.iter().flatten().try_for_each(|open| self.close(*open))
+    }
+
+    /// Look at everything there is.
+    fn look(&self) -> Result<(), Hung> {
+        for name in 0..FOLDERS * NAMES {
+            let parent = self.folder(folder(name))?;
+            let Some(node) = self.lookup(parent, name)? else { continue };
+            let Some(open) = self.open_node(node, false)? else { continue };
+            let blocks = self.size(node, Some(open))?.unwrap_or(0);
+            // One past the end.
+            (0..=blocks.min(MOST)).try_for_each(|b| self.read(open, b as u8))?;
+            self.close(open)?;
+        }
+        (0..FOLDERS).try_for_each(|n| self.list(n))
+    }
+}
+
+/// The bytes of the blocks `from..to`, the last included; to the end of any file if `to` is past [`BLOCKS`].
+fn bytes(from: u8, to: u8) -> (u64, u64) {
+    (u64::from(from) * 8, if to > BLOCKS { i64::MAX as u64 } else { u64::from(to) * 8 - 1 })
+}
+
+enum Turn {
+    KillClient(usize),
+    StartClient(usize),
+    KillServer,
+    StartServer,
+    Break(usize, LinkState),
+    Heal(usize),
+}
+
+fn turns(plan: &Plan<What>) -> Vec<(u32, Turn)> {
+    let mut turns = Vec::new();
+    for s in &plan.steps {
+        let at = s.at_ms;
+        match s.what {
+            What::KillClient { machine, down_ms } => turns.extend([(at, Turn::KillClient(machine.into())), (at + down_ms, Turn::StartClient(machine.into()))]),
+            What::KillServer { down_ms } => turns.extend([(at, Turn::KillServer), (at + down_ms, Turn::StartServer)]),
+            What::Link { machine, state, ms } => turns.extend([(at, Turn::Break(machine.into(), state)), (at + ms, Turn::Heal(machine.into()))]),
+            What::Act { .. } => {}
+        }
+    }
+    turns.sort_by_key(|t| t.0);
+    turns
+}
+
+fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> Result<(), String> {
     let root = PathBuf::from("volume");
     server::fresh_volume(&root).map_err(|e| format!("the volume: {e}"))?;
     machine(&root)?;
-    let _server = start(server.into_iter().next().ok_or("no image")?, 0, LEASE_S);
+    // No program's write waits in a cache here: this kernel has none.
+    simos::machine_file("/proc/sys/vm/stat_refresh", String::new());
+    simos::machine_file("/proc/meminfo", "WritebackTmp:          0 kB\n".to_string());
+    let (mut servers, mut clients) = (servers.into_iter(), clients.into_iter());
+    let mut server_starts = 0;
+    let mut server = Some(start(servers.next().ok_or("no image")?, 0, plan.lease_s));
     server::wait_until_serving(PORT)?;
-    let (kernel, device) = Kernel::new("fuse.sock").map_err(|e| format!("the device: {e}"))?;
-    // SAFETY: the device is open.
-    let memory = unsafe { clients[0].0(device.as_raw_fd()) };
-    if memory < 0 {
-        return Err("no mount".into());
+    let links: Vec<Link> = (0..MACHINES).map(|_| Link::default()).collect();
+    let mut machines = Vec::new();
+    for (n, link) in (0..MACHINES).zip(&links) {
+        link.serve(LINKS + u16::from(n), PORT).map_err(|e| format!("a link: {e}"))?;
+        let image = clients.next().ok_or("no image")?;
+        let mut machine = Machine::new(n, &image)?;
+        machine.serve(image);
+        machines.push(machine);
     }
-    let mount = Mount { device, memory };
-    mount.serve(&clients[0], CLIENT);
-    let ok = |what: &str, e: i32| format!("BROKEN: {what} failed with {e}");
-    let file = kernel.create(ROOT, "a").map_err(|e| ok("create", e))?;
-    let value = |n: u8| vec![n; 4096];
-    let writer = std::sync::Arc::clone(&kernel);
-    let written = std::thread::spawn(move || (0..8_u8).try_for_each(|n| writer.write(file, u64::from(n) * 4096, &value(n + 1)).map(drop)));
-    if seed != 0 {
-        std::thread::sleep(Duration::from_micros(seed * 7919 % 20_000));
-        simos::kill(simos::Proc(CLIENT));
-        eprintln!("REACHED: killed with {} unanswered, {}", kernel.unanswered(), if written.is_finished() { "all written" } else { "still writing" });
-        std::thread::sleep(Duration::from_millis(5));
-        mount.serve(&clients[1], CLIENT + 1);
+    for n in 0..FOLDERS {
+        machines[0].kernel.mkdir(ROOT, &format!("d{n}")).map_err(|e| format!("a folder: {e}"))?;
     }
-    written.join().map_err(|_| "the writer panicked")?.map_err(|e| ok("write", e))?;
-    kernel.fsync(file).map_err(|e| ok("fsync", e))?;
-    kernel.close(file).map_err(|e| ok("close", e))?;
-    let node = kernel.lookup(ROOT, "a").map_err(|e| ok("lookup", e))?;
-    let again = kernel.open(node).map_err(|e| ok("open", e))?;
-    for n in 0..8_u8 {
-        let read = kernel.read(again, u64::from(n) * 4096, 4096).map_err(|e| ok("read", e))?;
-        if read != value(n + 1) {
-            return Err(format!("BROKEN: block {n} holds {:?} of {} bytes", read.first(), read.len()));
+
+    let history = History::new();
+    let begun = Instant::now();
+    let at = |ms: u32| begun + Duration::from_millis(u64::from(ms));
+    let programs: Vec<_> = (0..PROGRAMS)
+        .map(|n| {
+            let acts: Vec<_> = plan
+                .steps
+                .iter()
+                .filter_map(|s| match s.what {
+                    What::Act { program, act } if program == n => Some((at(s.at_ms), act)),
+                    _ => None,
+                })
+                .collect();
+            let program = Program::new(n, &machines[usize::from(n % MACHINES)], &history);
+            std::thread::spawn(move || program.perform(acts))
+        })
+        .collect();
+    for (ms, turn) in turns(plan) {
+        std::thread::sleep(at(ms).saturating_duration_since(Instant::now()));
+        let at_us = history.now();
+        match turn {
+            Turn::KillClient(n) => {
+                let machine = &mut machines[n];
+                if std::mem::take(&mut machine.runs) {
+                    history.tell(Event::ClientKilled { machine: n as u8, waiting: machine.kernel.unanswered() as u32, at_us });
+                    simos::kill(machine.proc());
+                }
+            }
+            Turn::StartClient(n) => {
+                if !machines[n].runs {
+                    history.tell(Event::ClientStarted { machine: n as u8, at_us });
+                    machines[n].serve(clients.next().ok_or("no image left")?);
+                }
+            }
+            Turn::KillServer => {
+                if server.take().is_some() {
+                    history.tell(Event::ServerKilled { at_us });
+                    simos::kill(simos::Proc(1000 + server_starts));
+                }
+            }
+            Turn::StartServer => {
+                if server.is_none() {
+                    server_starts += 1;
+                    history.tell(Event::ServerStarted { at_us });
+                    server = Some(start(servers.next().ok_or("no image left")?, server_starts, plan.lease_s));
+                }
+            }
+            Turn::Break(n, state) => {
+                history.tell(Event::Link { machine: n as u8, state, at_us });
+                match state {
+                    LinkState::Healthy => links[n].heal(),
+                    LinkState::Cut => links[n].cut(),
+                    LinkState::Silent => links[n].silence(),
+                    LinkState::LoseReplies => links[n].lose_replies(),
+                }
+            }
+            Turn::Heal(n) => {
+                history.tell(Event::Link { machine: n as u8, state: LinkState::Healthy, at_us });
+                links[n].heal();
+            }
         }
     }
-    kernel.close(again).map_err(|e| ok("close", e))
+    links.iter().for_each(Link::heal);
+    let mut hung = false;
+    for program in programs {
+        hung |= program.join().map_err(|_| "a program panicked")?.is_err();
+    }
+    if !hung {
+        history.tell(Event::Looking { at_us: history.now() });
+        hung = machines.iter().any(|m| Program::new(PROGRAMS + m.number, m, &history).look().is_err());
+    }
+    if !hung {
+        history.tell(Event::Over { at_us: history.now() });
+    }
+    Ok(())
 }
 
-pub(crate) fn play(lib: &Path, client: &Path, seed: u64) -> ! {
-    let server = server::load(lib, 1).expect("the server");
-    let clients: Vec<_> = (0..2).map(|n| load(client, n).expect("the client")).collect();
-    let (told, report) = simos::run(crate::schedule(seed), move || tell(server, &clients, seed));
+pub(crate) fn play(server: &Path, client: &Path, plan: Plan<What>) -> ! {
+    let deaths = |dies: fn(&What) -> bool| plan.steps.iter().filter(|s| dies(&s.what)).count();
+    let servers = server::load(server, 1 + deaths(|w| matches!(w, What::KillServer { .. }))).expect("the server");
+    let clients = usize::from(MACHINES) + deaths(|w| matches!(w, What::KillClient { .. }));
+    let clients: Vec<_> = (0..clients).map(|n| load(client, n).expect("the client")).collect();
+    let config = crate::schedule(plan.seed);
+    let (told, report) = simos::run(config, move || tell(&plan, servers, clients));
     crate::end(told, report.fingerprint)
 }

@@ -73,7 +73,7 @@ impl Compound {
         // An empty tag, minor version 1.
         head.words(&[0, 1, ops.count + 1, OpCode::Sequence.wire()]);
         head.0.extend_from_slice(&ticket.session.0);
-        let cache = u32::from(class == Class::Once);
+        let cache = u32::from(class.kept());
         head.words(&[ticket.sequence, ticket.slot, highest, cache]);
         let mut bytes = ops.bytes.0;
         for (to, from) in bytes.iter_mut().zip(head.0) {

@@ -1,0 +1,123 @@
+//! The situations a sweep should reach. One it never reaches is a hole in the stories.
+
+use super::{Event, MACHINES, Op, Outcome};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const SITUATIONS: [&str; 20] = [
+    "client killed with a write unanswered",
+    "client killed with a create unanswered",
+    "client killed with a rename or link or unlink unanswered",
+    "client killed with an append unanswered",
+    "client killed with a lock unanswered",
+    "client killed while a lock is held",
+    "client killed while a program waits for a lock",
+    "client killed while a file without a name is open",
+    "server killed with a call unanswered",
+    "link broken with a call unanswered",
+    "a lock refused",
+    "a lock waited for, held on the other machine",
+    "a file read on a machine that did not write it",
+    "a file removed on one machine and open on the other",
+    "a file renamed",
+    "a file with two names",
+    "calls of both machines at once",
+    "two creates of one name at once",
+    "two appends at once",
+    "an exclusive create refused",
+];
+
+pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
+    let mut found = BTreeSet::new();
+    let mut out: BTreeMap<u8, (Op, u64)> = BTreeMap::new();
+    let mut opens: BTreeMap<u64, u8> = BTreeMap::new();
+    let mut appends: BTreeSet<u64> = BTreeSet::new();
+    let mut locks: BTreeSet<u64> = BTreeSet::new();
+    let mut wrote: BTreeMap<u64, u8> = BTreeMap::new();
+    let mut unnamed = false;
+    let append = |appends: &BTreeSet<u64>, op: &Op| matches!(op, Op::Write { open, .. } if appends.contains(open));
+    for event in history {
+        match event {
+            Event::Looking { .. } => break,
+            Event::Asked { program, op, id, .. } => {
+                for (other, (theirs, _)) in &out {
+                    if other % MACHINES != program % MACHINES {
+                        found.insert("calls of both machines at once");
+                    }
+                    match (op, theirs) {
+                        (Op::Create { name: a, .. }, Op::Create { name: b, .. }) if a == b => drop(found.insert("two creates of one name at once")),
+                        _ if append(&appends, op) && append(&appends, theirs) => drop(found.insert("two appends at once")),
+                        _ => {}
+                    }
+                }
+                match op {
+                    Op::Open { append: true, .. } | Op::Create { append: true, .. } => drop(appends.insert(*id)),
+                    Op::Write { tag, .. } => drop(wrote.insert(*tag, program % MACHINES)),
+                    _ => {}
+                }
+                out.insert(*program, (*op, *id));
+            }
+            Event::Answered { program, id, outcome, .. } => {
+                let Some((op, _)) = out.remove(program) else { continue };
+                match (op, outcome) {
+                    (Op::Open { .. }, Outcome::Ok) | (Op::Create { .. }, Outcome::Node(_)) => drop(opens.insert(*id, *program)),
+                    (Op::Create { exclusive: true, .. }, Outcome::Errno(_)) => drop(found.insert("an exclusive create refused")),
+                    (Op::Close { open }, _) => drop(opens.remove(&open)),
+                    (Op::Flush { open } | Op::Unlock { open, .. }, _) => drop(locks.remove(&open)),
+                    (Op::Lock { open, .. }, Outcome::Ok) => drop(locks.insert(open)),
+                    (Op::Lock { .. }, _) => drop(found.insert("a lock refused")),
+                    (Op::Read { .. }, Outcome::Value(tag)) if wrote.get(tag).is_some_and(|m| *m != program % MACHINES) => {
+                        found.insert("a file read on a machine that did not write it");
+                    }
+                    (Op::Size { open, .. }, Outcome::Size { links, .. }) => {
+                        if *links == 0 && open.is_some() {
+                            unnamed = true;
+                        }
+                        if *links > 1 {
+                            found.insert("a file with two names");
+                        }
+                    }
+                    (Op::Unlink { .. }, Outcome::Ok) => {
+                        unnamed = !opens.is_empty();
+                        if opens.values().any(|p| p % MACHINES != program % MACHINES) {
+                            found.insert("a file removed on one machine and open on the other");
+                        }
+                    }
+                    (Op::Rename { .. }, Outcome::Ok) => drop(found.insert("a file renamed")),
+                    _ => {}
+                }
+            }
+            Event::ClientKilled { machine, .. } => {
+                for (op, _) in out.iter().filter(|(p, _)| *p % MACHINES == *machine).map(|o| o.1) {
+                    match op {
+                        op if append(&appends, op) => drop(found.insert("client killed with an append unanswered")),
+                        Op::Write { .. } => drop(found.insert("client killed with a write unanswered")),
+                        Op::Create { .. } => drop(found.insert("client killed with a create unanswered")),
+                        Op::Rename { .. } | Op::Link { .. } | Op::Unlink { .. } => {
+                            found.insert("client killed with a rename or link or unlink unanswered");
+                        }
+                        Op::Lock { wait, .. } => {
+                            found.insert(if *wait { "client killed while a program waits for a lock" } else { "client killed with a lock unanswered" });
+                        }
+                        _ => {}
+                    }
+                }
+                if locks.iter().any(|o| opens.get(o).is_some_and(|p| p % MACHINES == *machine)) {
+                    found.insert("client killed while a lock is held");
+                }
+                if unnamed && opens.values().any(|p| p % MACHINES == *machine) {
+                    found.insert("client killed while a file without a name is open");
+                }
+            }
+            Event::ServerKilled { .. } if !out.is_empty() => drop(found.insert("server killed with a call unanswered")),
+            Event::Link { machine, .. } if out.keys().any(|p| p % MACHINES == *machine) => {
+                found.insert("link broken with a call unanswered");
+            }
+            _ => {}
+        }
+        let held = |p: u8| locks.iter().any(|o| opens.get(o).is_some_and(|q| q % MACHINES != p % MACHINES));
+        if out.iter().any(|(p, (op, _))| matches!(op, Op::Lock { wait: true, .. }) && held(*p)) {
+            found.insert("a lock waited for, held on the other machine");
+        }
+    }
+    found
+}

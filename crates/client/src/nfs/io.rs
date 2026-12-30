@@ -252,7 +252,7 @@ impl Client {
                     break;
                 };
                 let ops = write_ops(&open, part)?;
-                let class = Class::Repeatable;
+                let class = Class::Write;
                 let pending = self.start(slot, session, ops, &open.cred, class, None)?;
                 if let Some(part) = parts.pop_front() {
                     out.push_back((part, pending));

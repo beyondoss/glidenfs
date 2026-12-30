@@ -11,19 +11,19 @@ pub const BLOCKS: u8 = 3;
 pub const NAMES: u8 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Plan {
+pub struct Plan<W = What> {
     /// Seeds the schedule, the network's delays and everything the server draws.
     pub seed: u64,
     /// The server's lease and grace period.
     pub lease_s: u32,
-    pub steps: Vec<Step>,
+    pub steps: Vec<Step<W>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Step {
+pub struct Step<W = What> {
     /// Not before this long after the story began.
     pub at_ms: u32,
-    pub what: What,
+    pub what: W,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

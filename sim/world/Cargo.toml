@@ -11,8 +11,9 @@ description = "One story: the real server in simos, clients speaking NFS to it"
 # The wire client of the repo's tests names `serve_until`.
 glidenfs = { path = "../../crates/glidenfs", features = ["fixture"] }
 libc = "0.2"
+serde = "1"
 serde_json = "1"
 sim-link = { path = "../link" }
 sim-story = { path = "../story" }
 rustix = { version = "1", features = ["use-libc", "net", "fs"] }
-simos = { git = "https://github.com/beyondoss/glidefs", rev = "dc1647f89a3cbc560d02382334b9eb6ece8163cf" }
+simos = { git = "https://github.com/beyondoss/glidefs", rev = "5b465f08406451b58fb6a073fe0c03a74b02bb49" }

@@ -53,6 +53,15 @@ impl Owners {
         self.unanswered.remove(&unique);
     }
 
+    /// Whether no call had `id` in hand for `unique`; none takes it up now.
+    pub(super) fn forget(&mut self, unique: Unique, id: OpenId) -> bool {
+        let idle = self.unanswered.get(&unique) == Some(&id);
+        if idle {
+            self.unanswered.remove(&unique);
+        }
+        idle
+    }
+
     /// Those recorded by an earlier process.
     pub(super) fn of(opens: &[Opened]) -> Self {
         Self {
@@ -481,7 +490,8 @@ impl Client {
     }
 
     /// OPEN with CLAIM_PREVIOUS, then each lock with the reclaim flag: `open`
-    /// gets the new instance's stateids.
+    /// gets the new instance's stateids. An owner that holds nothing now has no
+    /// stateid there: it is left out, and its next LOCK is its first.
     pub(super) fn reclaim_open(&self, session: Session, open: &mut Opened) -> Result<()> {
         let answer = self.on_new_session(session, &open.cred, Class::Once, || {
             open_ops(
@@ -494,6 +504,7 @@ impl Client {
         })?;
         let given = opened(&mut answer.results())?.0;
         open.state = OpenState::Open(given);
+        open.locks.retain(|owner| !owner.held.is_empty());
         for owner in &mut open.locks {
             let mut stateid = None;
             for range in &owner.held {
@@ -562,11 +573,13 @@ impl Request<'_> {
             }
         };
         // The record is there since before OPEN was sent: this replaces it.
-        client.store.change_open(id, &mut |open| {
+        let recorded = client.store.change_open(id, &mut |open| {
             open.handle.clone_from(&node.handle);
             open.state = OpenState::Open(stateid);
         })?;
-        Ok((id, node))
+        recorded.then_some((id, node)).ok_or(Error::Protocol(
+            "an open's record went while it was asked for",
+        ))
     }
 
     /// Close an open, after unlocking what it holds. One that is gone already

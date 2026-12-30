@@ -31,6 +31,21 @@ const UNREAD: Duration = Duration::from_secs(1);
 /// The longest reply kept for a retry.
 const CACHED: u32 = 2048;
 
+/// Whether the server that was being told of this client is no longer there:
+/// the client or the session it gave means nothing to the one that answers.
+fn went_away(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Status {
+            op: OpCode::CreateSession,
+            status: STALE_CLIENT,
+        } | Error::Status {
+            op: OpCode::Sequence,
+            status: BAD_SESSION,
+        }
+    )
+}
+
 /// One operation in a COMPOUND of its own, without SEQUENCE, resent over a new
 /// connection until it is answered.
 fn bare<T>(
@@ -152,15 +167,39 @@ impl Client {
     /// EXCHANGE_ID and CREATE_SESSION. A client the server does not know, or
     /// one that stopped while reclaiming, reclaims what it holds and says when
     /// it is done. `session` changes only when a new one exists, so a failure
-    /// here is tried again by the next call.
+    /// here is tried again by the next call. A server that goes away meanwhile
+    /// is no failure: it is begun again with the one that is there now.
     pub(super) fn establish(&self, session: &mut Option<Session>) -> Result<()> {
+        let mut patience = Patience::new(self.patience);
+        loop {
+            match self.establish_once(session) {
+                Err(e) if went_away(&e) && !patience.out() => {
+                    log(format_args!(
+                        "the server went away while a session was made: {e}: once more"
+                    ));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                done => return done,
+            }
+        }
+    }
+
+    fn establish_once(&self, session: &mut Option<Session>) -> Result<()> {
         // Kept requests of the old session cannot be answered any more, and
         // reclaiming needs their slots.
         self.abandon_resumed();
         let (client, sequence, confirmed) = self.exchange_id()?;
+        // CREATE_SESSION makes the server know the client. A try after one that
+        // got no further, by this process or its successor, would take that
+        // for nothing left to reclaim, and the server refuses every OPEN of a
+        // client that never says it is done: so it is written down first.
+        let unfinished = session.is_none_or(|old| old.reclaiming);
+        if !confirmed && let Some(old) = session.as_mut() {
+            old.reclaiming = true;
+            self.store.set_session(*old)?;
+        }
         let (id, slots) = self.create_session(client, sequence)?;
         self.slots.limit(slots);
-        let unfinished = session.is_some_and(|old| old.reclaiming);
         let mut made = Session {
             client,
             id,
@@ -281,7 +320,12 @@ impl Client {
                 Finished::Later(Later::Rebuild) => backoff.put_off(),
                 Finished::Again if backoff.wait() => {}
                 Finished::Again | Finished::Later(_) => return Err(Error::Later),
-                Finished::Gone { .. } => return Err(Error::Unreachable(None)),
+                Finished::Gone { .. } => {
+                    return Err(Error::Status {
+                        op: OpCode::Sequence,
+                        status: BAD_SESSION,
+                    });
+                }
             }
         }
     }
@@ -293,9 +337,13 @@ impl Client {
             // The server never had it, or has it no more already.
             OpenState::Lost | OpenState::Reopen | OpenState::Local { .. } => return Ok(()),
             // Its OPEN was never answered, and the server that had it is gone.
+            // One that a call of this process has in hand is that call's to
+            // drop: it may send the OPEN again.
             OpenState::Pending => {
-                log(format_args!("open {}: dropped unanswered", open.id.0));
-                self.store.drop_open(open.id);
+                if lock(&self.owners).forget(open.unique, open.id) {
+                    log(format_args!("open {}: dropped unanswered", open.id.0));
+                    self.store.drop_open(open.id);
+                }
                 return Ok(());
             }
             OpenState::Open(_) => {}
@@ -304,12 +352,14 @@ impl Client {
             Ok(()) => {
                 self.store.change_open(open.id, &mut |now| {
                     now.state = open.state;
-                    for owner in &mut now.locks {
+                    now.locks.retain_mut(|owner| {
                         let new = open.locks.iter().find(|l| l.owner == owner.owner);
                         owner.state = new.map_or(owner.state, |new| new.state);
-                    }
+                        new.is_some() || !owner.held.is_empty()
+                    });
                 })?;
             }
+            Err(e) if went_away(&e) => return Err(e),
             Err(e @ Error::Status { op, status }) => {
                 let locked = open.locks.iter().any(|owner| !owner.held.is_empty());
                 // A lock that would not come back is a loss, whatever it said.

@@ -2993,7 +2993,11 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
 
 * **What a reply means** is decided by `decide::next` and `may_repeat`, which
   do no I/O. A failed connection sends the same bytes again under the same slot
-  and sequence, so the server's reply cache makes the request run once.
+  and sequence, so the server's reply cache makes the request run once. The
+  server is asked to keep the reply of all but a READ or other question: a
+  WRITE run twice would undo what another client wrote or cut off in between.
+  A process that dies with a request the server never got leaves its slot a
+  sequence ahead: the next one steps back until the server takes it.
 * **What must outlive a connection** (session, slot sequences, opens and locks)
   lives behind the caller's `Store`, and an open is changed only in one step
   (`change_open`). The client keeps no written data: every WRITE is stable.
@@ -3012,6 +3016,10 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   whatever an earlier one left at the server. With one verifier for a whole
   boot, one mount that died without its goodbye kept its session for good, and
   every later unmount was refused NFS4ERR_CLIENTID_BUSY.
+* **An exclusive create** is told apart from its own retry by a verifier made of
+  that name, the mount's verifier and the program's request
+  (`Request::exclusive`). The request alone will not do: kernels number them
+  alike, and two machines would both be told they made the file.
 * **The lease** is renewed from the pool, a SEQUENCE thrice in a lease,
   while the mount holds an open or a lock (`Client::keep_lease`): no call of a
   program carries it on an idle mount, and a courtesy client loses all of them
@@ -3024,8 +3032,20 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   oldest and newest second its file system holds, and a time set outside them
   is the nearer of the two there, as it will be once given back.
 * **A server restart** gets a new session, and the opens and locks are
-  reclaimed in grace. A request that may have run on the old server and is not
-  harmless to repeat answers `Indeterminate`.
+  reclaimed in grace. A lock owner that holds nothing is forgotten, as the new
+  server has no stateid of it. A server that goes away while the session is made
+  or the opens reclaimed is begun again with, and that a reclaim is unfinished
+  is written down before the server is told of the client, since a successor
+  would otherwise never say RECLAIM_COMPLETE and every OPEN would be refused.
+* **What a program may see of a death.** A call that changes something and must
+  not run twice, out when the server died or sent before the client could know
+  that it had, may answer EIO and have been done or not. So may an append whose
+  client process died. A file with no name left does not survive a server's
+  crash: calls on it answer EIO or ESTALE. Lookups, reads, plain writes, fsyncs
+  and listings are made again and never fail for it. A plain write that was out
+  as the server died is made again on the new one, after what others did
+  meanwhile. The simulator's mount stories hold the client to this
+  (`sim/story/src/mount/check.rs`).
 * **A reclaim the server refuses** (NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT: a
   conflict ended the client, or this machine is a copy under a new name,
   counted in `Counts::copies`) costs the locks and not the other opens

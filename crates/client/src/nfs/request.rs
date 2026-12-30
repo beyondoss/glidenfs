@@ -12,7 +12,7 @@
 //! again. Where the request cannot be made again, a call of it having run, the
 //! wait is here, and the folders held for it are let go first.
 use super::{
-    Class, Client, Cred, Error, Node, OpenState, Opened, Result, Unique, Waiter,
+    Class, Client, Cred, Error, How, OpenState, Opened, Result, Unique, Waiter,
     compound::Ops,
     counted,
     open::{close_ops, opened},
@@ -65,23 +65,17 @@ impl<'a> Request<'a> {
         }
     }
 
-    /// LOOKUP of what a call of this request made, waited for here: going back
-    /// would make it again.
-    pub fn lookup_made(&mut self, cred: &Cred, folder: &[u8], name: &[u8]) -> Result<Node> {
-        let mut backoff = Backoff::new(self.client.patience);
-        let (began, mut told) = (Instant::now(), false);
-        loop {
-            match self.client.lookup(cred, folder, name) {
-                Err(Error::Later) => {
-                    if let Some(waiter) = &self.waiter {
-                        self.client.put_off_for(waiter, began.elapsed(), &mut told);
-                    }
-                    (self.let_go)();
-                    backoff.put_off();
-                }
-                done => return done,
-            }
-        }
+    /// To make a file that must not be there yet. The server knows a call made
+    /// again by its verifier, so no other client's may be the same: the
+    /// kernel numbers the requests of every mount alike, and those of a copy
+    /// go on from the original's.
+    #[must_use]
+    pub fn exclusive(&self, mode: u32) -> How {
+        let client = self.client;
+        let mut name = lock(&client.owner).clone();
+        name.extend_from_slice(&client.verifier.to_be_bytes());
+        name.extend_from_slice(&self.unique.0.to_be_bytes());
+        How::Exclusive(mode, crate::hash64(&name).to_be_bytes())
     }
 
     /// Make one call that must not run twice, or finish the one already made

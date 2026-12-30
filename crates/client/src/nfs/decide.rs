@@ -10,11 +10,27 @@ use glidenfs_wire::{
 /// Whether running a request twice is harmless.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
-    /// Reading, or writing the same bytes to the same place.
+    /// Reading.
     Repeatable,
+    /// Writing the same bytes to the same place: harmless alone, but a second
+    /// run would undo what another client did after the first. The server is
+    /// asked to keep the reply, and it runs again only once that is lost.
+    Write,
     /// A second run would answer or do something else: create, remove,
     /// rename, link, open, lock.
     Once,
+}
+
+impl Class {
+    /// Whether it may run twice when nothing else will do.
+    pub(super) fn repeatable(self) -> bool {
+        self != Self::Once
+    }
+
+    /// Whether the server is to keep the reply.
+    pub(super) fn kept(self) -> bool {
+        self != Self::Repeatable
+    }
 }
 
 /// What came back from one transmission.
@@ -28,13 +44,17 @@ pub(super) enum Seen {
     Ran(Status),
 }
 
+/// How far a slot is taken back: more processes than ever die in a row while
+/// the server cannot be reached.
+const FURTHEST: u16 = 4096;
+
 /// How a request's sequence relates to the one it was first sent under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     /// Unchanged.
     AsSent,
-    /// One less: the server said MISORDERED.
-    Back,
+    /// This many less: the server said MISORDERED each time.
+    Back(u16),
     /// One more again: another request ran under the earlier one.
     Forward,
 }
@@ -67,7 +87,7 @@ pub(super) enum Next {
 pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
     // It ran, and its reply was not kept.
     let uncached = match class {
-        Class::Repeatable => Next::Again,
+        Class::Repeatable | Class::Write => Next::Again,
         Class::Once => Next::Unknown,
     };
     match seen {
@@ -75,12 +95,13 @@ pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
         // Every error RFC 8881 §15.2 lists for SEQUENCE (§18.46.3).
         Seen::Refused(status) => match status {
             DELAY => Next::ResendLater,
-            // Only once: a request that never arrived leaves the server one
-            // behind, not two.
-            MISORDERED if step == Step::AsSent => Next::StepBack,
+            // Each process that died with a request that never arrived left the
+            // server one more behind. Going back comes to the one it expects
+            // before any that it has run.
+            MISORDERED if step != Step::Forward && step != Step::Back(FURTHEST) => Next::StepBack,
             // What ran under the sequence stepped back to was not this
             // request: it was still on its way when this one was refused.
-            FALSE_RETRY if step == Step::Back => Next::StepForward,
+            FALSE_RETRY if matches!(step, Step::Back(_)) => Next::StepForward,
             // A new connection is associated with the session by its first
             // request (§2.10.3.1: the client asks for SP4_NONE).
             CONN_NOT_BOUND_TO_SESSION => Next::Reconnect,
@@ -105,7 +126,7 @@ pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
 /// earlier transmission got no answer, so the server that is gone may have
 /// run it.
 pub(super) fn may_repeat(class: Class, unanswered: bool) -> bool {
-    class == Class::Repeatable || !unanswered
+    class.repeatable() || !unanswered
 }
 
 #[cfg(test)]
@@ -156,12 +177,13 @@ mod tests {
             let next = next(seen, class, Step::AsSent);
             assert_eq!(next, expected, "{seen:?} {class:?}");
         }
-        // One step back, and only after it does FALSE_RETRY say that another
-        // request ran under the sequence.
+        // Only after a step back does FALSE_RETRY say that another request ran
+        // under the sequence.
         for (refused, step, expected) in [
-            (MISORDERED, Step::Back, Next::Finish),
+            (MISORDERED, Step::Back(1), Next::StepBack),
+            (MISORDERED, Step::Back(FURTHEST), Next::Finish),
             (MISORDERED, Step::Forward, Next::Finish),
-            (FALSE_RETRY, Step::Back, Next::StepForward),
+            (FALSE_RETRY, Step::Back(1), Next::StepForward),
             (FALSE_RETRY, Step::Forward, Next::Finish),
         ] {
             assert_eq!(next(Seen::Refused(refused), Once, step), expected);

@@ -25,7 +25,7 @@ pub struct Violation {
 /// NFS4ERR_STALE.
 const STALE: u32 = 70;
 
-fn broke(rule: &str, kind: &str, text: String) -> Violation {
+pub(crate) fn broke(rule: &str, kind: &str, text: String) -> Violation {
     Violation { rule: rule.into(), kind: kind.into(), text }
 }
 
