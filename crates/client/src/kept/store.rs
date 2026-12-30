@@ -5,7 +5,8 @@ use crate::{
     log,
     nfs::{
         Access, ClientId, Cred, Kept as KeptRequest, KeptRef, Limits, LockOwner, LockState, Locks,
-        OpenId, OpenState, Opened, Range, Session, SessionId, Stateid, Store, Unique, Unkept,
+        OpenId, OpenState, Opened, Range, Reclaim, Session, SessionId, Stateid, Store, Unique,
+        Unkept,
     },
     sync::lock,
 };
@@ -105,12 +106,17 @@ impl<'a> Xdr<'a> for SessionRecord {
             client,
             id,
             slots,
-            reclaiming,
+            reclaim,
             limits,
         } = self.0;
         out.quad(client.0);
         id.0.encode(out)?;
-        out.words(&[slots, u32::from(reclaiming), u32::from(limits.is_some())]);
+        let reclaim = match reclaim {
+            Reclaim::Done => 0,
+            Reclaim::Opens => 1,
+            Reclaim::Complete => 2,
+        };
+        out.words(&[slots, reclaim, u32::from(limits.is_some())]);
         if let Some(limits) = limits {
             out.quad(u64::try_from(limits.lease.as_millis()).map_err(|_| Malformed)?);
             out.words(&[limits.read, limits.write]);
@@ -121,7 +127,13 @@ impl<'a> Xdr<'a> for SessionRecord {
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
         let client = ClientId(x.quad()?);
         let id = SessionId(x.fixed()?);
-        let (slots, reclaiming) = (x.word()?, x.boolean()?);
+        let slots = x.word()?;
+        let reclaim = match x.word()? {
+            0 => Reclaim::Done,
+            1 => Reclaim::Opens,
+            2 => Reclaim::Complete,
+            _ => return Err(Malformed),
+        };
         let limits = x
             .boolean()?
             .then(|| {
@@ -136,7 +148,7 @@ impl<'a> Xdr<'a> for SessionRecord {
             client,
             id,
             slots,
-            reclaiming,
+            reclaim,
             limits,
         }))
     }

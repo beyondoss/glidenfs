@@ -106,7 +106,7 @@ fn script() -> [Step; 10] {
                 client: ClientId(1),
                 id: SessionId([1; 16]),
                 slots: 2,
-                reclaiming: false,
+                reclaim: crate::nfs::Reclaim::Done,
                 limits: None,
             })
         },
@@ -144,7 +144,7 @@ fn script() -> [Step; 10] {
                 client: ClientId(1),
                 id: SessionId([2; 16]),
                 slots: 2,
-                reclaiming: true,
+                reclaim: crate::nfs::Reclaim::Opens,
                 limits: None,
             })
         },

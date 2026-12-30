@@ -11,6 +11,9 @@ use std::collections::HashSet;
 /// and nobody can tell it whether it ran.
 const TOLD_US: u64 = 20_005;
 
+/// The deaths of its client after which a call is answered EIO.
+const GIVEN_UP: usize = 3;
+
 /// Programs, and one that looks at the end from each machine.
 const CALLERS: usize = 8;
 
@@ -26,6 +29,8 @@ struct Call {
     in_kill: bool,
     /// The client on its machine was killed while it was out.
     in_client_kill: bool,
+    /// So often that the client takes it for what kills it, and makes it no more.
+    given_up: bool,
     /// The names a call out at the same time may make or remove: whether a listing has them is not said (POSIX, `readdir`), and one of a
     /// rename may have both, on a local disk too.
     unsure: u8,
@@ -45,7 +50,7 @@ impl Call {
         let repeats =
             matches!(self.op, Op::Lookup { .. } | Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } | Op::Size { .. } | Op::List { .. });
         let append = matches!(self.op, Op::Write { open, .. } if disk.appends(open));
-        if failed && (self.in_kill && (!repeats || append) || self.in_client_kill && append) {
+        if failed && (self.in_kill && (!repeats || append) || self.in_client_kill && append || self.given_up) {
             return [with(&|_| true), with(&|d| d.done(self.program, self.id, self.op))].into_iter().flatten().collect();
         }
         // A file that had no name does not survive the server, but through a clean stop. Closing it lets go of nothing.
@@ -78,6 +83,7 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
             Event::Answered { program, id, outcome, .. } => {
                 let Some((asked_id, op, asked, down)) = waiting[usize::from(program)].take() else { continue };
                 assert_eq!(asked_id, id, "a program has one call out");
+                let deaths = client_kills.iter().filter(|(machine, k)| *machine == program % MACHINES && *k > asked).count();
                 calls[usize::from(program)].push(Call {
                     program,
                     id,
@@ -88,7 +94,8 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                     after_kill: !kills.is_empty(),
                     in_kill: down || kills.iter().any(|k| *k > asked),
                     unsure: 0,
-                    in_client_kill: client_kills.iter().any(|(machine, k)| *machine == program % MACHINES && *k > asked),
+                    in_client_kill: deaths > 0,
+                    given_up: deaths >= GIVEN_UP,
                 });
             }
             Event::ServerKilled { .. } => {

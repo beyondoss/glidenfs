@@ -29,6 +29,19 @@ pub struct LockOwner(pub u64);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Unique(pub u64);
 
+/// How far giving the opens to a server that does not know them has come. It
+/// refuses to be given any after RECLAIM_COMPLETE, so that all were given is
+/// written down before that is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reclaim {
+    /// Nothing is left to do.
+    Done,
+    /// Some are not given yet.
+    Opens,
+    /// All are given: RECLAIM_COMPLETE is left to say, or was said unheard.
+    Complete,
+}
+
 /// The session in use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -38,8 +51,8 @@ pub struct Session {
     pub id: SessionId,
     /// Slots granted.
     pub slots: u32,
-    /// The opens are not all given to the server yet.
-    pub reclaiming: bool,
+    /// What the server has yet to be given of the opens.
+    pub reclaim: Reclaim,
     /// The server's lease and transfer sizes, once read.
     pub limits: Option<Limits>,
 }

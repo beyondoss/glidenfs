@@ -1,7 +1,8 @@
 //! The session: made, renewed, and made again after the server lost it, with
 //! the opens and locks reclaimed (RFC 8881 §§8.4.2, 18.35, 18.36, 18.51).
 use super::{
-    Client, ClientId, Cred, Error, Limits, OpenState, Opened, Result, Session, SessionId, Unique,
+    Client, ClientId, Cred, Error, Limits, OpenState, Opened, Reclaim, Result, Session, SessionId,
+    Unique,
     compound::{Ops, Results},
     conn::Call,
     counted,
@@ -119,7 +120,7 @@ impl Client {
     /// The session kept, made anew if it is not this client's to use.
     pub(super) fn current(&self) -> Result<Session> {
         let mut session = lock(&self.session);
-        if session.is_some_and(|s| s.reclaiming) {
+        if session.is_some_and(|s| s.reclaim != Reclaim::Done) {
             self.establish(&mut session)?;
         }
         session.ok_or(Error::Unreachable(None))
@@ -143,7 +144,7 @@ impl Client {
         ));
         if let Some(held) = session.as_mut() {
             lock(&self.disowned).push(held.id);
-            held.reclaiming = true;
+            held.reclaim = Reclaim::Opens;
             self.store.set_session(*held)?;
         }
         // Calls waiting on it go again, or fail, now.
@@ -193,27 +194,38 @@ impl Client {
         // got no further, by this process or its successor, would take that
         // for nothing left to reclaim, and the server refuses every OPEN of a
         // client that never says it is done: so it is written down first.
-        let unfinished = session.is_none_or(|old| old.reclaiming);
         if !confirmed && let Some(old) = session.as_mut() {
-            old.reclaiming = true;
+            old.reclaim = Reclaim::Opens;
             self.store.set_session(*old)?;
         }
         let (id, slots) = self.create_session(client, sequence)?;
         self.slots.limit(slots);
+        let reclaim = match *session {
+            Some(old) if confirmed && old.reclaim != Reclaim::Complete => old.reclaim,
+            // Given to this same client, not to one before it.
+            Some(old) if confirmed && old.client == client => Reclaim::Complete,
+            _ => Reclaim::Opens,
+        };
         let mut made = Session {
             client,
             id,
             slots,
-            reclaiming: !confirmed || unfinished,
+            reclaim,
             limits: session.and_then(|old| old.limits),
         };
         self.store.set_session(made)?;
-        if made.reclaiming {
+        if made.reclaim == Reclaim::Opens {
             for open in self.store.opens() {
                 self.reclaim(made, open)?;
             }
+            made.reclaim = Reclaim::Complete;
+            self.store.set_session(made)?;
+        }
+        if made.reclaim == Reclaim::Complete {
+            // The next call goes on from here if this one fails.
+            *session = Some(made);
             self.complete_reclaim(made)?;
-            made.reclaiming = false;
+            made.reclaim = Reclaim::Done;
             self.store.set_session(made)?;
         }
         *session = Some(made);

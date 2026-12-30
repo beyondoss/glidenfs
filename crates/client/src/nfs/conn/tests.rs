@@ -265,7 +265,7 @@ fn every_call_out_is_sent_again_once_after_the_connection_fails() {
             client: ClientId(1),
             id: SessionId([7; 16]),
             slots: CALLS,
-            reclaiming: false,
+            reclaim: crate::nfs::Reclaim::Done,
             limits: Some(Limits {
                 lease: Duration::from_secs(90),
                 read: 1 << 20,
@@ -363,7 +363,7 @@ fn a_call_out_at_the_copy_is_never_sent_again_on_the_original_session() {
             client: ClientId(1),
             id: SessionId([7; 16]),
             slots: 8,
-            reclaiming: false,
+            reclaim: crate::nfs::Reclaim::Done,
             limits: Some(Limits {
                 lease: Duration::from_secs(90),
                 read: 1 << 20,

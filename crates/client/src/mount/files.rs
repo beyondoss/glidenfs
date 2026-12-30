@@ -188,9 +188,15 @@ impl Mount {
         Ok(Reply::Data(Vec::new()))
     }
 
-    /// Every `close`: POSIX locks of the process go, through whichever open
-    /// of the file they were taken.
-    pub(super) fn flush(&self, asked: &mut Asked<'_, '_>, file: u64, owner: u64) -> Handled {
+    /// Release `range` of what the process `owner` holds of the file: POSIX
+    /// locks are the process's, through whichever open they were taken.
+    fn unlock_process(
+        &self,
+        asked: &Asked<'_, '_>,
+        file: u64,
+        owner: u64,
+        range: Range,
+    ) -> nfs::Result<()> {
         let node = asked.node;
         let opens: Vec<u64> = {
             let known = crate::sync::lock(&self.opens);
@@ -204,18 +210,24 @@ impl Mount {
                 .client
                 .request(once, &ran)
                 .for_program(super::waiter(asked.request))
-                .unlock(OpenId(open), LockOwner(owner), ALL)
+                .unlock(OpenId(open), LockOwner(owner), range)
             {
                 Ok(()) | Err(nfs::Error::NotOpen) => {}
                 // Another open of the file is what was lost, not this one.
                 Err(nfs::Error::Lost) if open != file => {}
-                Err(e) => {
-                    if matches!(e, nfs::Error::Lost) {
-                        self.told(asked)?;
-                    }
-                    return Err(e.into());
-                }
+                Err(e) => return Err(e),
             }
+        }
+        Ok(())
+    }
+
+    /// Every `close`: the process's locks of the file go.
+    pub(super) fn flush(&self, asked: &mut Asked<'_, '_>, file: u64, owner: u64) -> Handled {
+        if let Err(e) = self.unlock_process(asked, file, owner, ALL) {
+            if matches!(e, nfs::Error::Lost) {
+                self.told(asked)?;
+            }
+            return Err(e.into());
         }
         // A writer's close says a loss nobody has heard of, as Linux's NFS
         // client does. A reader's would take it unheard.
@@ -405,7 +417,11 @@ impl Mount {
             });
         }
         if lock.kind == LockKind::Unlock {
-            asked.once.unlock(id, owner, range(lock))?;
+            if flock {
+                asked.once.unlock(id, owner, range(lock))?;
+            } else {
+                self.unlock_process(asked, file, owner.0, range(lock))?;
+            }
             return Ok(Reply::Data(Vec::new()));
         }
         let closing = self.closing(asked);

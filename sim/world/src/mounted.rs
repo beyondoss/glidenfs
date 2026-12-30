@@ -99,11 +99,23 @@ fn named(name: u8) -> String {
 
 impl Program {
     fn new(number: u8, machine: &Machine, history: &History) -> Self {
-        Self { number, kernel: Arc::clone(&machine.kernel), locks: Arc::clone(&machine.locks), history: history.clone(), fds: [None; FDS as usize], holds: false }
+        Self {
+            number,
+            kernel: Arc::clone(&machine.kernel),
+            locks: Arc::clone(&machine.locks),
+            history: history.clone(),
+            fds: [None; FDS as usize],
+            holds: false,
+        }
     }
 
     /// Ask, and write down the question, and the answer when it comes.
-    fn call<T>(&self, op: impl FnOnce(u64) -> Op, ask: impl FnOnce(&Kernel, u64) -> Result<T, i32>, told: impl FnOnce(&T) -> Outcome) -> Result<(u64, Result<T, i32>), Hung> {
+    fn call<T>(
+        &self,
+        op: impl FnOnce(u64) -> Op,
+        ask: impl FnOnce(&Kernel, u64) -> Result<T, i32>,
+        told: impl FnOnce(&T) -> Outcome,
+    ) -> Result<(u64, Result<T, i32>), Hung> {
         let (program, id) = (self.number, self.history.id());
         self.history.tell(Event::Asked { program, id, at_us: self.history.now(), op: op(id) });
         let answer = ask(&self.kernel, id);
@@ -122,7 +134,9 @@ impl Program {
 
     /// The node of a folder, which is there from before the story to its end.
     fn folder(&self, n: usize) -> Result<u64, Hung> {
-        match self.kernel.lookup(ROOT, &format!("d{n}")) {
+        // Once more after EIO: a call that was out at three deaths of the client is not made again.
+        let ask = || self.kernel.lookup(ROOT, &format!("d{n}"));
+        match ask().or_else(|e| if e == 5 { ask() } else { Err(e) }) {
             Ok(node) => Ok(node),
             Err(NEVER) => {
                 self.history.tell(Event::Unanswered { program: self.number, id: 0, at_us: self.history.now() });
@@ -196,8 +210,11 @@ impl Program {
                     }
                     None if create => {
                         let flags = if append { libc::O_APPEND } else { 0 } | if exclusive { libc::O_EXCL } else { 0 };
-                        let (id, made) =
-                            self.call(|_| Op::Create { name, exclusive, append }, |k, _| k.create(parent, &named(name), flags), |h| Outcome::Node(h.node))?;
+                        let (id, made) = self.call(
+                            |_| Op::Create { name, exclusive, append },
+                            |k, _| k.create(parent, &named(name), flags),
+                            |h| Outcome::Node(h.node),
+                        )?;
                         made.ok().map(|h| (h, id))
                     }
                     None => None,
@@ -335,7 +352,9 @@ fn turns(plan: &Plan<What>) -> Vec<(u32, Turn)> {
     for s in &plan.steps {
         let at = s.at_ms;
         match s.what {
-            What::KillClient { machine, down_ms } => turns.extend([(at, Turn::KillClient(machine.into())), (at + down_ms, Turn::StartClient(machine.into()))]),
+            What::KillClient { machine, down_ms } => {
+                turns.extend([(at, Turn::KillClient(machine.into())), (at + down_ms, Turn::StartClient(machine.into()))])
+            }
             What::KillServer { down_ms } => turns.extend([(at, Turn::KillServer), (at + down_ms, Turn::StartServer)]),
             What::Link { machine, state, ms } => turns.extend([(at, Turn::Break(machine.into(), state)), (at + ms, Turn::Heal(machine.into()))]),
             What::Act { .. } => {}

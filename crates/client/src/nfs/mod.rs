@@ -46,8 +46,8 @@ pub use request::Request;
 pub(crate) use rpc::dial;
 pub use rpc::{Cred, Route};
 pub use store::{
-    ClientId, Kept, KeptRef, LockOwner, LockState, Locks, OpenId, OpenState, Opened, Session,
-    SessionId, Stateid, Store, Unique, Unkept,
+    ClientId, Kept, KeptRef, LockOwner, LockState, Locks, OpenId, OpenState, Opened, Reclaim,
+    Session, SessionId, Stateid, Store, Unique, Unkept,
 };
 pub use waiter::Waiter;
 
@@ -265,7 +265,7 @@ impl Client {
         };
         // Before anything takes a slot.
         client.set_aside(&config.unanswered)?;
-        if held.is_none_or(|s| s.reclaiming) {
+        if held.is_none_or(|s| s.reclaim != Reclaim::Done) {
             let mut session = lock(&client.session);
             client.establish(&mut session)?;
         }

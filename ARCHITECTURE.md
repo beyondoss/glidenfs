@@ -3037,11 +3037,15 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   or the opens reclaimed is begun again with, and that a reclaim is unfinished
   is written down before the server is told of the client, since a successor
   would otherwise never say RECLAIM_COMPLETE and every OPEN would be refused.
+  That all are given is written down before RECLAIM_COMPLETE is sent
+  (`Reclaim`): the server takes none after it, so a successor that gave them
+  again would lose every lock.
 * **What a program may see of a death.** A call that changes something and must
   not run twice, out when the server died or sent before the client could know
   that it had, may answer EIO and have been done or not. So may an append whose
   client process died. A file with no name left does not survive a server's
-  crash: calls on it answer EIO or ESTALE. Lookups, reads, plain writes, fsyncs
+  crash: calls on it answer EIO or ESTALE. Any call out at three deaths of the
+  client answers EIO, as it may be what kills it. Else lookups, reads, plain writes, fsyncs
   and listings are made again and never fail for it. A plain write that was out
   as the server died is made again on the new one, after what others did
   meanwhile. The simulator's mount stories hold the client to this
