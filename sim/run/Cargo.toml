@@ -1,0 +1,11 @@
+[package]
+name = "sim-run"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Seeds, sweeps, replay and shrinking. Each story is a process of its own; this one links no simos."
+
+[dependencies]
+serde_json = "1"
+sim-story = { path = "../story" }

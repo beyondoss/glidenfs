@@ -1,0 +1,49 @@
+//! What happened, as facts: what each client asked and what it was answered. No verdicts.
+
+use serde::{Deserialize, Serialize};
+
+/// A file as the server names it (its filehandle), numbered as first seen.
+pub type Object = u32;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Op {
+    Open { file: u8 },
+    Write { object: Object, block: u8, tag: u64 },
+    Commit { object: Object },
+    Read { object: Object, block: u8 },
+    Lock { object: Object, range: u8, exclusive: bool },
+    Unlock { object: Object },
+    Test { object: Object },
+    Close { object: Object },
+    Make { name: u8 },
+    Rename { name: u8, to: u8 },
+    Unlink { name: u8 },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Outcome {
+    /// Done as asked.
+    Ok,
+    /// What a READ saw; 0 is a block never written.
+    Value(u64),
+    /// A conflicting lock or share is held.
+    Denied,
+    /// The server answered this status.
+    Status(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Event {
+    Asked { client: u8, id: u64, at_us: u64, op: Op },
+    /// `resent`: sent more than once on the same slot and sequence id, in the same session.
+    Answered { client: u8, id: u64, at_us: u64, outcome: Outcome, resent: bool },
+    /// The client gave up: no answer came for this long after every fault had healed.
+    Unanswered { client: u8, id: u64, at_us: u64, why: String },
+    /// The client was told it no longer holds what it held of this file: its lease ran out, or a reclaim was refused.
+    Lost { client: u8, object: Object, at_us: u64 },
+    Killed { at_us: u64 },
+    Started { at_us: u64 },
+    Link { client: u8, state: String, at_us: u64 },
+    /// The story ran to its end.
+    End { at_us: u64 },
+}

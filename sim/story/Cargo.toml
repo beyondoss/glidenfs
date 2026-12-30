@@ -1,0 +1,10 @@
+[package]
+name = "sim-story"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A story as plain data, the history a world writes of it, and the promises judged from the history alone. Pure: no I/O, no simos."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

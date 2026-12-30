@@ -1,0 +1,168 @@
+//! Seeds, sweeps, replay and shrinking. Run as root, from anywhere:
+//!
+//! * `sim-run sweep FIRST COUNT`: play that many stories and say which broke a promise.
+//! * `sim-run same FIRST COUNT`: play each twice; the two plays must have one fingerprint and one history.
+//! * `sim-run play SEED`: one story, its plan, history and verdict.
+//! * `sim-run shrink SEED`: the smallest plan found that breaks the same promise the same way.
+//!
+//! The world and the server's library lie beside this program.
+
+mod world;
+
+use sim_story::history::{Event, Op, Outcome};
+use sim_story::plan::Plan;
+use sim_story::{generate, shrink};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use world::{Told, World};
+
+/// Play seeds `first..first + count` on every core, and hand each to `each`.
+fn all(first: u64, count: u64, each: impl Fn(u64) + Sync) {
+    let next = AtomicU64::new(first);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..cores {
+            s.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed >= first + count {
+                        break;
+                    }
+                    each(seed);
+                }
+            });
+        }
+    });
+}
+
+/// The situations a sweep reached, so that what never came up is known.
+fn situations(plan: &Plan, told: &Told) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let h = &told.history;
+    let mut any = |name: &'static str, yes: bool| {
+        if yes {
+            out.push(name);
+        }
+    };
+    let answered = |f: &dyn Fn(&Outcome, bool) -> bool| h.iter().any(|e| matches!(e, Event::Answered { outcome, resent, .. } if f(outcome, *resent)));
+    let killed = h.iter().any(|e| matches!(e, Event::Killed { .. }));
+    let mut open = BTreeMap::new();
+    let mut mid = false;
+    for e in h {
+        match e {
+            Event::Asked { id, .. } => drop(open.insert(*id, ())),
+            Event::Answered { id, .. } => drop(open.remove(id)),
+            Event::Killed { .. } => mid |= !open.is_empty(),
+            _ => {}
+        }
+    }
+    any("server killed", killed);
+    any("server killed with a call unanswered", mid);
+    any("a call resent in its session", answered(&|_, resent| resent));
+    any("a lock or share denied", answered(&|o, _| *o == Outcome::Denied));
+    any("state lost", h.iter().any(|e| matches!(e, Event::Lost { .. })));
+    any("state held across a restart", {
+        let at = h.iter().position(|e| matches!(e, Event::Started { .. }));
+        at.is_some_and(|at| h[at..].iter().any(|e| matches!(e, Event::Asked { op: Op::Test { .. } | Op::Unlock { .. }, .. })))
+    });
+    any("a link broken", plan.steps.iter().any(|s| matches!(s.what, sim_story::plan::What::Link { .. })));
+    any("a lock granted", {
+        let locks: BTreeMap<u64, ()> = h.iter().filter_map(|e| match e {
+            Event::Asked { id, op: Op::Lock { .. }, .. } => Some((*id, ())),
+            _ => None,
+        }).collect();
+        h.iter().any(|e| matches!(e, Event::Answered { id, outcome: Outcome::Ok, .. } if locks.contains_key(id)))
+    });
+    out
+}
+
+const EVERY_SITUATION: [&str; 8] = [
+    "server killed",
+    "server killed with a call unanswered",
+    "a call resent in its session",
+    "a lock or share denied",
+    "state lost",
+    "state held across a restart",
+    "a link broken",
+    "a lock granted",
+];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let number = |n: usize| args.get(n).and_then(|a| a.parse::<u64>().ok()).expect("a number");
+    let world = World::beside_this_program();
+    match args.first().map(String::as_str) {
+        Some("sweep") => {
+            let found: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::default();
+            let reached: Mutex<BTreeMap<&str, u64>> = Mutex::default();
+            all(number(1), number(2), |seed| {
+                let plan = generate::plan(seed);
+                let told = world.play(&plan);
+                let mut reached = reached.lock().expect("no panic");
+                for s in situations(&plan, &told) {
+                    *reached.entry(s).or_default() += 1;
+                }
+                if let Some(v) = &told.violation {
+                    found.lock().expect("no panic").entry((v.rule.clone(), v.kind.clone())).or_default().push((seed, v.text.clone()));
+                }
+            });
+            let found = found.into_inner().expect("no panic");
+            let broken: usize = found.values().map(Vec::len).sum();
+            println!("{} stories, {broken} broke a promise", number(2));
+            for ((rule, kind), mut seeds) in found {
+                seeds.sort();
+                println!("  {rule}/{kind}: {} stories, e.g. seed {}: {}", seeds.len(), seeds[0].0, seeds[0].1);
+            }
+            let reached = reached.into_inner().expect("no panic");
+            for s in EVERY_SITUATION {
+                println!("  reached in {:>4}: {s}", reached.get(s).copied().unwrap_or(0));
+            }
+        }
+        Some("same") => {
+            let differ = Mutex::new(Vec::new());
+            all(number(1), number(2), |seed| {
+                let plan = generate::plan(seed);
+                let (a, b) = (world.play(&plan), world.play(&plan));
+                if a.fingerprint.is_none() || a.fingerprint != b.fingerprint || a.history != b.history {
+                    differ.lock().expect("no panic").push((seed, a.fingerprint, b.fingerprint, a.violation));
+                }
+            });
+            let differ = differ.into_inner().expect("no panic");
+            println!("{} stories played twice, {} differ", number(2), differ.len());
+            for d in differ.iter().take(10) {
+                println!("  {d:?}");
+            }
+        }
+        Some("play") => {
+            let plan = generate::plan(number(1));
+            let told = world.play(&plan);
+            println!("lease {} s", plan.lease_s);
+            for s in &plan.steps {
+                println!("  step {:>7} ms {:?}", s.at_ms, s.what);
+            }
+            for e in &told.history {
+                println!("{e:?}");
+            }
+            println!("fingerprint {:?}\nverdict {:?}\n{}", told.fingerprint, told.violation, told.stderr);
+        }
+        Some("shrink") => {
+            let plan = generate::plan(number(1));
+            let Some(sought) = world.play(&plan).violation else {
+                println!("seed {} breaks nothing", number(1));
+                return;
+            };
+            let small = shrink::shrink(&plan, 400, |p| world.play(p).violation.is_some_and(|v| v.rule == sought.rule && v.kind == sought.kind));
+            let told = world.play(&small);
+            println!("{} of {} steps break {}/{}; lease {} s", small.steps.len(), plan.steps.len(), sought.rule, sought.kind, small.lease_s);
+            for s in &small.steps {
+                println!("  step {:>7} ms {:?}", s.at_ms, s.what);
+            }
+            for e in &told.history {
+                println!("{e:?}");
+            }
+            println!("{:?}", told.violation);
+        }
+        _ => panic!("sweep|same FIRST COUNT, play|shrink SEED"),
+    }
+}

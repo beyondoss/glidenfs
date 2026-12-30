@@ -1,0 +1,63 @@
+//! A story. Removing any step leaves a valid plan: a step without a target is skipped by the world.
+
+use serde::{Deserialize, Serialize};
+
+pub const CLIENTS: u8 = 2;
+/// Files both clients open by name.
+pub const FILES: u8 = 3;
+/// Eight-byte blocks written and read in each file.
+pub const BLOCKS: u8 = 3;
+/// Names of one client's own, which it alone makes, renames and unlinks.
+pub const NAMES: u8 = 3;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    /// Seeds the schedule, the network's delays and everything the server draws.
+    pub seed: u64,
+    /// The server's lease and grace period.
+    pub lease_s: u32,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    /// Not before this long after the story began.
+    pub at_ms: u32,
+    pub what: What,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum What {
+    Act { client: u8, act: Act },
+    /// The server is killed, and started again `down_ms` later.
+    Kill { down_ms: u32 },
+    /// One client's link to the server is broken for `ms`, and then heals.
+    Link { client: u8, state: LinkState, ms: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkState {
+    Healthy,
+    /// Connections are reset.
+    Cut,
+    /// Nothing passes either way, and nothing is lost.
+    Silent,
+    /// What the client sends arrives; nothing comes back. Healing resets the connections, so the replies are lost.
+    LoseReplies,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Act {
+    Open { file: u8 },
+    Write { file: u8, block: u8 },
+    Commit { file: u8 },
+    Read { file: u8, block: u8 },
+    Lock { file: u8, range: u8, exclusive: bool },
+    Unlock { file: u8 },
+    /// TEST_STATEID of the lock held: the client asks whether it still has it.
+    Test { file: u8 },
+    Close { file: u8 },
+    Make { name: u8 },
+    Rename { name: u8, to: u8 },
+    Unlink { name: u8 },
+}

@@ -5,13 +5,11 @@ use std::io::{self, Read as _, Write as _};
 use std::net::TcpStream;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::thread::JoinHandle;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// `sim_server_run` of `server-node`.
-type Run = unsafe extern "C" fn(*const c_char, usize, *const AtomicBool) -> i32;
+type Run = unsafe extern "C" fn(*const c_char, usize, *const AtomicBool, u32) -> i32;
 
 /// An empty volume with the identity key and epoch file a new one starts from.
 pub(crate) fn fresh_volume(root: &Path) -> io::Result<()> {
@@ -52,35 +50,21 @@ pub(crate) fn load(lib: &Path, starts: usize) -> Result<Vec<Image>, String> {
     (0..starts).map(one).collect()
 }
 
-pub(crate) struct Server {
-    stop: Arc<AtomicBool>,
-    ended: Arc<AtomicI32>,
-    thread: JoinHandle<()>,
-}
+pub(crate) struct Server;
 
 impl Server {
-    /// Start `image` as `proc` with the words `args`.
-    pub(crate) fn start(image: Image, proc: simos::Proc, args: &[&str]) -> Self {
+    /// Start `image` as `proc` with the words `args`, under a lease of `lease_s` seconds. It runs until the world kills `proc`.
+    pub(crate) fn start(image: Image, proc: simos::Proc, args: &[&str], lease_s: u32) -> Self {
         let run = image.0;
         let words: Vec<u8> = args.join("\0").into_bytes();
-        let stop = Arc::new(AtomicBool::new(false));
-        let ended = Arc::new(AtomicI32::new(-1));
-        let (flag, code) = (Arc::clone(&stop), Arc::clone(&ended));
-        let thread = simos::spawn_in(proc, move || {
-            // SAFETY: the words and the flag live as long as this thread.
-            let ended = unsafe { run(words.as_ptr().cast(), words.len(), Arc::as_ptr(&flag)) };
-            code.store(ended, Ordering::Relaxed);
-        });
-        Self { stop, ended, thread }
-    }
-
-    pub(crate) fn stop(self) -> Result<(), String> {
-        self.stop.store(true, Ordering::Release);
-        self.thread.join().map_err(|_| "the server panicked".to_string())?;
-        match self.ended.load(Ordering::Relaxed) {
-            0 => Ok(()),
-            code => Err(format!("the server ended with {code}")),
-        }
+        drop(simos::spawn_in(proc, move || {
+            static NEVER: AtomicBool = AtomicBool::new(false);
+            // SAFETY: the words live as long as this thread, and the flag for ever.
+            let ended = unsafe { run(words.as_ptr().cast(), words.len(), &raw const NEVER, lease_s) };
+            // A server that ends by itself is a fault of the product.
+            panic!("the server ended with {ended}");
+        }));
+        Self
     }
 }
 

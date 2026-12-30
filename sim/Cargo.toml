@@ -2,7 +2,7 @@
 # the repo's, by path. Cargo.lock starts as a copy of the repo's, so that it is built from the versions that ship.
 [workspace]
 resolver = "2"
-members = ["server-node", "world"]
+members = ["link", "run", "server-node", "story", "world"]
 exclude = [".simos"]
 
 [workspace.package]

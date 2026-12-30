@@ -1,0 +1,184 @@
+//! The promises, each judged from the history alone.
+//!
+//! * `answered`: after everything heals, every call is answered.
+//! * `read`: a read returns the newest write or one racing it.
+//! * `durable`: as `read`, where the write that was passed over had its COMMIT answered.
+//! * `locks`: two clients never hold conflicting locks.
+//! * `once`: a call answered once is not done twice after a resend: a rename, unlink or create of a client's own name answers as
+//!   the one execution does.
+//! * `refused`: no call is refused that nothing in the story gives a reason to refuse.
+
+use crate::history::{Event, Object, Op, Outcome};
+use std::collections::BTreeMap;
+
+/// `rule` and `kind` are the key shrinking preserves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Violation {
+    pub rule: String,
+    pub kind: String,
+    pub text: String,
+}
+
+fn broke(rule: &str, kind: &str, text: String) -> Violation {
+    Violation { rule: rule.into(), kind: kind.into(), text }
+}
+
+struct Call {
+    client: u8,
+    op: Op,
+    asked: u64,
+    /// `u64::MAX`: never answered, so it may take effect at any later time.
+    done: u64,
+    outcome: Option<Outcome>,
+    resent: bool,
+}
+
+fn calls(history: &[Event]) -> BTreeMap<u64, Call> {
+    let mut out = BTreeMap::new();
+    for e in history {
+        match e {
+            Event::Asked { client, id, at_us, op } => {
+                out.insert(*id, Call { client: *client, op: op.clone(), asked: *at_us, done: u64::MAX, outcome: None, resent: false });
+            }
+            Event::Answered { id, at_us, outcome, resent, .. } => {
+                if let Some(c) = out.get_mut(id) {
+                    (c.done, c.outcome, c.resent) = (*at_us, Some(outcome.clone()), *resent);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn judge(history: &[Event]) -> Result<(), Violation> {
+    let calls = calls(history);
+    answered(history)?;
+    reads(&calls)?;
+    locks(history, &calls)?;
+    refused(&calls)
+}
+
+fn answered(history: &[Event]) -> Result<(), Violation> {
+    for e in history {
+        if let Event::Unanswered { client, id, why, .. } = e {
+            return Err(broke("answered", "gave-up", format!("client {client}, call {id}: {why}")));
+        }
+    }
+    match history.last() {
+        Some(Event::End { .. }) => Ok(()),
+        _ => Err(broke("answered", "no-end", "the story did not end".into())),
+    }
+}
+
+fn reads(calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
+    let mut writes: BTreeMap<(Object, u8), Vec<(u64, u64, u64, u64)>> = BTreeMap::new();
+    let mut commits: BTreeMap<(u8, Object), Vec<u64>> = BTreeMap::new();
+    for c in calls.values() {
+        match (&c.op, &c.outcome) {
+            (Op::Write { object, block, tag }, outcome) => {
+                // One not answered as done may still have run, a lost reply before a lost session: it may be read, and passes over nothing.
+                let done = if *outcome == Some(Outcome::Ok) { c.done } else { u64::MAX };
+                writes.entry((*object, *block)).or_default().push((c.asked, done, *tag, u64::from(c.client)));
+            }
+            (Op::Commit { object }, Some(Outcome::Ok)) => commits.entry((c.client, *object)).or_default().push(c.asked),
+            _ => {}
+        }
+    }
+    for (id, c) in calls {
+        let (Op::Read { object, block }, Some(Outcome::Value(seen))) = (&c.op, &c.outcome) else { continue };
+        let of = writes.get(&(*object, *block)).map_or(&[][..], Vec::as_slice);
+        // A write is passed over once another began after it ended and ended before this read began.
+        let passed = |w: &(u64, u64, u64, u64)| of.iter().find(|n| n.0 > w.1 && n.1 < c.asked);
+        let newer: Option<(u64, u64)> = if *seen == 0 {
+            of.iter().find(|w| w.1 < c.asked).map(|w| (w.2, w.3))
+        } else {
+            let tagged: Vec<_> = of.iter().filter(|w| w.2 == *seen).collect();
+            if tagged.is_empty() || tagged.iter().all(|w| w.0 > c.done) {
+                return Err(broke("read", "made-up", format!("call {id} read {seen:#x} of file {object} block {block}, which no write had sent")));
+            }
+            // Legal if any sending of the tag stands.
+            if tagged.iter().any(|w| passed(w).is_none() && w.0 <= c.done) {
+                None
+            } else {
+                tagged.iter().find_map(|w| passed(w)).map(|n| (n.2, n.3))
+            }
+        };
+        if let Some((tag, client)) = newer {
+            let done = of.iter().filter(|w| w.2 == tag).map(|w| w.1).min().unwrap_or(u64::MAX);
+            let committed = commits.get(&(client as u8, *object)).is_some_and(|at| at.iter().any(|a| *a > done && *a < c.asked));
+            let (rule, kind) = if committed { ("durable", "committed-write-gone") } else { ("read", "stale") };
+            return Err(broke(rule, kind, format!("call {id} read {seen:#x} of file {object} block {block} after {tag:#x} was answered")));
+        }
+    }
+    Ok(())
+}
+
+/// The ranges a lock step takes: 0 and 1 are apart, 2 covers both.
+fn overlap(a: u8, b: u8) -> bool {
+    a == b || a == 2 || b == 2
+}
+
+/// A client holds a lock from the answer that granted it until it asks to unlock or close, or is told it lost it. A server may take
+/// the lock of a client it has not heard from, so two holds conflict only where the first client later shows it still holds its
+/// lock: a TEST_STATEID that answers OK, asked after the second was granted.
+fn locks(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
+    struct Hold {
+        client: u8,
+        object: Object,
+        range: u8,
+        exclusive: bool,
+        from: u64,
+        /// The client's own end of it: an unlock or close asked, or the loss told.
+        until: u64,
+    }
+    let mut holds: Vec<Hold> = Vec::new();
+    for c in calls.values() {
+        let (Op::Lock { object, range, exclusive }, Some(Outcome::Ok)) = (&c.op, &c.outcome) else { continue };
+        let released = calls
+            .values()
+            .filter(|u| u.client == c.client && u.asked >= c.done)
+            .filter(|u| matches!(&u.op, Op::Unlock { object: o } | Op::Close { object: o } if o == object))
+            .map(|u| u.asked);
+        let lost = history.iter().filter_map(|e| match e {
+            Event::Lost { client, object: o, at_us } if *client == c.client && o == object && *at_us >= c.done => Some(*at_us),
+            _ => None,
+        });
+        let until = released.chain(lost).min().unwrap_or(u64::MAX);
+        holds.push(Hold { client: c.client, object: *object, range: *range, exclusive: *exclusive, from: c.done, until });
+    }
+    for a in &holds {
+        for b in &holds {
+            if a.client == b.client || a.object != b.object || !(a.exclusive || b.exclusive) || !overlap(a.range, b.range) || b.from <= a.from {
+                continue;
+            }
+            let proof = calls.values().find(|t| {
+                t.client == a.client
+                    && t.op == Op::Test { object: a.object }
+                    && t.outcome == Some(Outcome::Ok)
+                    && t.asked > b.from
+                    && t.done < a.until.min(b.until)
+            });
+            if let Some(t) = proof {
+                return Err(broke(
+                    "locks",
+                    "two-holders",
+                    format!("clients {} and {} both held file {}: {} granted at {} us, {} still held it at {}", a.client, b.client, a.object, b.client, b.from, a.client, t.asked),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn refused(calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
+    for (id, c) in calls {
+        let Some(Outcome::Status(status)) = c.outcome else { continue };
+        let rule = if matches!(c.op, Op::Make { .. } | Op::Rename { .. } | Op::Unlink { .. }) { "once" } else { "refused" };
+        let what = format!("{:?}", c.op);
+        let kind = format!("{}-{status}", what.split([' ', '{']).next().unwrap_or("op"));
+        return Err(broke(rule, &kind, format!("call {id} of client {} {:?} was answered {status}{}", c.client, c.op, if c.resent { " after a resend" } else { "" })));
+    }
+    Ok(())
+}
+
