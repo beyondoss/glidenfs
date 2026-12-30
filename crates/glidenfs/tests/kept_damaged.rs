@@ -213,6 +213,20 @@ fn after(folder: &Path, held: &File) -> Found {
     }
 }
 
+/// What every thread of a process that hangs waits on.
+fn stacks(who: &str, pid: Option<u32>) {
+    let tasks = pid.and_then(|p| fs::read_dir(format!("/proc/{p}/task")).ok());
+    for task in tasks.into_iter().flatten().filter_map(Result::ok) {
+        let stack = fs::read_to_string(task.path().join("stack")).unwrap_or_default();
+        let stack: Vec<_> = stack
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(1))
+            .take(7)
+            .collect();
+        eprintln!("STALL {who}: {}", stack.join(" < "));
+    }
+}
+
 /// One mount, killed, its memory damaged, and started again.
 fn case(base: &Path, server: &Server, harm: &[Harm]) -> io::Result<()> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -301,6 +315,11 @@ fn case(base: &Path, server: &Server, harm: &[Harm]) -> io::Result<()> {
         lines.join(" | ")
     };
     if found.is_err() {
+        stacks(
+            "client",
+            pid(&dir).map(|p| p.as_raw_nonzero().get().cast_unsigned()),
+        );
+        stacks("program", Some(program.id()));
         // The mount is taken down, which ends the calls that wait.
         stop.store(true, Ordering::Release);
         let _ = unmount(dir.join("mnt"), UnmountFlags::DETACH | UnmountFlags::FORCE);
