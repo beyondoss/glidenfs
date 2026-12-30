@@ -216,6 +216,20 @@ fn locks(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation
     Ok(())
 }
 
+/// Whether a file was unreadable to the server at some time in `from..=to`: what it could not read then, it could not give. An answer may
+/// be on its way for a little after.
+fn unread(history: &[Event], from: u64, to: u64) -> bool {
+    let mut since = None;
+    history.iter().any(|e| match e {
+        Event::Unreadable { at_us } => {
+            since = Some(*at_us);
+            false
+        }
+        Event::Readable { at_us } => since.take().is_some_and(|s| s <= to && from <= at_us + 200_000),
+        _ => false,
+    })
+}
+
 /// A client the server can hear keeps what it holds, over every restart: only a client cut off for a good part of a lease, or a volume that
 /// went back to a copy, is a reason to lose it.
 fn kept(history: &[Event]) -> Result<(), Violation> {
@@ -238,10 +252,7 @@ fn kept(history: &[Event]) -> Result<(), Violation> {
             }
         }
         cut += since.map_or(0, |s| at_us - s);
-        // What the disk could not read at that moment could not be given back.
-        let unread = history.iter().any(|f| matches!(f, Event::Unreadable { at_us: from } if from <= at_us
-            && !history.iter().any(|g| matches!(g, Event::Readable { at_us: to } if to > from && to + 200_000 < *at_us))));
-        if !restored && !(unread && *status == STALE) && cut < lease / 3 {
+        if !restored && !(*status == STALE && unread(history, *at_us, *at_us)) && cut < lease / 3 {
             return Err(broke("locks", "lost-for-nothing", format!("client {client} was told at {at_us} us that it no longer holds file {object} (status {status}), and was cut off for {cut} us of a lease of {lease}")));
         }
     }
@@ -251,6 +262,9 @@ fn kept(history: &[Event]) -> Result<(), Violation> {
 fn refused(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
     for (id, c) in calls {
         let Some(Outcome::Status(status)) = c.outcome else { continue };
+        if status == STALE && unread(history, c.asked, c.done) {
+            continue;
+        }
         // A file made after the copy is not there once the volume went back.
         if status == STALE && history.iter().any(|e| matches!(e, Event::Restored { at_us } if *at_us < c.done)) {
             continue;

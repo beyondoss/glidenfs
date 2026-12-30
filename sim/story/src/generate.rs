@@ -99,9 +99,7 @@ impl Story {
         self.kinds.iter().any(|k| k.0 == kind)
     }
 
-    /// Something `client` can do, to `file` where it is about a file.
-    fn act(&mut self, r: &mut Rng, client: u8, file: u8) -> Act {
-        let has = self.has[usize::from(client)][usize::from(file)];
+    fn kind(&self, r: &mut Rng) -> Kind {
         let all: u32 = self.kinds.iter().map(|k| k.1).sum();
         let mut at = r.below(all);
         let kind = self.kinds.iter().find(|k| {
@@ -109,8 +107,14 @@ impl Story {
             at = at.saturating_sub(k.1);
             here
         });
+        kind.map_or(Kind::Data, |k| k.0)
+    }
+
+    /// Something of `kind` that `client` can do, to `file` where it is about a file.
+    fn act(&self, r: &mut Rng, kind: Kind, client: u8, file: u8) -> Act {
+        let has = self.has[usize::from(client)][usize::from(file)];
         let block = r.below(u32::from(BLOCKS)) as u8;
-        match kind.map_or(Kind::Data, |k| k.0) {
+        match kind {
             Kind::Leaves if r.one_in(2) => Act::Leave,
             Kind::Names => {
                 let (name, to) = (r.below(u32::from(NAMES)) as u8, r.below(u32::from(NAMES)) as u8);
@@ -209,6 +213,8 @@ pub fn plan(seed: u64) -> Plan {
         let rounds = if m.one_in(2) { 1 } else { 3 + m.below(8) };
         let apart = width + m.pick(&[10, 50, 200]);
         let cast = 2 + m.below(u32::from(clients));
+        // In half of those each does the same again: opens and closes, or sets the size, so that it is one race run many times.
+        let same: Vec<Kind> = if m.one_in(2) { (0..cast).map(|_| story.kind(&mut a)).collect() } else { Vec::new() };
         for round in 0..rounds {
             let at = now + round * apart;
             let mut whens: Vec<u32> = (0..cast).map(|_| at + m.below(width)).collect();
@@ -217,13 +223,15 @@ pub fn plan(seed: u64) -> Plan {
                 // Each in turn, so that no moment is one client's alone.
                 let client = (n as u32 + moment) as u8 % clients;
                 let file = if a.one_in(5) { a.below(u32::from(files)) as u8 } else { hot };
-                let act = story.act(&mut a, client, file);
+                let kind = same.get(n).copied().unwrap_or_else(|| story.kind(&mut a));
+                let act = story.act(&mut a, kind, client, file);
                 story.step(when, client, act);
             }
         }
         // Inside one of the rounds, just after one of its acts.
         let inside = now + f.below(rounds) * apart + f.below(width) + f.pick(&[0, 1, 5, 50]);
         let mut longest = 0;
+        let mut lapsed = false;
         for &fault in &faults {
             if fault == Fault::Copy {
                 if moment == copied || moment == back {
@@ -239,7 +247,10 @@ pub fn plan(seed: u64) -> Plan {
             }
             let ms = lasting(&mut f, lease_ms);
             longest = longest.max(ms);
-            let client = f.below(u32::from(clients)) as u8;
+            // A lock's holder rather than another, half the time.
+            let holds = |c: &u8| story.has[usize::from(*c)][usize::from(hot)].locked;
+            let holder = (0..clients).find(holds).filter(|_| f.one_in(2));
+            let client = holder.unwrap_or_else(|| f.below(u32::from(clients)) as u8);
             let link = |state| What::Link { client, state, ms };
             story.fault(inside, match fault {
                 Fault::Kill | Fault::Copy => What::Kill { down_ms: ms },
@@ -251,12 +262,32 @@ pub fn plan(seed: u64) -> Plan {
             });
             // One cut off so long has probably lost all it had.
             if matches!(fault, Fault::Cut | Fault::Silent | Fault::LoseReplies) && ms > lease_ms {
+                lapsed = true;
+                // Another takes what it held once its lease is over, does its work and may give it back; the first comes back to its own.
+                if story.on(Kind::Locks) && f.one_in(2) {
+                    let other = (client + 1 + f.below(u32::from(clients) - 1) as u8) % clients;
+                    let taken = inside + lease_ms + f.below(ms - lease_ms + 1_000);
+                    let block = f.below(u32::from(BLOCKS)) as u8;
+                    for (n, act) in [
+                        Act::Open { file: hot },
+                        Act::Lock { file: hot, range: f.pick(&[0, 2]), exclusive: true },
+                        Act::Write { file: hot, block },
+                        Act::Unlock { file: hot },
+                    ].into_iter().take(2 + f.below(3) as usize).enumerate() {
+                        story.step(taken + n as u32 * 20, other, act);
+                    }
+                    let first = inside + f.pick(&[1, 100, ms, ms + 500]);
+                    let act = f.pick(&[Act::Write { file: hot, block }, Act::Read { file: hot, block }, Act::Test { file: hot }]);
+                    story.fault(first, What::Act { client, act });
+                }
                 story.has[usize::from(client)].iter_mut().for_each(|h| *h = Has { known: h.known, ..Has::default() });
             }
         }
         // The next comes while this one's fault lasts, just after it, in the grace that follows it, or when all of that is over.
         let ended = now + rounds * apart;
         now = match m.below(5) {
+            // Beside a client that is cut off, and whose lease is over.
+            _ if lapsed && m.one_in(2) => inside + lease_ms + m.pick(&[1, 200, lease_ms / 2]),
             0 => ended + m.below(200),
             1 => inside + longest / 2,
             2 => inside + longest + m.below(300),

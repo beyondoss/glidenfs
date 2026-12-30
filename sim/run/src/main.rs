@@ -66,12 +66,21 @@ fn main() {
     let world = World::beside_this_program();
     match args.first().map(String::as_str) {
         Some("sweep") => {
+            let no_stop = std::env::var_os("SIM_NO_STOP").is_some();
             let found: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::default();
             let reached: Mutex<BTreeMap<&str, u64>> = Mutex::default();
             let marked: Mutex<BTreeMap<String, Vec<u64>>> = Mutex::default();
             let steps: Mutex<Steps> = Mutex::default();
             all(number(1), number(2), |seed| {
-                let plan = generate::plan(seed);
+                let mut plan = generate::plan(seed);
+                // A version from before a server could be told to stop: it is killed instead.
+                if no_stop {
+                    for s in &mut plan.steps {
+                        if let sim_story::plan::What::Stop { down_ms, .. } = s.what {
+                            s.what = sim_story::plan::What::Kill { down_ms };
+                        }
+                    }
+                }
                 let told = world.play(&plan);
                 for m in marks(&told) {
                     marked.lock().expect("no panic").entry(m).or_default().push(seed);

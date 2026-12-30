@@ -4,7 +4,7 @@
 use crate::history::{Event, Object, Op, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SITUATIONS: [&str; 34] = [
+pub const SITUATIONS: [&str; 35] = [
     "kill during a WRITE",
     "kill during a COMMIT",
     "kill during an OPEN",
@@ -24,6 +24,7 @@ pub const SITUATIONS: [&str; 34] = [
     "two at once on a file: LOCK and UNLOCK",
     "two at once on a file: WRITE and WRITE",
     "two at once on a file: WRITE and READ",
+    "two at once on a file while another client is cut off past its lease",
     "two leave at once",
     "a leave beside another client's call",
     "a lock denied",
@@ -171,6 +172,18 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
         }
     }
     let all: Vec<&Call> = calls.values().collect();
+    // From a lease after a client's link broke, until it healed.
+    let mut lapsed: Vec<(u8, u64, u64)> = Vec::new();
+    for e in history {
+        if let Event::Link { client, state, at_us } = e {
+            if let Some(open) = lapsed.iter_mut().find(|l| l.0 == *client && l.2 == u64::MAX) {
+                open.2 = *at_us;
+            }
+            if state != "Healthy" {
+                lapsed.push((*client, at_us + lease, u64::MAX));
+            }
+        }
+    }
     for (n, a) in all.iter().enumerate() {
         if matches!(a.op, Op::Lock { .. }) {
             if a.outcome == Some(&Outcome::Denied) {
@@ -188,6 +201,9 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
             let open = |c: &Call| matches!(c.op, Op::Open { .. });
             if !open(a) && !open(b) && object(a.op) != object(b.op) {
                 continue;
+            }
+            if lapsed.iter().any(|l| l.0 != a.client && l.0 != b.client && l.1 < b.asked && b.asked < l.2) {
+                out.insert("two at once on a file while another client is cut off past its lease");
             }
             for (x, y) in [(a.op, b.op), (b.op, a.op)] {
                 out.insert(match (x, y) {

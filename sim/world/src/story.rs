@@ -6,7 +6,7 @@ use crate::server::{self, Image, Server};
 use sim_link::Link;
 use sim_story::history::Event;
 use sim_story::plan::{CLIENTS, LinkState, Plan, What};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,8 @@ fn machine(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `None`: a directory.
-type Files = std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>;
+/// Bytes and mode. `None`: a directory.
+type Files = std::collections::BTreeMap<PathBuf, Option<(Vec<u8>, u32)>>;
 
 /// Every directory under `at`, and every file with its bytes.
 fn files(at: &Path) -> std::io::Result<Files> {
@@ -37,7 +37,8 @@ fn files(at: &Path) -> std::io::Result<Files> {
             out.insert(path, None);
         } else {
             let bytes = std::fs::read(&path)?;
-            out.insert(path, Some(bytes));
+            let mode = std::fs::metadata(&path)?.mode();
+            out.insert(path, Some((bytes, mode)));
         }
     }
     Ok(out)
@@ -54,7 +55,10 @@ fn restore(at: &Path, copy: &Files) -> std::io::Result<()> {
     }
     for (path, was) in copy {
         match was {
-            Some(bytes) => std::fs::write(path, bytes)?,
+            Some((bytes, mode)) => {
+                std::fs::write(path, bytes)?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))?;
+            }
             None if path.is_dir() => {}
             None => std::fs::create_dir(path)?,
         }
