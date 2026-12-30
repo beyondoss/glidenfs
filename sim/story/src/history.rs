@@ -41,8 +41,13 @@ pub enum Event {
     Unanswered { client: u8, id: u64, at_us: u64, why: String },
     /// The client was told it no longer holds what it held of this file: its lease ran out, or a reclaim was refused.
     Lost { client: u8, object: Object, at_us: u64 },
+    /// The call was sent again as a new request, under a new open.
+    Sent { client: u8, id: u64, at_us: u64 },
     Killed { at_us: u64 },
     Started { at_us: u64 },
+    /// A copy of the volume was taken, or the volume went back to it.
+    Copied { at_us: u64 },
+    Restored { at_us: u64 },
     Link { client: u8, state: String, at_us: u64 },
     /// The story ran to its end.
     End { at_us: u64 },

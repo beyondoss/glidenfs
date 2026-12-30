@@ -159,6 +159,23 @@ fn locks(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation
                     && t.asked > b.from
                     && t.done < a.until.min(b.until)
             });
+            // Its program thinks it still has the lock, and a write it sends after the other was granted is taken.
+            // It was sent as late as its last sending. Whether the other still has its lock does not matter: what it did under it may be written over.
+            let sent = |id: u64, asked: u64| history.iter().filter_map(|e| match e {
+                Event::Sent { id: of, at_us, .. } if *of == id => Some(*at_us),
+                _ => None,
+            }).max().unwrap_or(asked);
+            let wrote = calls.iter().find(|(id, w)| {
+                w.client == a.client
+                    && matches!(&w.op, Op::Write { object, .. } if *object == a.object)
+                    && w.outcome == Some(Outcome::Ok)
+                    && w.asked >= a.from
+                    && sent(**id, w.asked) > b.from
+                    && w.done < a.until
+            }).map(|(_, w)| w);
+            if let Some(w) = wrote {
+                return Err(broke("locks", "write-under-a-lost-lock", format!("client {} was granted file {} at {} us; client {} still wrote to it at {} under the lock it had", b.client, a.object, b.from, a.client, w.asked)));
+            }
             if let Some(t) = proof {
                 return Err(broke(
                     "locks",

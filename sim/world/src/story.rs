@@ -23,6 +23,37 @@ fn machine(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+type Files = std::collections::BTreeMap<PathBuf, Vec<u8>>;
+
+/// Every file under `at` with its bytes.
+fn files(at: &Path) -> std::io::Result<Files> {
+    let mut out = Files::new();
+    let mut entries: Vec<_> = std::fs::read_dir(at)?.map(|e| e.map(|e| e.path())).collect::<Result<_, _>>()?;
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            out.extend(files(&path)?);
+        } else {
+            let bytes = std::fs::read(&path)?;
+            out.insert(path, bytes);
+        }
+    }
+    Ok(out)
+}
+
+/// Each file holds what it held in the copy. In place, so that it is the same file to its clients, as in a copy of the disk.
+fn restore(at: &Path, copy: &Files) -> std::io::Result<()> {
+    for path in files(at)?.into_keys() {
+        if !copy.contains_key(&path) {
+            std::fs::remove_file(path)?;
+        }
+    }
+    for (path, bytes) in copy {
+        std::fs::write(path, bytes)?;
+    }
+    Ok(())
+}
+
 fn start(image: Image, start: u32, lease_s: u32) -> Server {
     let port = PORT.to_string();
     let args = ["--recovery", "127.0.0.1", &port, "volume", "127.0.0.1"];
@@ -52,7 +83,7 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
         .map(|s| match s.what {
             What::Kill { down_ms } => s.at_ms + down_ms,
             What::Link { ms, .. } => s.at_ms + ms,
-            What::Act { .. } => s.at_ms,
+            What::Act { .. } | What::Copy | What::Restore => s.at_ms,
         })
         .max()
         .unwrap_or(0);
@@ -104,6 +135,8 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
         Start,
         Break(usize, LinkState),
         Heal(usize),
+        Copy,
+        Restore,
     }
     let mut turns: Vec<(u32, Turn)> = Vec::new();
     for s in &plan.steps {
@@ -112,12 +145,15 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
             What::Link { client, state, ms } => {
                 turns.extend([(s.at_ms, Turn::Break(client.into(), state)), (s.at_ms + ms, Turn::Heal(client.into()))]);
             }
+            What::Copy => turns.push((s.at_ms, Turn::Copy)),
+            What::Restore => turns.push((s.at_ms, Turn::Restore)),
             What::Act { .. } => {}
         }
     }
     turns.sort_by_key(|t| t.0);
     let mut starts = 0;
     let mut proc = 0;
+    let mut copy = None;
     for (ms, turn) in turns {
         std::thread::sleep(at(ms).saturating_duration_since(Instant::now()));
         match turn {
@@ -133,6 +169,18 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
                     proc = starts;
                     server = Some(start(images.next().ok_or("no image left")?, starts, plan.lease_s));
                     history.tell(Event::Started { at_us: history.now() });
+                }
+            }
+            Turn::Copy => {
+                if server.is_none() {
+                    copy = Some(files(&root).map_err(|e| format!("a copy: {e}"))?);
+                    history.tell(Event::Copied { at_us: history.now() });
+                }
+            }
+            Turn::Restore => {
+                if let (None, Some(copy)) = (&server, &copy) {
+                    restore(&root, copy).map_err(|e| format!("a restore: {e}"))?;
+                    history.tell(Event::Restored { at_us: history.now() });
                 }
             }
             Turn::Break(client, state) => {

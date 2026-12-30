@@ -37,6 +37,10 @@ fn all(first: u64, count: u64, each: impl Fn(u64) + Sync) {
 }
 
 /// The situations a sweep reached, so that what never came up is known.
+fn marks(told: &Told) -> std::collections::BTreeSet<String> {
+    told.stderr.lines().filter(|l| l.starts_with("@@")).map(str::to_string).collect()
+}
+
 fn situations(plan: &Plan, told: &Told) -> Vec<&'static str> {
     let mut out = Vec::new();
     let h = &told.history;
@@ -96,9 +100,13 @@ fn main() {
         Some("sweep") => {
             let found: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::default();
             let reached: Mutex<BTreeMap<&str, u64>> = Mutex::default();
+            let marked: Mutex<BTreeMap<String, Vec<u64>>> = Mutex::default();
             all(number(1), number(2), |seed| {
                 let plan = generate::plan(seed);
                 let told = world.play(&plan);
+                for m in marks(&told) {
+                    marked.lock().expect("no panic").entry(m).or_default().push(seed);
+                }
                 let mut reached = reached.lock().expect("no panic");
                 for s in situations(&plan, &told) {
                     *reached.entry(s).or_default() += 1;
@@ -113,6 +121,10 @@ fn main() {
             for ((rule, kind), mut seeds) in found {
                 seeds.sort();
                 println!("  {rule}/{kind}: {} stories, e.g. seed {}: {}", seeds.len(), seeds[0].0, seeds[0].1);
+            }
+            for (m, mut seeds) in marked.into_inner().expect("no panic") {
+                seeds.sort();
+                println!("  MARK {m}: {} stories, {:?}", seeds.len(), &seeds[..seeds.len().min(12)]);
             }
             let reached = reached.into_inner().expect("no panic");
             for s in EVERY_SITUATION {
@@ -145,6 +157,18 @@ fn main() {
                 println!("{e:?}");
             }
             println!("fingerprint {:?}\nverdict {:?}\n{}", told.fingerprint, told.violation, told.stderr);
+        }
+        Some("script") => {
+            for file in &args[1..] {
+                let plan: Plan = serde_json::from_slice(&std::fs::read(file).expect("a plan's file")).expect("a plan");
+                let (told, again) = (world.play(&plan), world.play(&plan));
+                println!("STORY {file}: {}", told.violation.as_ref().map_or("keeps every promise".into(), |v| format!("BREAKS {}/{}: {}", v.rule, v.kind, v.text)));
+                println!("  replays the same: {}", told.fingerprint.is_some() && told.fingerprint == again.fingerprint);
+                for e in &told.history {
+                    println!("  {e:?}");
+                }
+                println!("{}", told.stderr);
+            }
         }
         Some("shrink") => {
             let plan = generate::plan(number(1));

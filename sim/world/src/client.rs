@@ -302,6 +302,10 @@ impl Client {
     /// Ask, and write down the question and its answer.
     fn call(&mut self, op: Op, f: impl FnOnce(&mut Self) -> Result<(Outcome, bool), GaveUp>) -> Result<Outcome, GaveUp> {
         let id = self.history.id();
+        self.call_as(id, op, f)
+    }
+
+    fn call_as(&mut self, id: u64, op: Op, f: impl FnOnce(&mut Self) -> Result<(Outcome, bool), GaveUp>) -> Result<Outcome, GaveUp> {
         self.history.tell(Event::Asked { client: self.n, id, at_us: self.history.now(), op });
         match f(self) {
             Ok((outcome, resent)) => {
@@ -471,12 +475,42 @@ impl Client {
     }
 
     fn write(&mut self, file: u8, open: &Open, block: u8, tag: u64) -> Result<(), GaveUp> {
-        self.call(Op::Write { object: open.object, block, tag }, |c| {
+        let id = self.history.id();
+        self.call_as(id, Op::Write { object: open.object, block, tag }, |c| {
             let Some(open) = c.opens.get(&file).cloned() else { return Ok((Outcome::Denied, false)) };
             let mut ops = Enc::default();
             ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::WRITE).stateid(open.id);
             ops.quad(u64::from(block) * 8).word(0).opaque(&tag.to_be_bytes());
-            let (outcome, a) = c.stateful(file, &ops, 2)?;
+            let mut a = c.request(&ops, 2)?;
+            if revoked(a.status) && !a.crossed {
+                // As Linux: the open alone is gone, so open again and send the write again. The program is told nothing.
+                let mut ops = Enc::default();
+                ops.word(nfs::PUTFH).opaque(&c.dir);
+                ops.words(&[nfs::OPEN, 0, BOTH, 0]).quad(c.clientid).opaque(b"o");
+                ops.words(&[1, 0, 2, 0, 2, 4, 0o600]).word(0).opaque(format!("file-{file}").as_bytes());
+                let again = c.request(&ops, 2)?;
+                if again.status == nfs::OK && !again.crossed {
+                    let mut d = Dec(&again.rest);
+                    let new = d.ok(nfs::PUTFH).and_then(|()| d.ok(nfs::OPEN)).and_then(|()| d.stateid()).map_err(GaveUp)?;
+                    if let Some(o) = c.opens.get_mut(&file) {
+                        (o.id, o.lock) = (new, None);
+                    }
+                    let mut ops = Enc::default();
+                    ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::WRITE).stateid(new);
+                    ops.quad(u64::from(block) * 8).word(0).opaque(&tag.to_be_bytes());
+                    c.history.tell(Event::Sent { client: c.n, id, at_us: c.history.now() });
+                    a = c.request(&ops, 2)?;
+                }
+            }
+            let outcome = match a.status {
+                nfs::OK => Outcome::Ok,
+                nfs::DENIED | nfs::SHARE_DENIED => Outcome::Denied,
+                s if revoked(s) => {
+                    c.lost(file);
+                    Outcome::Denied
+                }
+                s => Outcome::Status(s),
+            };
             if outcome == Outcome::Ok {
                 let mut d = Dec(&a.rest);
                 let verifier: Res<[u8; 8]> = d.ok(nfs::PUTFH).and_then(|()| d.ok(nfs::WRITE)).and_then(|()| {

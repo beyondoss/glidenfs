@@ -1,0 +1,111 @@
+{
+ "seed": 1,
+ "lease_s": 6,
+ "steps": [
+  {
+   "at_ms": 20,
+   "what": {
+    "Act": {
+     "client": 0,
+     "act": {
+      "Open": {
+       "file": 0
+      }
+     }
+    }
+   }
+  },
+  {
+   "at_ms": 300,
+   "what": {
+    "Act": {
+     "client": 0,
+     "act": {
+      "Write": {
+       "file": 0,
+       "block": 0
+      }
+     }
+    }
+   }
+  },
+  {
+   "at_ms": 500,
+   "what": {
+    "Act": {
+     "client": 0,
+     "act": {
+      "Commit": {
+       "file": 0
+      }
+     }
+    }
+   }
+  },
+  {
+   "at_ms": 1000,
+   "what": {
+    "Kill": {
+     "down_ms": 3000
+    }
+   }
+  },
+  {
+   "at_ms": 2000,
+   "what": "Copy"
+  },
+  {
+   "at_ms": 12000,
+   "what": {
+    "Act": {
+     "client": 0,
+     "act": {
+      "Write": {
+       "file": 0,
+       "block": 1
+      }
+     }
+    }
+   }
+  },
+  {
+   "at_ms": 13000,
+   "what": {
+    "Kill": {
+     "down_ms": 3000
+    }
+   }
+  },
+  {
+   "at_ms": 14000,
+   "what": "Restore"
+  },
+  {
+   "at_ms": 26000,
+   "what": {
+    "Act": {
+     "client": 0,
+     "act": {
+      "Commit": {
+       "file": 0
+      }
+     }
+    }
+   }
+  },
+  {
+   "at_ms": 27000,
+   "what": {
+    "Act": {
+     "client": 0,
+     "act": {
+      "Read": {
+       "file": 0,
+       "block": 1
+      }
+     }
+    }
+   }
+  }
+ ]
+}

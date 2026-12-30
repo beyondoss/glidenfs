@@ -31,6 +31,10 @@ pub enum What {
     Act { client: u8, act: Act },
     /// The server is killed, and started again `down_ms` later.
     Kill { down_ms: u32 },
+    /// A copy of the volume is taken. Only while no server runs.
+    Copy,
+    /// The volume goes back to that copy. Only while no server runs.
+    Restore,
     /// One client's link to the server is broken for `ms`, and then heals.
     Link { client: u8, state: LinkState, ms: u32 },
 }
