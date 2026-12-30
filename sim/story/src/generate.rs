@@ -1,4 +1,13 @@
-//! A story from a seed.
+//! A story from a seed, made to reach races often. Uniform choice does not: it makes long, dull stories.
+//!
+//! * Each seed switches on a random few of the kinds of acts and of faults (swarm testing, Groce et al., ISSTA 2012). A story with
+//!   everything on finds little: the kinds crowd one another out, and everything is failing. A quarter have no fault, half have one kind.
+//! * What happens, happens at a few *moments*: several clients act on the same file so close together that their calls land inside one
+//!   another, and a fault lands just after one of them. Between moments passes less than a lease, or more.
+//! * The story keeps track of what each client probably has open and locked, so that few steps find nothing to act on.
+//! * Each part is drawn from a stream of its own, so that a change to one does not change what the others do in the story of a seed.
+//!
+//! [`crate::reach`] counts what the stories got to.
 
 use crate::plan::{Act, BLOCKS, CLIENTS, FILES, LinkState, NAMES, Plan, Step, What};
 
@@ -6,6 +15,10 @@ use crate::plan::{Act, BLOCKS, CLIENTS, FILES, LinkState, NAMES, Plan, Step, Wha
 struct Rng(u64);
 
 impl Rng {
+    fn of(seed: u64, stream: u64) -> Self {
+        Self(seed ^ stream)
+    }
+
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -14,64 +27,262 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: u64) -> u8 {
-        (self.next() % n) as u8
+    /// In `0..n`; `n` is not zero.
+    fn below(&mut self, n: u32) -> u32 {
+        (self.next() % u64::from(n)) as u32
     }
 
-    fn up_to(&mut self, n: u64) -> u32 {
-        (self.next() % n) as u32
+    fn one_in(&mut self, n: u32) -> bool {
+        self.below(n) == 0
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len() as u32) as usize]
+    }
+}
+
+const PROFILE: u64 = 0x6e66_735f_6473_7401;
+const MOMENTS: u64 = 0x5ee6_a1b5_0d2c_9f43;
+const ACTS: u64 = 0x3a7c_91d4_6b2e_58f1;
+const FAULTS: u64 = 0x91c7_2f4e_d03a_6b85;
+const COPIES: u64 = 0x7d4e_29a1_c0b6_58f3;
+const BUSY: u64 = 0xc4a9_1d76_3e85_20fb;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Writes, reads and commits.
+    Data,
+    Locks,
+    /// Closes, and so opens again.
+    Closes,
+    ByHandle,
+    Sizes,
+    Leaves,
+    Names,
+}
+
+const KINDS: [Kind; 7] = [Kind::Data, Kind::Locks, Kind::Closes, Kind::ByHandle, Kind::Sizes, Kind::Leaves, Kind::Names];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    Kill,
+    Stop,
+    Unreadable,
+    Cut,
+    Silent,
+    LoseReplies,
+    /// The volume is copied, and later goes back to the copy.
+    Copy,
+}
+
+const TROUBLES: [Fault; 7] = [Fault::Kill, Fault::Stop, Fault::Unreadable, Fault::Cut, Fault::Silent, Fault::LoseReplies, Fault::Copy];
+
+/// What a client probably has of a file.
+#[derive(Clone, Copy, Default)]
+struct Has {
+    open: bool,
+    /// It has opened it before, and so has its filehandle.
+    known: bool,
+    locked: bool,
+    dirty: bool,
+}
+
+struct Story {
+    has: [[Has; FILES as usize]; CLIENTS as usize],
+    named: [[bool; NAMES as usize]; CLIENTS as usize],
+    kinds: Vec<(Kind, u32)>,
+    steps: Vec<Step>,
+}
+
+impl Story {
+    fn on(&self, kind: Kind) -> bool {
+        self.kinds.iter().any(|k| k.0 == kind)
+    }
+
+    /// Something `client` can do, to `file` where it is about a file.
+    fn act(&mut self, r: &mut Rng, client: u8, file: u8) -> Act {
+        let has = self.has[usize::from(client)][usize::from(file)];
+        let all: u32 = self.kinds.iter().map(|k| k.1).sum();
+        let mut at = r.below(all);
+        let kind = self.kinds.iter().find(|k| {
+            let here = at < k.1;
+            at = at.saturating_sub(k.1);
+            here
+        });
+        let block = r.below(u32::from(BLOCKS)) as u8;
+        match kind.map_or(Kind::Data, |k| k.0) {
+            Kind::Leaves if r.one_in(2) => Act::Leave,
+            Kind::Names => {
+                let (name, to) = (r.below(u32::from(NAMES)) as u8, r.below(u32::from(NAMES)) as u8);
+                // One in eight asks for what must be refused.
+                match (self.named[usize::from(client)][usize::from(name)] != r.one_in(8), r.one_in(2)) {
+                    (false, _) => Act::Make { name },
+                    (true, true) => Act::Rename { name, to },
+                    (true, false) => Act::Unlink { name },
+                }
+            }
+            Kind::Sizes if has.known => Act::Resize { file },
+            _ if !has.open => match has.known && self.on(Kind::ByHandle) && !r.one_in(4) {
+                true => Act::OpenHandle { file },
+                false => Act::Open { file },
+            },
+            Kind::Locks if !has.locked => Act::Lock { file, range: r.below(3) as u8, exclusive: !r.one_in(3) },
+            Kind::Locks if r.one_in(2) => Act::Test { file },
+            Kind::Locks => Act::Unlock { file },
+            Kind::Closes | Kind::ByHandle => Act::Close { file },
+            _ if has.dirty && r.one_in(3) => Act::Commit { file },
+            _ if r.one_in(3) => Act::Read { file, block },
+            _ => Act::Write { file, block },
+        }
+    }
+
+    fn step(&mut self, at_ms: u32, client: u8, act: Act) {
+        let c = usize::from(client);
+        let has = &mut self.has[c];
+        match act {
+            Act::Open { file } | Act::OpenHandle { file } => (has[usize::from(file)].open, has[usize::from(file)].known) = (true, true),
+            Act::Write { file, .. } => has[usize::from(file)].dirty = true,
+            Act::Commit { file } => has[usize::from(file)].dirty = false,
+            Act::Lock { file, .. } => has[usize::from(file)].locked = true,
+            Act::Unlock { file } => has[usize::from(file)].locked = false,
+            Act::Close { file } => has[usize::from(file)] = Has { known: true, ..Has::default() },
+            Act::Leave => has.iter_mut().for_each(|h| *h = Has { known: h.known, ..Has::default() }),
+            Act::Make { name } => self.named[c][usize::from(name)] = true,
+            Act::Unlink { name } => self.named[c][usize::from(name)] = false,
+            Act::Rename { name, to } if name != to && self.named[c][usize::from(name)] => {
+                (self.named[c][usize::from(name)], self.named[c][usize::from(to)]) = (false, true);
+            }
+            Act::Rename { .. } | Act::Read { .. } | Act::Test { .. } | Act::Resize { .. } => {}
+        }
+        self.steps.push(Step { at_ms, what: What::Act { client, act } });
+    }
+
+    fn fault(&mut self, at_ms: u32, what: What) {
+        self.steps.push(Step { at_ms, what });
+    }
+}
+
+/// How long a fault lasts: hardly at all, for part of a lease, about one, or long after everything ran out.
+fn lasting(r: &mut Rng, lease_ms: u32) -> u32 {
+    match r.below(4) {
+        0 => r.below(50),
+        1 => r.below(lease_ms / 2),
+        2 => lease_ms * 3 / 4 + r.below(lease_ms / 2),
+        _ => lease_ms * 2 + r.below(lease_ms),
     }
 }
 
 pub fn plan(seed: u64) -> Plan {
-    let mut r = Rng(seed ^ 0x6e66_735f_6473_7400);
-    let lease_s = [3, 6, 10][usize::from(r.below(3))];
-    let span = u64::from(lease_s) * 4_000;
-    // Few files in some stories, so that the clients meet.
-    let files = 1 + u64::from(r.below(u64::from(FILES)));
-    let mut steps = Vec::new();
-    let acts = 30 + r.up_to(50);
-    for _ in 0..acts {
-        let client = r.below(u64::from(CLIENTS));
-        let file = r.below(files);
-        let act = match r.below(21) {
-            0..=2 => Act::Open { file },
-            3..=5 => Act::Write { file, block: r.below(u64::from(BLOCKS)) },
-            6 => Act::Commit { file },
-            7..=9 => Act::Read { file, block: r.below(u64::from(BLOCKS)) },
-            10..=11 => Act::Lock { file, range: r.below(3), exclusive: r.below(3) != 0 },
-            12 => Act::Unlock { file },
-            13..=14 => Act::Test { file },
-            15 => Act::Close { file },
-            16 => Act::Make { name: r.below(u64::from(NAMES)) },
-            17 => Act::Rename { name: r.below(u64::from(NAMES)), to: r.below(u64::from(NAMES)) },
-            18 => Act::Unlink { name: r.below(u64::from(NAMES)) },
-            19 => Act::Resize { file },
-            _ => [Act::OpenHandle { file }, Act::Leave][usize::from(r.below(3) == 0)],
-        };
-        let at_ms = r.up_to(span);
-        steps.push(Step { at_ms, what: What::Act { client, act } });
-        // Now and then another client does something to the same file at that moment.
-        if r.below(5) == 0 {
-            let act = [Act::OpenHandle { file }, Act::Open { file }, Act::Resize { file }, Act::Lock { file, range: 0, exclusive: true }][usize::from(r.below(4))];
-            steps.push(Step { at_ms, what: What::Act { client: (client + 1) % CLIENTS, act } });
+    let mut r = Rng::of(seed, PROFILE);
+    let lease_s = r.pick(&[3, 6, 10]);
+    let lease_ms = lease_s * 1_000;
+    let clients = 2 + r.below(u32::from(CLIENTS) - 1) as u8;
+    let files = r.pick(&[1, 1, 2, FILES]);
+    let mut kinds: Vec<(Kind, u32)> = KINDS.into_iter().filter(|_| r.one_in(2)).map(|k| (k, 0)).collect();
+    if !kinds.iter().any(|k| matches!(k.0, Kind::Data | Kind::Locks)) {
+        kinds.push((r.pick(&[Kind::Data, Kind::Locks]), 0));
+    }
+    kinds.iter_mut().for_each(|k| k.1 = 1 + r.below(4));
+    let faults: Vec<Fault> = match r.below(4) {
+        0 => Vec::new(),
+        1 | 2 => vec![r.pick(&TROUBLES)],
+        _ => TROUBLES.into_iter().filter(|_| r.one_in(2)).collect(),
+    };
+    let mut story = Story { has: Default::default(), named: Default::default(), kinds, steps: Vec::new() };
+
+    let (mut m, mut a, mut f, mut c) = (Rng::of(seed, MOMENTS), Rng::of(seed, ACTS), Rng::of(seed, FAULTS), Rng::of(seed, COPIES));
+    // Everyone has the files open before anything happens to them.
+    for client in 0..clients {
+        for file in 0..files {
+            story.step(20 + m.below(300), client, Act::Open { file });
         }
     }
-    let faults = r.below(5);
-    for _ in 0..faults {
-        let at_ms = r.up_to(span);
-        let long = u64::from(lease_s) * 2_500;
-        let what = match r.below(5) {
-            0 => What::Kill { down_ms: if r.below(2) == 0 { r.up_to(50) } else { r.up_to(long) } },
-            4 => What::Stop { down_ms: if r.below(2) == 0 { r.up_to(50) } else { r.up_to(long) }, unreadable: (r.below(2) == 0).then(|| r.below(files)) },
-            n => What::Link {
-                client: r.below(u64::from(CLIENTS)),
-                state: [LinkState::Cut, LinkState::Silent, LinkState::LoseReplies][usize::from(n - 1)],
-                ms: if r.below(2) == 0 { r.up_to(100) } else { r.up_to(long) },
-            },
-        };
-        steps.push(Step { at_ms, what });
+    let moments = 2 + m.below(4);
+    // The copy is taken at one moment, and the volume goes back to it at a later one.
+    let copied = if faults.contains(&Fault::Copy) { c.below(moments - 1) } else { moments };
+    let back = copied + 1 + c.below((moments - 1).saturating_sub(copied).max(1));
+    let mut now = 1_000;
+    for moment in 0..moments {
+        let hot = m.below(u32::from(files)) as u8;
+        let width = m.pick(&[1, 5, 50, 500]);
+        // Half the moments come again and again, a little apart: a race of a few steps is lost far more often than it is won.
+        let rounds = if m.one_in(2) { 1 } else { 3 + m.below(8) };
+        let apart = width + m.pick(&[10, 50, 200]);
+        let cast = 2 + m.below(u32::from(clients));
+        for round in 0..rounds {
+            let at = now + round * apart;
+            let mut whens: Vec<u32> = (0..cast).map(|_| at + m.below(width)).collect();
+            whens.sort_unstable();
+            for (n, &when) in whens.iter().enumerate() {
+                // Each in turn, so that no moment is one client's alone.
+                let client = (n as u32 + moment) as u8 % clients;
+                let file = if a.one_in(5) { a.below(u32::from(files)) as u8 } else { hot };
+                let act = story.act(&mut a, client, file);
+                story.step(when, client, act);
+            }
+        }
+        // Inside one of the rounds, just after one of its acts.
+        let inside = now + f.below(rounds) * apart + f.below(width) + f.pick(&[0, 1, 5, 50]);
+        let mut longest = 0;
+        for &fault in &faults {
+            if fault == Fault::Copy {
+                if moment == copied || moment == back {
+                    let down_ms = 400 + c.below(lease_ms);
+                    story.fault(inside, What::Kill { down_ms });
+                    story.fault(inside + 200, if moment == copied { What::Copy } else { What::Restore });
+                    longest = longest.max(down_ms);
+                }
+                continue;
+            }
+            if faults.len() > 1 && f.one_in(2) {
+                continue;
+            }
+            let ms = lasting(&mut f, lease_ms);
+            longest = longest.max(ms);
+            let client = f.below(u32::from(clients)) as u8;
+            let link = |state| What::Link { client, state, ms };
+            story.fault(inside, match fault {
+                Fault::Kill | Fault::Copy => What::Kill { down_ms: ms },
+                Fault::Stop => What::Stop { down_ms: ms, unreadable: None },
+                Fault::Unreadable => What::Stop { down_ms: ms, unreadable: Some(hot) },
+                Fault::Cut => link(LinkState::Cut),
+                Fault::Silent => link(LinkState::Silent),
+                Fault::LoseReplies => link(LinkState::LoseReplies),
+            });
+            // One cut off so long has probably lost all it had.
+            if matches!(fault, Fault::Cut | Fault::Silent | Fault::LoseReplies) && ms > lease_ms {
+                story.has[usize::from(client)].iter_mut().for_each(|h| *h = Has { known: h.known, ..Has::default() });
+            }
+        }
+        // The next comes while this one's fault lasts, just after it, in the grace that follows it, or when all of that is over.
+        let ended = now + rounds * apart;
+        now = match m.below(5) {
+            0 => ended + m.below(200),
+            1 => inside + longest / 2,
+            2 => inside + longest + m.below(300),
+            3 => inside + longest + lease_ms / 2,
+            _ => inside + longest + lease_ms * 3 / 2,
+        }
+        .max(ended);
     }
+    // In half the stories one client is at work all the time, so that a fault always meets a call.
+    let mut b = Rng::of(seed, BUSY);
+    if b.one_in(2) {
+        let client = b.below(u32::from(clients)) as u8;
+        let file = b.below(u32::from(files)) as u8;
+        let every = (now / 40).max(b.pick(&[50, 200, 800]));
+        for n in 1..=now / every {
+            let block = b.below(u32::from(BLOCKS)) as u8;
+            let act = match b.below(6) {
+                0 => Act::Open { file },
+                1 => Act::Commit { file },
+                2 => Act::Read { file, block },
+                _ => Act::Write { file, block },
+            };
+            story.fault(1_000 + n * every, What::Act { client, act });
+        }
+    }
+    let mut steps = story.steps;
     steps.sort_by_key(|s| s.at_ms);
     Plan { seed, lease_s, steps }
 }

@@ -85,6 +85,10 @@ pub(crate) struct Client {
     /// Which of its own names are there; `None` when it cannot know.
     names: [Option<bool>; NAMES as usize],
     written: u64,
+    /// Calls written down.
+    asked: u64,
+    /// The returns to a copy its names are known since.
+    returns: u32,
 }
 
 impl Client {
@@ -107,6 +111,8 @@ impl Client {
             unstable: BTreeMap::new(),
             names: [Some(false); NAMES as usize],
             written: 0,
+            asked: 0,
+            returns: 0,
         }
     }
 
@@ -225,10 +231,10 @@ impl Client {
         }
     }
 
-    fn lost(&mut self, file: u8) {
+    fn lost(&mut self, file: u8, status: u32) {
         if let Some(open) = self.opens.remove(&file) {
             self.unstable.remove(&file);
-            self.history.tell(Event::Lost { client: self.n, object: open.object, at_us: self.history.now() });
+            self.history.tell(Event::Lost { client: self.n, object: open.object, status, at_us: self.history.now() });
         }
     }
 
@@ -246,7 +252,7 @@ impl Client {
                 ops.words(&[nfs::OPEN, 0, BOTH, 0]).quad(self.clientid).opaque(b"o").words(&[0, 1, 0]);
                 let Some(a) = self.in_session(&ops, 2)? else { continue 'session };
                 if a.status != nfs::OK {
-                    self.lost(file);
+                    self.lost(file, a.status);
                     continue;
                 }
                 let mut d = Dec(&a.rest);
@@ -255,7 +261,7 @@ impl Client {
                     let ops = self.lock_new(&open, lock.range, lock.exclusive, true);
                     let Some(a) = self.in_session(&ops, 2)? else { continue 'session };
                     if a.status != nfs::OK {
-                        self.lost(file);
+                        self.lost(file, a.status);
                         continue;
                     }
                     let id = granted(&a).map_err(GaveUp)?;
@@ -330,6 +336,7 @@ impl Client {
     }
 
     fn call_as(&mut self, id: u64, op: Op, f: impl FnOnce(&mut Self) -> Result<(Outcome, bool), GaveUp>) -> Result<Outcome, GaveUp> {
+        self.asked += 1;
         self.history.tell(Event::Asked { client: self.n, id, at_us: self.history.now(), op });
         match f(self) {
             Ok((outcome, resent)) => {
@@ -351,7 +358,7 @@ impl Client {
             nfs::OK => Outcome::Ok,
             nfs::DENIED | nfs::SHARE_DENIED => Outcome::Denied,
             s if revoked(s) => {
-                self.lost(file);
+                self.lost(file, s);
                 Outcome::Denied
             }
             s => Outcome::Status(s),
@@ -361,6 +368,17 @@ impl Client {
 
     /// Carry out one step. A step without a target does nothing.
     pub(crate) fn act(&mut self, act: Act) -> Result<(), GaveUp> {
+        let asked = self.asked;
+        self.carry_out(act)?;
+        if self.asked == asked {
+            let what = format!("{act:?}");
+            let act = what.split([' ', '{']).next().unwrap_or_default().to_string();
+            self.history.tell(Event::Skipped { client: self.n, act, at_us: self.history.now() });
+        }
+        Ok(())
+    }
+
+    fn carry_out(&mut self, act: Act) -> Result<(), GaveUp> {
         match act {
             Act::Open { file } => self.open(file, false),
             Act::OpenHandle { file } => self.open(file, true),
@@ -439,6 +457,11 @@ impl Client {
 
     /// A change to the client's own names, whose answer it knows beforehand unless it lost count.
     fn namespace(&mut self, op: Op, ops: &Enc, count: u32, expected: Option<u32>, after: &[(u8, bool)]) -> Result<(), GaveUp> {
+        // Its names are as they were in the copy, whichever that was.
+        let expected = expected.filter(|_| self.returns == self.history.returns());
+        if self.returns != self.history.returns() {
+            (self.returns, self.names) = (self.history.returns(), [None; NAMES as usize]);
+        }
         let touched: Vec<u8> = match op {
             Op::Rename { name, to } => vec![name, to],
             Op::Make { name } | Op::Unlink { name } => vec![name],
@@ -543,7 +566,7 @@ impl Client {
                 nfs::OK => Outcome::Ok,
                 nfs::DENIED | nfs::SHARE_DENIED => Outcome::Denied,
                 s if revoked(s) => {
-                    c.lost(file);
+                    c.lost(file, s);
                     Outcome::Denied
                 }
                 s => Outcome::Status(s),
@@ -647,7 +670,7 @@ impl Client {
 
     fn leave(&mut self) -> Result<(), GaveUp> {
         for file in 0..sim_story::plan::FILES {
-            self.act(Act::Close { file })?;
+            self.carry_out(Act::Close { file })?;
         }
         // The session may be lost on the way, and with it the certainty that nothing is left.
         self.renew()?;
@@ -705,7 +728,7 @@ impl Client {
             Ok(match status.map_err(GaveUp)? {
                 nfs::OK => (Outcome::Ok, a.resent),
                 s if revoked(s) => {
-                    c.lost(file);
+                    c.lost(file, s);
                     (Outcome::Denied, a.resent)
                 }
                 s => (Outcome::Status(s), a.resent),

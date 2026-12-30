@@ -9,6 +9,8 @@ use std::time::Instant;
 struct Seen {
     ids: u64,
     objects: Vec<Vec<u8>>,
+    /// How often the volume went back to a copy.
+    returns: u32,
 }
 
 #[derive(Clone)]
@@ -30,6 +32,14 @@ impl History {
         let mut seen = self.seen.lock().expect("no panic");
         seen.ids += 1;
         seen.ids
+    }
+
+    pub(crate) fn restored(&self) {
+        self.seen.lock().expect("no panic").returns += 1;
+    }
+
+    pub(crate) fn returns(&self) -> u32 {
+        self.seen.lock().expect("no panic").returns
     }
 
     pub(crate) fn object(&self, fh: &[u8]) -> Object {

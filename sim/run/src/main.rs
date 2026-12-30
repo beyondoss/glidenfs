@@ -11,9 +11,9 @@
 
 mod world;
 
-use sim_story::history::{Event, Op, Outcome};
+use sim_story::history::Event;
 use sim_story::plan::Plan;
-use sim_story::{generate, shrink};
+use sim_story::{generate, reach, shrink};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,64 +43,22 @@ fn marks(told: &Told) -> std::collections::BTreeSet<String> {
     told.stderr.lines().filter(|l| l.starts_with("@@")).map(str::to_string).collect()
 }
 
-fn situations(plan: &Plan, told: &Told) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    let h = &told.history;
-    let mut any = |name: &'static str, yes: bool| {
-        if yes {
-            out.push(name);
-        }
-    };
-    let answered = |f: &dyn Fn(&Outcome, bool) -> bool| h.iter().any(|e| matches!(e, Event::Answered { outcome, resent, .. } if f(outcome, *resent)));
-    let killed = h.iter().any(|e| matches!(e, Event::Killed { .. }));
-    let mut open = BTreeMap::new();
-    let mut mid = false;
-    for e in h {
-        match e {
-            Event::Asked { id, .. } => drop(open.insert(*id, ())),
-            Event::Answered { id, .. } => drop(open.remove(id)),
-            Event::Killed { .. } => mid |= !open.is_empty(),
-            _ => {}
+/// How many steps of each kind the plans had, and how many found nothing to act on.
+type Steps = BTreeMap<String, (u64, u64)>;
+
+fn count(steps: &mut Steps, plan: &Plan, told: &Told) {
+    for s in &plan.steps {
+        if let sim_story::plan::What::Act { act, .. } = s.what {
+            let what = format!("{act:?}");
+            steps.entry(what.split([' ', '{']).next().unwrap_or_default().to_string()).or_default().0 += 1;
         }
     }
-    any("server killed", killed);
-    any("server killed with a call unanswered", mid);
-    any("a call resent in its session", answered(&|_, resent| resent));
-    any("a lock or share denied", answered(&|o, _| *o == Outcome::Denied));
-    any("state lost", h.iter().any(|e| matches!(e, Event::Lost { .. })));
-    any("state held across a restart", {
-        let at = h.iter().position(|e| matches!(e, Event::Started { .. }));
-        at.is_some_and(|at| h[at..].iter().any(|e| matches!(e, Event::Asked { op: Op::Test { .. } | Op::Unlock { .. }, .. })))
-    });
-    any("server stopped and started with what it saved", h.iter().any(|e| matches!(e, Event::Stopped { clean: true, .. })));
-    any("a file unreadable at a start", plan.steps.iter().any(|s| matches!(s.what, sim_story::plan::What::Stop { unreadable: Some(_), .. })));
-    any("a client left", h.iter().any(|e| matches!(e, Event::Asked { op: Op::Leave, .. })));
-    any("a size set", h.iter().any(|e| matches!(e, Event::Asked { op: Op::Resize { .. }, .. })));
-    any("a link broken", plan.steps.iter().any(|s| matches!(s.what, sim_story::plan::What::Link { .. })));
-    any("a lock granted", {
-        let locks: BTreeMap<u64, ()> = h.iter().filter_map(|e| match e {
-            Event::Asked { id, op: Op::Lock { .. }, .. } => Some((*id, ())),
-            _ => None,
-        }).collect();
-        h.iter().any(|e| matches!(e, Event::Answered { id, outcome: Outcome::Ok, .. } if locks.contains_key(id)))
-    });
-    out
+    for e in &told.history {
+        if let Event::Skipped { act, .. } = e {
+            steps.entry(act.clone()).or_default().1 += 1;
+        }
+    }
 }
-
-const EVERY_SITUATION: [&str; 12] = [
-    "server stopped and started with what it saved",
-    "a file unreadable at a start",
-    "a client left",
-    "a size set",
-    "server killed",
-    "server killed with a call unanswered",
-    "a call resent in its session",
-    "a lock or share denied",
-    "state lost",
-    "state held across a restart",
-    "a link broken",
-    "a lock granted",
-];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -111,6 +69,7 @@ fn main() {
             let found: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::default();
             let reached: Mutex<BTreeMap<&str, u64>> = Mutex::default();
             let marked: Mutex<BTreeMap<String, Vec<u64>>> = Mutex::default();
+            let steps: Mutex<Steps> = Mutex::default();
             all(number(1), number(2), |seed| {
                 let plan = generate::plan(seed);
                 let told = world.play(&plan);
@@ -118,7 +77,8 @@ fn main() {
                     marked.lock().expect("no panic").entry(m).or_default().push(seed);
                 }
                 let mut reached = reached.lock().expect("no panic");
-                for s in situations(&plan, &told) {
+                count(&mut steps.lock().expect("no panic"), &plan, &told);
+                for s in reach::reach(&told.history) {
                     *reached.entry(s).or_default() += 1;
                 }
                 if let Some(v) = &told.violation {
@@ -137,8 +97,16 @@ fn main() {
                 println!("  MARK {m}: {} stories, {:?}", seeds.len(), &seeds[..seeds.len().min(12)]);
             }
             let reached = reached.into_inner().expect("no panic");
-            for s in EVERY_SITUATION {
-                println!("  reached in {:>4}: {s}", reached.get(s).copied().unwrap_or(0));
+            let steps = steps.into_inner().expect("no panic");
+            let (drawn, idle) = steps.values().fold((0, 0), |a, s| (a.0 + s.0, a.1 + s.1));
+            println!("  {drawn} steps, {idle} found nothing to act on:");
+            for (act, (drawn, idle)) in steps {
+                println!("    {act}: {idle} of {drawn}");
+            }
+            let never: Vec<_> = reach::SITUATIONS.iter().filter(|s| !reached.contains_key(*s)).collect();
+            println!("  NEVER REACHED: {never:?}");
+            for s in reach::SITUATIONS {
+                println!("  reached in {:>5}: {s}", reached.get(s).copied().unwrap_or(0));
             }
         }
         Some("same") => {

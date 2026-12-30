@@ -19,6 +19,9 @@ pub struct Violation {
     pub text: String,
 }
 
+/// NFS4ERR_STALE.
+const STALE: u32 = 70;
+
 fn broke(rule: &str, kind: &str, text: String) -> Violation {
     Violation { rule: rule.into(), kind: kind.into(), text }
 }
@@ -54,10 +57,10 @@ fn calls(history: &[Event]) -> BTreeMap<u64, Call> {
 pub fn judge(history: &[Event]) -> Result<(), Violation> {
     let calls = calls(history);
     answered(history)?;
-    reads(&calls)?;
+    reads(history, &calls)?;
     locks(history, &calls)?;
     kept(history)?;
-    refused(&calls)
+    refused(history, &calls)
 }
 
 fn answered(history: &[Event]) -> Result<(), Violation> {
@@ -72,7 +75,29 @@ fn answered(history: &[Event]) -> Result<(), Violation> {
     }
 }
 
-fn reads(calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
+/// Whether the write `w` (asked, done, tag, client) may be gone at `now`, for the volume went back to a copy taken before it was answered.
+/// Its client can know: the next COMMIT has another verifier, and it writes again. So a write that its client had not committed, and commits
+/// after the return without writing it again, must be there.
+fn gone(history: &[Event], calls: &BTreeMap<u64, Call>, object: Object, w: &(u64, u64, u64, u64), now: u64) -> bool {
+    let mut copied = None;
+    let mut back = None;
+    for e in history {
+        match e {
+            Event::Copied { at_us } => copied = Some(*at_us),
+            Event::Restored { at_us } if *at_us < now && *at_us > w.1 && copied.is_some_and(|c| c < w.1) => back = back.or(Some(*at_us)),
+            _ => {}
+        }
+    }
+    let Some(back) = back else { return false };
+    let mine = |c: &&Call| u64::from(c.client) == w.3 && c.outcome == Some(Outcome::Ok);
+    let commit = |from: u64, to: u64| calls.values().filter(mine).filter(|c| c.op == Op::Commit { object } && c.asked >= from && c.done < to).map(|c| c.done).min();
+    let lost = history.iter().any(|e| matches!(e, Event::Lost { client, object: o, at_us, .. } if u64::from(*client) == w.3 && *o == object && *at_us > w.1));
+    let again = calls.values().any(|c| c.asked > back && matches!(c.op, Op::Write { tag, .. } if tag == w.2));
+    let promised = commit(w.1, back).is_none() && !lost && !again && commit(back, now).is_some();
+    !promised
+}
+
+fn reads(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
     let mut writes: BTreeMap<(Object, u8), Vec<(u64, u64, u64, u64)>> = BTreeMap::new();
     let mut commits: BTreeMap<(u8, Object), Vec<u64>> = BTreeMap::new();
     for c in calls.values() {
@@ -90,9 +115,11 @@ fn reads(calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
         let (Op::Read { object, block }, Some(Outcome::Value(seen))) = (&c.op, &c.outcome) else { continue };
         let of = writes.get(&(*object, *block)).map_or(&[][..], Vec::as_slice);
         // A write is passed over once another began after it ended and ended before this read began.
-        let passed = |w: &(u64, u64, u64, u64)| of.iter().find(|n| n.0 > w.1 && n.1 < c.asked);
+        // One the volume went back behind passes over nothing.
+        let stands = |n: &(u64, u64, u64, u64)| n.1 < c.asked && !gone(history, calls, *object, n, c.done);
+        let passed = |w: &(u64, u64, u64, u64)| of.iter().find(|n| n.0 > w.1 && stands(n));
         let newer: Option<(u64, u64)> = if *seen == 0 {
-            of.iter().find(|w| w.1 < c.asked).map(|w| (w.2, w.3))
+            of.iter().find(|w| stands(w)).map(|w| (w.2, w.3))
         } else {
             let tagged: Vec<_> = of.iter().filter(|w| w.2 == *seen).collect();
             if tagged.is_empty() || tagged.iter().all(|w| w.0 > c.done) {
@@ -142,7 +169,7 @@ fn locks(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation
             .filter(|u| matches!(&u.op, Op::Unlock { object: o } | Op::Close { object: o } if o == object))
             .map(|u| u.asked);
         let lost = history.iter().filter_map(|e| match e {
-            Event::Lost { client, object: o, at_us } if *client == c.client && o == object && *at_us >= c.done => Some(*at_us),
+            Event::Lost { client, object: o, at_us, .. } if *client == c.client && o == object && *at_us >= c.done => Some(*at_us),
             _ => None,
         });
         let until = released.chain(lost).min().unwrap_or(u64::MAX);
@@ -198,7 +225,7 @@ fn kept(history: &[Event]) -> Result<(), Violation> {
     });
     let Some(lease) = lease else { return Ok(()) };
     for e in history {
-        let Event::Lost { client, object, at_us } = e else { continue };
+        let Event::Lost { client, object, status, at_us } = e else { continue };
         let (mut cut, mut since, mut restored) = (0, None, false);
         for f in history {
             match f {
@@ -211,16 +238,23 @@ fn kept(history: &[Event]) -> Result<(), Violation> {
             }
         }
         cut += since.map_or(0, |s| at_us - s);
-        if !restored && cut < lease / 3 {
-            return Err(broke("locks", "lost-for-nothing", format!("client {client} was told at {at_us} us that it no longer holds file {object}, and was cut off for {cut} us of a lease of {lease}")));
+        // What the disk could not read at that moment could not be given back.
+        let unread = history.iter().any(|f| matches!(f, Event::Unreadable { at_us: from } if from <= at_us
+            && !history.iter().any(|g| matches!(g, Event::Readable { at_us: to } if to > from && to + 200_000 < *at_us))));
+        if !restored && !(unread && *status == STALE) && cut < lease / 3 {
+            return Err(broke("locks", "lost-for-nothing", format!("client {client} was told at {at_us} us that it no longer holds file {object} (status {status}), and was cut off for {cut} us of a lease of {lease}")));
         }
     }
     Ok(())
 }
 
-fn refused(calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
+fn refused(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
     for (id, c) in calls {
         let Some(Outcome::Status(status)) = c.outcome else { continue };
+        // A file made after the copy is not there once the volume went back.
+        if status == STALE && history.iter().any(|e| matches!(e, Event::Restored { at_us } if *at_us < c.done)) {
+            continue;
+        }
         let rule = if matches!(c.op, Op::Make { .. } | Op::Rename { .. } | Op::Unlink { .. }) { "once" } else { "refused" };
         let what = format!("{:?}", c.op);
         let kind = format!("{}-{status}", what.split([' ', '{']).next().unwrap_or("op"));

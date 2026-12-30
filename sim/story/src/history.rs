@@ -44,13 +44,19 @@ pub enum Event {
     /// The client gave up: no answer came for this long after every fault had healed.
     Unanswered { client: u8, id: u64, at_us: u64, why: String },
     /// The client was told it no longer holds what it held of this file: its lease ran out, or a reclaim was refused.
-    Lost { client: u8, object: Object, at_us: u64 },
+    /// `status`: what the server answered.
+    Lost { client: u8, object: Object, status: u32, at_us: u64 },
     /// The call was sent again as a new request, under a new open.
     Sent { client: u8, id: u64, at_us: u64 },
     Killed { at_us: u64 },
     Started { at_us: u64 },
     /// The server stopped when told to, and said whether it saved everything.
     Stopped { clean: bool, at_us: u64 },
+    /// The disk cannot read one of the files, until `Readable`.
+    Unreadable { at_us: u64 },
+    Readable { at_us: u64 },
+    /// A step of the plan found nothing to act on.
+    Skipped { client: u8, act: String, at_us: u64 },
     /// A copy of the volume was taken, or the volume went back to it.
     Copied { at_us: u64 },
     Restored { at_us: u64 },

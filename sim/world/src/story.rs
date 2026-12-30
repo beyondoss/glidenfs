@@ -23,9 +23,10 @@ fn machine(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-type Files = std::collections::BTreeMap<PathBuf, Vec<u8>>;
+/// `None`: a directory.
+type Files = std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>;
 
-/// Every file under `at` with its bytes.
+/// Every directory under `at`, and every file with its bytes.
 fn files(at: &Path) -> std::io::Result<Files> {
     let mut out = Files::new();
     let mut entries: Vec<_> = std::fs::read_dir(at)?.map(|e| e.map(|e| e.path())).collect::<Result<_, _>>()?;
@@ -33,9 +34,10 @@ fn files(at: &Path) -> std::io::Result<Files> {
     for path in entries {
         if path.is_dir() {
             out.extend(files(&path)?);
+            out.insert(path, None);
         } else {
             let bytes = std::fs::read(&path)?;
-            out.insert(path, bytes);
+            out.insert(path, Some(bytes));
         }
     }
     Ok(out)
@@ -43,13 +45,19 @@ fn files(at: &Path) -> std::io::Result<Files> {
 
 /// Each file holds what it held in the copy. In place, so that it is the same file to its clients, as in a copy of the disk.
 fn restore(at: &Path, copy: &Files) -> std::io::Result<()> {
-    for path in files(at)?.into_keys() {
-        if !copy.contains_key(&path) {
-            std::fs::remove_file(path)?;
+    // Backwards, a directory comes after what is in it.
+    for (path, was) in files(at)?.into_iter().rev().filter(|(path, _)| !copy.contains_key(path)) {
+        match was {
+            Some(_) => std::fs::remove_file(path)?,
+            None => std::fs::remove_dir(path)?,
         }
     }
-    for (path, bytes) in copy {
-        std::fs::write(path, bytes)?;
+    for (path, was) in copy {
+        match was {
+            Some(bytes) => std::fs::write(path, bytes)?,
+            None if path.is_dir() => {}
+            None => std::fs::create_dir(path)?,
+        }
     }
     Ok(())
 }
@@ -186,9 +194,16 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
                 if server.is_none() {
                     starts += 1;
                     proc = starts;
-                    simos::unreadable(bad.take());
+                    let unread = bad.take();
+                    if unread.is_some() {
+                        history.tell(Event::Unreadable { at_us: history.now() });
+                    }
+                    simos::unreadable(unread);
                     server = Some(begin(images.next().ok_or("no image left")?, starts, &std::mem::take(&mut words))?);
                     simos::unreadable(None);
+                    if unread.is_some() {
+                        history.tell(Event::Readable { at_us: history.now() });
+                    }
                     history.tell(Event::Started { at_us: history.now() });
                 }
             }
@@ -201,7 +216,13 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
             Turn::Restore => {
                 if let (None, Some(copy)) = (&server, &copy) {
                     restore(&root, copy).map_err(|e| format!("a restore: {e}"))?;
-                    words = " restored".into();
+                    // Nobody reclaims what the copy says they held: a launcher says so, and without one the records are the restorer's
+                    // to remove (ARCHITECTURE.md, "Starting from an older copy").
+                    match std::fs::remove_file(root.join("v000/.glidenfs-clients")) {
+                        Err(e) if !launched && e.kind() != std::io::ErrorKind::NotFound => return Err(format!("the client records: {e}")),
+                        _ => words = " restored".into(),
+                    }
+                    history.restored();
                     history.tell(Event::Restored { at_us: history.now() });
                 }
             }
