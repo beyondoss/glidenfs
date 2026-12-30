@@ -56,6 +56,8 @@ pub enum LinkState {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Act {
     Open { file: u8 },
+    /// An open that lets nobody else have the file open.
+    OpenAlone { file: u8 },
     /// An open by filehandle, of a file it had open before.
     OpenHandle { file: u8 },
     /// Set the file's size, under no open: to more than anything written, so no write is cut off.
@@ -68,6 +70,10 @@ pub enum Act {
     /// TEST_STATEID of the lock held: the client asks whether it still has it.
     Test { file: u8 },
     Close { file: u8 },
+    /// GETATTR of the file's change value.
+    Look { file: u8 },
+    /// Take the file's name away, whoever has it open. The next open by name makes another file.
+    Remove { file: u8 },
     /// Close everything, destroy the session and the client ID, each on a connection of its own, and join again.
     Leave,
     Make { name: u8 },

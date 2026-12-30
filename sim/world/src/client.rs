@@ -18,6 +18,8 @@ const ADMIN_REVOKED: u32 = 10047;
 const DEADSESSION: u32 = 10078;
 const DELEG_REVOKED: u32 = 10087;
 const LOCK: u32 = 12;
+const GETATTR: u32 = 9;
+const FILE_OPEN: u32 = 10046;
 /// EXCHANGE_ID: the server knows this client, and what it holds.
 const CONFIRMED: u32 = 0x8000_0000;
 const LOCKED: u32 = 10012;
@@ -37,6 +39,8 @@ struct Open {
     id: StateId,
     object: Object,
     lock: Option<Lock>,
+    /// OPEN4_SHARE_DENY: 0, or both.
+    deny: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +93,8 @@ pub(crate) struct Client {
     asked: u64,
     /// The returns to a copy its names are known since.
     returns: u32,
+    /// The call under way is a CLOSE.
+    closing: bool,
 }
 
 impl Client {
@@ -113,6 +119,7 @@ impl Client {
             written: 0,
             asked: 0,
             returns: 0,
+            closing: false,
         }
     }
 
@@ -249,7 +256,7 @@ impl Client {
                 let Some(mut open) = self.opens.get(&file).cloned() else { continue };
                 let mut ops = Enc::default();
                 ops.word(nfs::PUTFH).opaque(&open.fh);
-                ops.words(&[nfs::OPEN, 0, BOTH, 0]).quad(self.clientid).opaque(b"o").words(&[0, 1, 0]);
+                ops.words(&[nfs::OPEN, 0, BOTH, open.deny]).quad(self.clientid).opaque(b"o").words(&[0, 1, 0]);
                 let Some(a) = self.in_session(&ops, 2)? else { continue 'session };
                 if a.status != nfs::OK {
                     self.lost(file, a.status);
@@ -357,6 +364,8 @@ impl Client {
         let outcome = match a.status {
             nfs::OK => Outcome::Ok,
             nfs::DENIED | nfs::SHARE_DENIED => Outcome::Denied,
+            // Closed by this very call, in the session that was lost.
+            s if revoked(s) && a.crossed && self.closing => Outcome::Ok,
             s if revoked(s) => {
                 self.lost(file, s);
                 Outcome::Denied
@@ -380,8 +389,11 @@ impl Client {
 
     fn carry_out(&mut self, act: Act) -> Result<(), GaveUp> {
         match act {
-            Act::Open { file } => self.open(file, false),
-            Act::OpenHandle { file } => self.open(file, true),
+            Act::Open { file } => self.open(file, false, false),
+            Act::OpenAlone { file } => self.open(file, false, true),
+            Act::OpenHandle { file } => self.open(file, true, false),
+            Act::Look { file } => self.look(file),
+            Act::Remove { file } => self.remove(file),
             Act::Resize { file } => self.resize(file),
             Act::Leave => self.leave(),
             Act::Write { file, block } => {
@@ -413,11 +425,14 @@ impl Client {
                 let Some(object) = self.opens.get(&file).map(|o| o.object) else { return Ok(()) };
                 self.commit(file)?;
                 self.call(Op::Close { object }, |c| {
-                    let (outcome, a) = c.stateful(file, 2, |_, open| {
+                    c.closing = true;
+                    let sent = c.stateful(file, 2, |_, open| {
                         let mut ops = Enc::default();
                         ops.word(nfs::PUTFH).opaque(&open.fh).words(&[nfs::CLOSE, 0]).stateid(open.id);
                         Some(ops)
-                    })?;
+                    });
+                    c.closing = false;
+                    let (outcome, a) = sent?;
                     c.opens.remove(&file);
                     // A CLOSE answered in a second session finds what the first one closed.
                     Ok((if a.crossed { Outcome::Ok } else { outcome }, a.resent))
@@ -490,15 +505,17 @@ impl Client {
         .map(drop)
     }
 
-    fn open(&mut self, file: u8, by_handle: bool) -> Result<(), GaveUp> {
+    fn open(&mut self, file: u8, by_handle: bool, alone: bool) -> Result<(), GaveUp> {
         let handle = self.handles.get(&file).cloned();
         if self.opens.contains_key(&file) || by_handle && handle.is_none() {
             return Ok(());
         }
-        self.call(Op::Open { file }, |c| {
+        let id = self.history.id();
+        let deny = if alone { BOTH } else { 0 };
+        self.call_as(id, Op::Open { file, by_handle, alone }, |c| {
             let mut ops = Enc::default();
             ops.word(nfs::PUTFH).opaque(handle.as_ref().filter(|_| by_handle).unwrap_or(&c.dir));
-            ops.words(&[nfs::OPEN, 0, BOTH, 0]).quad(c.clientid).opaque(b"o");
+            ops.words(&[nfs::OPEN, 0, BOTH, deny]).quad(c.clientid).opaque(b"o");
             if by_handle {
                 // OPEN4_NOCREATE, CLAIM_FH.
                 ops.words(&[0, 4]);
@@ -522,10 +539,11 @@ impl Client {
                 d.ok(nfs::GETFH)?;
                 Ok((id, d.opaque(128)?.to_vec()))
             })();
-            let (id, fh) = read.map_err(GaveUp)?;
+            let (stateid, fh) = read.map_err(GaveUp)?;
             let object = c.history.object(&fh);
+            c.history.tell(Event::Named { client: c.n, id, object });
             c.handles.insert(file, fh.clone());
-            c.opens.insert(file, Open { fh, id, object, lock: None });
+            c.opens.insert(file, Open { fh, id: stateid, object, lock: None, deny });
             Ok((Outcome::Ok, a.resent))
         })
         .map(drop)
@@ -543,11 +561,12 @@ impl Client {
             })?;
             let Some(mut a) = sent else { return Ok((Outcome::Denied, false)) };
             if revoked(a.status) && !a.crossed {
-                // As Linux: the open alone is gone, so open again and send the write again. The program is told nothing.
+                // As Linux: the open alone is gone, so open the same file again and send the write again. The program is told nothing.
                 let mut ops = Enc::default();
-                ops.word(nfs::PUTFH).opaque(&c.dir);
-                ops.words(&[nfs::OPEN, 0, BOTH, 0]).quad(c.clientid).opaque(b"o");
-                ops.words(&[1, 0, 2, 0, 2, 4, 0o600]).word(0).opaque(format!("file-{file}").as_bytes());
+                ops.word(nfs::PUTFH).opaque(&open.fh);
+                ops.words(&[nfs::OPEN, 0, BOTH, open.deny]).quad(c.clientid).opaque(b"o");
+                // OPEN4_NOCREATE, CLAIM_FH.
+                ops.words(&[0, 4]);
                 let again = c.request(&ops, 2)?;
                 if again.status == nfs::OK && !again.crossed {
                     let mut d = Dec(&again.rest);
@@ -635,6 +654,44 @@ impl Client {
             let data = data.map_err(GaveUp)?;
             value[..data.len()].copy_from_slice(&data);
             Ok((Outcome::Value(u64::from_be_bytes(value)), a.resent))
+        })
+        .map(drop)
+    }
+
+    fn look(&mut self, file: u8) -> Result<(), GaveUp> {
+        let Some(fh) = self.handles.get(&file).cloned() else { return Ok(()) };
+        let object = self.history.object(&fh);
+        self.call(Op::Look { object }, |c| {
+            let mut ops = Enc::default();
+            // `change` is attribute 3.
+            ops.word(nfs::PUTFH).opaque(&fh).words(&[GETATTR, 1, 1 << 3]);
+            let a = c.request(&ops, 2)?;
+            if a.status != nfs::OK {
+                return Ok((Outcome::Status(a.status), a.resent));
+            }
+            let mut d = Dec(&a.rest);
+            let change = d.ok(nfs::PUTFH).and_then(|()| d.ok(GETATTR)).and_then(|()| d.bitmap()).and_then(|_| {
+                d.word()?;
+                d.quad()
+            });
+            Ok((Outcome::Value(change.map_err(GaveUp)?), a.resent))
+        })
+        .map(drop)
+    }
+
+    fn remove(&mut self, file: u8) -> Result<(), GaveUp> {
+        self.call(Op::Remove { file }, |c| {
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&c.dir).word(nfs::REMOVE).opaque(format!("file-{file}").as_bytes());
+            let a = c.request(&ops, 2)?;
+            let outcome = match a.status {
+                nfs::OK => Outcome::Ok,
+                // It may have been taken away by this call, sent in the session that was lost.
+                nfs::NOENT if a.crossed => Outcome::Ok,
+                nfs::NOENT | FILE_OPEN | nfs::SHARE_DENIED => Outcome::Denied,
+                s => Outcome::Status(s),
+            };
+            Ok((outcome, a.resent))
         })
         .map(drop)
     }
@@ -741,7 +798,12 @@ impl Client {
     pub(crate) fn finish(&mut self) -> Result<(), GaveUp> {
         for file in 0..sim_story::plan::FILES {
             self.test(file)?;
-            self.open(file, false)?;
+            // One who shuts the others out would keep them from looking.
+            if self.opens.get(&file).is_some_and(|o| o.deny != 0) {
+                self.carry_out(Act::Close { file })?;
+            }
+            self.look(file)?;
+            self.open(file, false, false)?;
             for block in 0..sim_story::plan::BLOCKS {
                 self.read(file, block)?;
             }

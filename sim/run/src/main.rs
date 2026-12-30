@@ -60,6 +60,20 @@ fn count(steps: &mut Steps, plan: &Plan, told: &Told) {
     }
 }
 
+/// What a failed story said, in `failures/` of the working directory: not every failure can be played again. The first of each kind are kept.
+fn keep(plan: &Plan, told: &Told) {
+    let Some(v) = &told.violation else { return };
+    let kind = format!("{}-{}", v.rule, v.kind).replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+    let dir = std::path::Path::new("failures");
+    std::fs::create_dir_all(dir).expect("a directory for failures");
+    let kept = std::fs::read_dir(dir).expect("just made").flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&kind)).count();
+    if kept < 5 {
+        let history: String = told.history.iter().map(|e| format!("{e:?}\n")).collect();
+        let json = serde_json::to_string(plan).expect("a plan is data");
+        std::fs::write(dir.join(format!("{kind}-seed-{}.txt", plan.seed)), format!("{}\n{json}\n{history}\n{}", v.text, told.stderr)).expect("a file for the failure");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let number = |n: usize| args.get(n).and_then(|a| a.parse::<u64>().ok()).expect("a number");
@@ -91,6 +105,7 @@ fn main() {
                     *reached.entry(s).or_default() += 1;
                 }
                 if let Some(v) = &told.violation {
+                    keep(&plan, &told);
                     found.lock().expect("no panic").entry((v.rule.clone(), v.kind.clone())).or_default().push((seed, v.text.clone()));
                 }
             });

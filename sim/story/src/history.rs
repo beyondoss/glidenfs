@@ -7,7 +7,7 @@ pub type Object = u32;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Op {
-    Open { file: u8 },
+    Open { file: u8, by_handle: bool, alone: bool },
     Write { object: Object, block: u8, tag: u64 },
     Commit { object: Object },
     Read { object: Object, block: u8 },
@@ -16,6 +16,10 @@ pub enum Op {
     Test { object: Object },
     Close { object: Object },
     Resize { object: Object },
+    /// What it saw is the change value.
+    Look { object: Object },
+    /// Denied: there was no such name.
+    Remove { file: u8 },
     Leave,
     Make { name: u8 },
     Rename { name: u8, to: u8 },
@@ -41,6 +45,8 @@ pub enum Event {
     Asked { client: u8, id: u64, at_us: u64, op: Op },
     /// `resent`: sent more than once on the same slot and sequence id, in the same session.
     Answered { client: u8, id: u64, at_us: u64, outcome: Outcome, resent: bool },
+    /// The OPEN `id` was of this file.
+    Named { client: u8, id: u64, object: Object },
     /// The client gave up: no answer came for this long after every fault had healed.
     Unanswered { client: u8, id: u64, at_us: u64, why: String },
     /// The client was told it no longer holds what it held of this file: its lease ran out, or a reclaim was refused.

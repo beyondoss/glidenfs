@@ -6,6 +6,9 @@
 //! * `locks`: two clients never hold conflicting locks.
 //! * `once`: a call answered once is not done twice after a resend: a rename, unlink or create of a client's own name answers as
 //!   the one execution does.
+//! * `change`: a file's change value never goes back, and a write moves it.
+//! * `shares`: nobody has a file open beside a client that opened it alone.
+//! * `gone`: a file without a name stays for whoever has it open, and leaves with the last of them.
 //! * `refused`: no call is refused that nothing in the story gives a reason to refuse.
 
 use crate::history::{Event, Object, Op, Outcome};
@@ -59,7 +62,11 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
     answered(history)?;
     reads(history, &calls)?;
     locks(history, &calls)?;
-    kept(history)?;
+    kept(history, &calls)?;
+    changes(history, &calls)?;
+    let opens = opens(history, &calls);
+    shares(history, &opens)?;
+    gone_files(history, &calls, &opens)?;
     refused(history, &calls)
 }
 
@@ -122,6 +129,11 @@ fn reads(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation
             of.iter().find(|w| stands(w)).map(|w| (w.2, w.3))
         } else {
             let tagged: Vec<_> = of.iter().filter(|w| w.2 == *seen).collect();
+            // A file whose name was gone comes back from a copy as another file, with what was in the first.
+            let other = tagged.is_empty() && writes.values().flatten().any(|w| w.2 == *seen);
+            if other && history.iter().any(|e| matches!(e, Event::Restored { at_us } if *at_us < c.done)) {
+                continue;
+            }
             if tagged.is_empty() || tagged.iter().all(|w| w.0 > c.done) {
                 return Err(broke("read", "made-up", format!("call {id} read {seen:#x} of file {object} block {block}, which no write had sent")));
             }
@@ -232,7 +244,7 @@ fn unread(history: &[Event], from: u64, to: u64) -> bool {
 
 /// A client the server can hear keeps what it holds, over every restart: only a client cut off for a good part of a lease, or a volume that
 /// went back to a copy, is a reason to lose it.
-fn kept(history: &[Event]) -> Result<(), Violation> {
+fn kept(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
     let lease = history.iter().find_map(|e| match e {
         Event::Began { lease_s } => Some(u64::from(*lease_s) * 1_000_000),
         _ => None,
@@ -240,6 +252,10 @@ fn kept(history: &[Event]) -> Result<(), Violation> {
     let Some(lease) = lease else { return Ok(()) };
     for e in history {
         let Event::Lost { client, object, status, at_us } = e else { continue };
+        // Of a file with no name only the open keeps it, and a restart ends that.
+        if nameless(history, calls, *object, *at_us) && restarted(history, 0, *at_us) {
+            continue;
+        }
         let (mut cut, mut since, mut restored) = (0, None, false);
         for f in history {
             match f {
@@ -259,10 +275,143 @@ fn kept(history: &[Event]) -> Result<(), Violation> {
     Ok(())
 }
 
+pub(crate) fn object(op: &Op) -> Option<Object> {
+    match op {
+        Op::Write { object, .. } | Op::Commit { object } | Op::Read { object, .. } | Op::Lock { object, .. } | Op::Unlock { object } | Op::Test { object }
+        | Op::Close { object } | Op::Resize { object } | Op::Look { object } => Some(*object),
+        Op::Open { .. } | Op::Leave | Op::Make { .. } | Op::Rename { .. } | Op::Unlink { .. } | Op::Remove { .. } => None,
+    }
+}
+
+/// Whether the name of `object` may have been taken away before `at`.
+fn nameless(history: &[Event], calls: &BTreeMap<u64, Call>, object: Object, at: u64) -> bool {
+    history.iter().any(|e| match e {
+        Event::Named { id, object: o, .. } if *o == object => {
+            let Some(Call { op: Op::Open { file, .. }, .. }) = calls.get(id) else { return false };
+            calls.values().any(|r| r.op == Op::Remove { file: *file } && r.asked < at && r.outcome != Some(Outcome::Denied))
+        }
+        _ => false,
+    })
+}
+
+/// Whether the server ended, or began, in `from..=to`.
+fn restarted(history: &[Event], from: u64, to: u64) -> bool {
+    history.iter().any(|e| matches!(e, Event::Killed { at_us } | Event::Stopped { at_us, .. } | Event::Started { at_us } if (from..=to).contains(at_us)))
+}
+
+/// Of the first change value a later one: no lower, and another if a write came between.
+fn changes(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
+    let looks: Vec<(Object, u64, u64, u64)> = calls.values().filter_map(|c| match (&c.op, &c.outcome) {
+        (Op::Look { object }, Some(Outcome::Value(v))) => Some((*object, c.asked, c.done, *v)),
+        _ => None,
+    }).collect();
+    for a in &looks {
+        for b in looks.iter().filter(|b| b.0 == a.0 && b.1 > a.2) {
+            let back = history.iter().any(|e| matches!(e, Event::Restored { at_us } if (a.1..b.2).contains(at_us)));
+            if b.3 < a.3 && !back {
+                return Err(broke("change", "went-back", format!("file {} had change value {:#x} at {} us and {:#x} at {}", a.0, a.3, a.2, b.3, b.1)));
+            }
+            let wrote = calls.values().any(|w| matches!(w.op, Op::Write { object, .. } if object == a.0) && w.outcome == Some(Outcome::Ok) && w.asked > a.2 && w.done < b.1);
+            if b.3 == a.3 && wrote {
+                return Err(broke("change", "unmoved", format!("file {} had change value {:#x} at {} us, was written, and had it still at {}", a.0, a.3, a.2, b.1)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One client's open of a file: from when it was asked, and answered, until the client itself ended it or was told it is lost.
+struct Opened {
+    client: u8,
+    object: Object,
+    alone: bool,
+    asked: u64,
+    done: u64,
+    /// Until its CLOSE was asked, or the loss told.
+    until: u64,
+    /// When its CLOSE was answered.
+    closed: Option<u64>,
+}
+
+fn opens(history: &[Event], calls: &BTreeMap<u64, Call>) -> Vec<Opened> {
+    history.iter().filter_map(|e| {
+        let Event::Named { client, id, object } = e else { return None };
+        let c = calls.get(id)?;
+        let close = calls.values().filter(|u| u.client == *client && u.op == Op::Close { object: *object } && u.asked >= c.done).min_by_key(|u| u.asked);
+        let lost = history.iter().filter_map(|e| match e {
+            Event::Lost { client: l, object: o, at_us, .. } if l == client && o == object && *at_us >= c.done => Some(*at_us),
+            _ => None,
+        }).min().unwrap_or(u64::MAX);
+        Some(Opened {
+            client: *client,
+            object: *object,
+            alone: matches!(c.op, Op::Open { alone: true, .. }),
+            asked: c.asked,
+            done: c.done,
+            until: close.map_or(u64::MAX, |u| u.asked).min(lost),
+            closed: close.filter(|u| u.outcome == Some(Outcome::Ok) && u.asked < lost).map(|u| u.done),
+        })
+    }).collect()
+}
+
+fn shares(history: &[Event], opens: &[Opened]) -> Result<(), Violation> {
+    for a in opens {
+        for b in opens.iter().filter(|b| b.client != a.client && b.object == a.object && (a.alone || b.alone) && b.asked > a.done && b.done < a.until) {
+            // What a client that was cut off had may be given away.
+            let heard = !history.iter().any(|e| matches!(e, Event::Link { client, at_us, .. } if *client == a.client && *at_us < b.done));
+            let back = history.iter().any(|e| matches!(e, Event::Restored { at_us } if *at_us < b.done));
+            if heard && !back {
+                return Err(broke("shares", "two-openers", format!("client {} opened file {} at {} us beside client {}, which had it open since {}{}", b.client, a.object, b.done, a.client, a.done, if a.alone { " alone" } else { "" })));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn gone_files(history: &[Event], calls: &BTreeMap<u64, Call>, opens: &[Opened]) -> Result<(), Violation> {
+    for (id, c) in calls {
+        let Some(object) = object(&c.op) else { continue };
+        let of = || opens.iter().filter(|o| o.object == object);
+        if c.outcome == Some(Outcome::Status(STALE)) && nameless(history, calls, object, c.done) {
+            if let Some(o) = of().find(|o| o.client == c.client && o.done <= c.asked && c.done <= o.until && !restarted(history, o.asked, c.done) && !cut(history, o.client, o.asked, c.done)) {
+                return Err(broke("gone", "taken-from-its-holder", format!("call {id} of client {} {:?} was answered {STALE}, and it had the file open since {}", c.client, c.op, o.done)));
+            }
+        }
+        // Answered as if it were there, after its name went and then the last who had it open.
+        let there = matches!((&c.op, &c.outcome), (Op::Look { .. }, Some(Outcome::Value(_))) | (Op::Resize { .. }, Some(Outcome::Ok)));
+        let removed = history.iter().filter_map(|e| match e {
+            Event::Named { id, object: o, .. } if *o == object => calls.get(id),
+            _ => None,
+        }).all(|n| {
+            let Op::Open { file, .. } = n.op else { return false };
+            // Its name can only be this file's if it was opened by that name, and is gone if a REMOVE after that found one.
+            calls.values().any(|r| r.op == Op::Remove { file } && r.outcome == Some(Outcome::Ok) && r.asked > n.done && r.done < c.asked)
+        });
+        let back = history.iter().any(|e| matches!(e, Event::Restored { at_us } if *at_us < c.done));
+        if there && removed && !back && of().next().is_some() && of().all(|o| o.closed.is_some_and(|at| at < c.asked)) {
+            return Err(broke("gone", "still-there", format!("call {id} of client {} {:?} was answered, after the file's name and every open of it were gone", c.client, c.op)));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the client's link was touched in `from..=to`.
+fn cut(history: &[Event], client: u8, from: u64, to: u64) -> bool {
+    history.iter().any(|e| matches!(e, Event::Link { client: c, at_us, .. } if *c == client && (from..=to).contains(at_us)))
+}
+
 fn refused(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
     for (id, c) in calls {
         let Some(Outcome::Status(status)) = c.outcome else { continue };
         if status == STALE && unread(history, c.asked, c.done) {
+            continue;
+        }
+        // So it is with one whose name was taken away; `gone_files` judges those who had it open.
+        let taken = match &c.op {
+            Op::Open { file, by_handle: true, .. } => calls.values().any(|r| r.op == Op::Remove { file: *file } && r.asked < c.done),
+            op => object(op).is_some_and(|o| nameless(history, calls, o, c.done)),
+        };
+        if status == STALE && taken {
             continue;
         }
         // A file made after the copy is not there once the volume went back.

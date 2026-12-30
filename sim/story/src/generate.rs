@@ -59,9 +59,15 @@ enum Kind {
     Sizes,
     Leaves,
     Names,
+    /// Change values.
+    Looks,
+    /// Names taken from files that others have open.
+    Removes,
+    /// Opens that shut the others out.
+    Alone,
 }
 
-const KINDS: [Kind; 7] = [Kind::Data, Kind::Locks, Kind::Closes, Kind::ByHandle, Kind::Sizes, Kind::Leaves, Kind::Names];
+const KINDS: [Kind; 10] = [Kind::Data, Kind::Locks, Kind::Closes, Kind::ByHandle, Kind::Sizes, Kind::Leaves, Kind::Names, Kind::Looks, Kind::Removes, Kind::Alone];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -126,6 +132,9 @@ impl Story {
                 }
             }
             Kind::Sizes if has.known => Act::Resize { file },
+            Kind::Looks if has.known => Act::Look { file },
+            Kind::Removes if r.one_in(3) => Act::Remove { file },
+            Kind::Alone if !has.open => Act::OpenAlone { file },
             _ if !has.open => match has.known && self.on(Kind::ByHandle) && !r.one_in(4) {
                 true => Act::OpenHandle { file },
                 false => Act::Open { file },
@@ -133,7 +142,7 @@ impl Story {
             Kind::Locks if !has.locked => Act::Lock { file, range: r.below(3) as u8, exclusive: !r.one_in(3) },
             Kind::Locks if r.one_in(2) => Act::Test { file },
             Kind::Locks => Act::Unlock { file },
-            Kind::Closes | Kind::ByHandle => Act::Close { file },
+            Kind::Closes | Kind::ByHandle | Kind::Alone => Act::Close { file },
             _ if has.dirty && r.one_in(3) => Act::Commit { file },
             _ if r.one_in(3) => Act::Read { file, block },
             _ => Act::Write { file, block },
@@ -144,7 +153,7 @@ impl Story {
         let c = usize::from(client);
         let has = &mut self.has[c];
         match act {
-            Act::Open { file } | Act::OpenHandle { file } => (has[usize::from(file)].open, has[usize::from(file)].known) = (true, true),
+            Act::Open { file } | Act::OpenAlone { file } | Act::OpenHandle { file } => (has[usize::from(file)].open, has[usize::from(file)].known) = (true, true),
             Act::Write { file, .. } => has[usize::from(file)].dirty = true,
             Act::Commit { file } => has[usize::from(file)].dirty = false,
             Act::Lock { file, .. } => has[usize::from(file)].locked = true,
@@ -156,7 +165,7 @@ impl Story {
             Act::Rename { name, to } if name != to && self.named[c][usize::from(name)] => {
                 (self.named[c][usize::from(name)], self.named[c][usize::from(to)]) = (false, true);
             }
-            Act::Rename { .. } | Act::Read { .. } | Act::Test { .. } | Act::Resize { .. } => {}
+            Act::Rename { .. } | Act::Read { .. } | Act::Test { .. } | Act::Resize { .. } | Act::Look { .. } | Act::Remove { .. } => {}
         }
         self.steps.push(Step { at_ms, what: What::Act { client, act } });
     }
@@ -182,7 +191,7 @@ pub fn plan(seed: u64) -> Plan {
     let lease_ms = lease_s * 1_000;
     let clients = 2 + r.below(u32::from(CLIENTS) - 1) as u8;
     let files = r.pick(&[1, 1, 2, FILES]);
-    let mut kinds: Vec<(Kind, u32)> = KINDS.into_iter().filter(|_| r.one_in(2)).map(|k| (k, 0)).collect();
+    let mut kinds: Vec<(Kind, u32)> = KINDS.into_iter().filter(|_| r.below(5) < 2).map(|k| (k, 0)).collect();
     if !kinds.iter().any(|k| matches!(k.0, Kind::Data | Kind::Locks)) {
         kinds.push((r.pick(&[Kind::Data, Kind::Locks]), 0));
     }

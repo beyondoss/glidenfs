@@ -1,10 +1,11 @@
 //! The situations where bugs have been, and in which of them a story really was, from its history alone. One that no story of a run was in
 //! is a hole in the simulator, however green the run.
 
+use crate::check::object;
 use crate::history::{Event, Object, Op, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SITUATIONS: [&str; 35] = [
+pub const SITUATIONS: [&str; 41] = [
     "kill during a WRITE",
     "kill during a COMMIT",
     "kill during an OPEN",
@@ -40,14 +41,13 @@ pub const SITUATIONS: [&str; 35] = [
     "a write answered after the copy, and gone",
     "a commit after going back to a copy",
     "names changed after going back to a copy",
+    "a file's name taken away while another client has it open",
+    "a file without a name read or written by its holder",
+    "a file without a name kept over a restart",
+    "a removed file made again while the old one is open",
+    "a change value asked again after a write",
+    "an open refused beside one that is alone",
 ];
-
-fn object(op: &Op) -> Option<Object> {
-    match op {
-        Op::Write { object, .. } | Op::Commit { object } | Op::Read { object, .. } | Op::Lock { object, .. } | Op::Unlock { object } | Op::Test { object } | Op::Close { object } | Op::Resize { object } => Some(*object),
-        Op::Open { .. } | Op::Leave | Op::Make { .. } | Op::Rename { .. } | Op::Unlink { .. } => None,
-    }
-}
 
 struct Call<'a> {
     client: u8,
@@ -207,7 +207,7 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
             }
             for (x, y) in [(a.op, b.op), (b.op, a.op)] {
                 out.insert(match (x, y) {
-                    (Op::Open { file: f }, Op::Open { file: g }) if f == g => "two at once on a file: OPEN and OPEN",
+                    (Op::Open { file: f, .. }, Op::Open { file: g, .. }) if f == g => "two at once on a file: OPEN and OPEN",
                     (Op::Open { .. }, Op::Close { .. }) => "two at once on a file: OPEN and CLOSE",
                     (Op::Open { .. }, Op::Resize { .. }) => "two at once on a file: OPEN and a size",
                     (Op::Close { .. }, Op::Resize { .. }) => "two at once on a file: CLOSE and a size",
@@ -219,6 +219,41 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
                 });
             }
         }
+    }
+    let mut has: BTreeMap<(u8, Object), (u8, u64, u64)> = BTreeMap::new();
+    for e in history {
+        if let Event::Named { client, id, object } = e
+            && let Some(Call { op: Op::Open { file, .. }, done, .. }) = calls.get(id)
+        {
+            let until = calls.values().filter(|c| c.client == *client && *c.op == Op::Close { object: *object } && c.asked >= *done).map(|c| c.asked).min();
+            has.insert((*client, *object), (*file, *done, until.unwrap_or(u64::MAX)));
+        }
+    }
+    for r in calls.values().filter(ok) {
+        let Op::Remove { file } = r.op else { continue };
+        for ((client, object), (_, from, until)) in has.iter().filter(|(_, h)| h.0 == *file && h.1 < r.asked && h.2 > r.done) {
+            if *client != r.client {
+                out.insert("a file's name taken away while another client has it open");
+            }
+            if calls.values().any(|c| c.client == *client && c.asked > r.done && c.asked < *until && matches!(c.op, Op::Read { object: o, .. } | Op::Write { object: o, .. } if o == object)) {
+                out.insert("a file without a name read or written by its holder");
+            }
+            if history.iter().any(|e| matches!(e, Event::Killed { at_us } | Event::Stopped { at_us, .. } if *at_us > r.done && at_us < until)) {
+                out.insert("a file without a name kept over a restart");
+            }
+            if has.iter().any(|((_, o), h)| o != object && h.0 == *file && h.1 > *from && h.1 < *until) {
+                out.insert("a removed file made again while the old one is open");
+            }
+        }
+    }
+    for w in calls.values().filter(ok).filter(|w| matches!(w.op, Op::Write { .. })) {
+        let look = |c: &&Call| matches!(c.op, Op::Look { .. }) && object(c.op) == object(w.op);
+        if calls.values().filter(look).any(|c| c.done < w.asked) && calls.values().filter(look).any(|c| c.asked > w.done) {
+            out.insert("a change value asked again after a write");
+        }
+    }
+    if calls.values().any(|c| matches!(c.op, Op::Open { .. }) && c.outcome == Some(&Outcome::Denied)) {
+        out.insert("an open refused beside one that is alone");
     }
     debug_assert!(out.iter().all(|s| SITUATIONS.contains(s)));
     out
