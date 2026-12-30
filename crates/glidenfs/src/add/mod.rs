@@ -99,7 +99,7 @@ fn answer(server: &OwnedFd, add: &Add) -> io::Result<()> {
     let down = format!("DOWN {address} {port}");
     let mut buffer = [0; ANSWER_MAX];
     loop {
-        let len = handover::message(server, &mut buffer)?.len;
+        let len = handover::message(server, &mut buffer, handover::Empty::Wait)?.len;
         if len == 0 {
             return Err(io::Error::other("the server closed the control socket"));
         }

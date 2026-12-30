@@ -6,6 +6,7 @@
 //!
 //! Roles of this binary as in `restart.rs`: the parent mounts, each server is
 //! a child, and each waiting program is one too.
+#![allow(clippy::disallowed_methods, reason = "a test may panic")]
 #[allow(dead_code, reason = "each test uses what it needs")]
 mod guest;
 use glidenfs_client::fuse::{

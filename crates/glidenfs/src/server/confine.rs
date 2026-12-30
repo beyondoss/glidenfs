@@ -95,6 +95,10 @@ const KEPT_OF_HOST: [&str; 2] = ["/sys/dev/block", "/proc/fs/ext4"];
 /// processes alone, for `/proc/self`. Volumes arrive as detached mounts, so
 /// nothing is looked up by a path of the host after this but what
 /// [`KEPT_OF_HOST`] names, read-only.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "umask and chdir are the process's: once, before any other thread"
+)]
 pub(super) fn isolate() -> io::Result<()> {
     // A client applies its own umask; the server's would strip bits from what
     // a caller makes, and close the directories below to the ids it acts as.

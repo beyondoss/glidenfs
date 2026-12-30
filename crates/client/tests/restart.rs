@@ -7,6 +7,7 @@
 //! the parent that mounts, and the parent runs it as each server, handing over
 //! the device and the slots as stdin and stdout. No test harness: it would
 //! print into the slots.
+#![allow(clippy::disallowed_methods, reason = "a test may panic")]
 #![allow(clippy::indexing_slicing, reason = "fixed buffers of this test")]
 #[allow(dead_code, reason = "each test uses what it needs")]
 mod guest;

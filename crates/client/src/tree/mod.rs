@@ -302,6 +302,7 @@ impl Tree {
         self.learn_sparing(folder, name, handle, attr, Some(folder))
     }
 
+    #[allow(clippy::disallowed_macros, reason = "debug builds only")]
     fn learn_sparing(
         &mut self,
         folder: NodeId,
@@ -441,6 +442,7 @@ impl Tree {
     }
 
     /// Forget the names of `folder`, before they are all learnt again.
+    #[allow(clippy::disallowed_macros, reason = "debug builds only")]
     pub fn refill(&mut self, folder: NodeId) -> Result<()> {
         // One forgotten here would be learnt again as a second node.
         debug_assert!(

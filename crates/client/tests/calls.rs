@@ -4,6 +4,7 @@
 //!
 //! Roles of this binary as in `restart.rs`: run under `sudo -n` it mounts,
 //! starts a server and makes the calls.
+#![allow(clippy::disallowed_methods, reason = "a test may panic")]
 #[allow(dead_code, reason = "each test uses what it needs")]
 mod guest;
 use glidenfs_client::fuse::{

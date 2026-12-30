@@ -176,23 +176,24 @@ impl Control {
     /// client that has gone is forgotten.
     pub(super) fn read(&mut self, client: ClientId) -> Option<(Line, Vec<OwnedFd>)> {
         let held = self.clients.get_mut(&client)?;
-        let message = match handover::message(&held.socket, &mut self.command) {
-            Ok(message) => message,
-            Err(e) => {
-                // `ConnectionReset`, said once: it has gone with messages of
-                // ours unread, and what it sent is still to be read.
-                if !matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionReset
-                ) {
-                    report(format_args!("control: {e}"));
-                    self.clients.remove(&client);
+        let message =
+            match handover::message(&held.socket, &mut self.command, handover::Empty::Refuse) {
+                Ok(message) => message,
+                Err(e) => {
+                    // `ConnectionReset`, said once: it has gone with messages of
+                    // ours unread, and what it sent is still to be read.
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionReset
+                    ) {
+                        report(format_args!("control: {e}"));
+                        self.clients.remove(&client);
+                    }
+                    return None;
                 }
-                return None;
-            }
-        };
+            };
         let empty = message.len == 0 && message.fds.is_empty() && message.cut.is_none();
         if empty && hung_up(&held.socket) {
             self.clients.remove(&client);

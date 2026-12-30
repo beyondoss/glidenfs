@@ -522,12 +522,14 @@ fn created_objects_carry_the_requested_mode_whatever_the_umask() -> Res<()> {
     let mut c = Client::new(2)?;
     let mut mode = Enc::default();
     mode.word(0o777);
+    #[allow(clippy::disallowed_methods, reason = "this process's own test")]
     let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let made = [
         create(&mut c, 2, b"", b"dir", (&[0, MODE], &mode.0)),
         create(&mut c, 7, b"", b"fifo", (&[0, MODE], &mode.0)),
         create(&mut c, 6, b"", b"sock", (&[0, MODE], &mode.0)),
     ];
+    #[allow(clippy::disallowed_methods, reason = "this process's own test")]
     rustix::process::umask(previous);
     for made in made {
         let fh = made?.map_err(|s| format!("CREATE: {s}"))?;

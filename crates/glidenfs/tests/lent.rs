@@ -1173,6 +1173,7 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     // Folders made here are walked by other ids (`only_what_runs`), and
+    #[allow(clippy::disallowed_methods, reason = "this process's own test")]
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
     let dir = || variable(DIR).map(PathBuf::from);
     match std::env::var(ROLE).as_deref() {

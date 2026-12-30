@@ -8,6 +8,7 @@
 //! cache and with it; both runs must come out as their column says, so what the
 //! cache breaks stays red . `guest.sh` runs this as PID 1
 //! of the 6.1 guest.
+#![allow(clippy::disallowed_methods, reason = "a test may panic")]
 #![allow(clippy::indexing_slicing, reason = "fixed buffers of this test")]
 mod cells;
 #[path = "../guest/mod.rs"]

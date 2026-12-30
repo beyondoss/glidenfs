@@ -37,7 +37,7 @@ pub(super) fn segment_header(owner: OwnerId) -> Vec<u8> {
 /// The owner a segment of this layout names, if `page` starts one.
 pub(super) fn segment_owner(page: &[u8]) -> Option<OwnerId> {
     let found = page.get(..SEGMENT_HEADER)?;
-    let (kind, owner) = found.split_at(SEGMENT_HEADER - 16);
+    let (kind, owner) = found.split_at_checked(SEGMENT_HEADER - 16)?;
     let ours = segment_header(OwnerId(0));
     (Some(kind) == ours.get(..kind.len())).then(|| {
         owner
@@ -74,6 +74,7 @@ fn checksum(length: u32, stamp: &[u8], change: &[u8]) -> [u8; CHECKSUM] {
     out
 }
 
+#[allow(clippy::disallowed_methods, reason = "eight bytes each")]
 fn stamp_bytes(stamp: &Stamp) -> [u8; STAMP] {
     let numbers = [
         stamp.position.0,
@@ -116,6 +117,7 @@ fn stamp_read(bytes: &[u8]) -> Option<Stamp> {
 
 /// Make an entry of `out`, which is [`HEADER`] bytes of room and then the
 /// change: fill the room and pad to whole pages.
+#[allow(clippy::disallowed_methods, reason = "cut to the length of the part")]
 pub(super) fn seal(stamp: &Stamp, out: &mut Vec<u8>) -> io::Result<()> {
     let change = out.get(HEADER..).ok_or(io::ErrorKind::InvalidInput)?;
     let length = u32::try_from(change.len()).map_err(|_| io::ErrorKind::InvalidInput)?;

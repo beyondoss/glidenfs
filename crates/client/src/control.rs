@@ -62,7 +62,7 @@ fn message(of: u32, body: &[u8]) -> Vec<u8> {
 /// One message: its word, its body and its descriptors.
 fn read(socket: impl AsFd) -> io::Result<(u32, Vec<u8>, Vec<OwnedFd>)> {
     let mut bytes = vec![0; MESSAGE];
-    let got = unix::message(socket, &mut bytes)?;
+    let got = unix::message(socket, &mut bytes, unix::Empty::Wait)?;
     if got.cut.is_some() {
         return Err(io::Error::other("a message was cut short"));
     }

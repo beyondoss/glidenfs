@@ -40,8 +40,10 @@ impl Manager {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = rustix::fs::unlink(&path);
+        #[allow(clippy::disallowed_methods, reason = "this process's own test")]
         let before = rustix::process::umask(Mode::RWXG | Mode::RWXO);
         let socket = UnixDatagram::bind(&path);
+        #[allow(clippy::disallowed_methods, reason = "this process's own test")]
         rustix::process::umask(before);
         let socket = socket?;
         socket.set_nonblocking(true)?;

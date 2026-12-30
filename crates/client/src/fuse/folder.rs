@@ -12,6 +12,7 @@
 use super::Config;
 use super::abi::{self, opcode};
 use super::reply::{self, Stat};
+use glidenfs_wire::unix;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{CWD, Mode, OFlags},
@@ -124,19 +125,7 @@ fn send(line: &OwnedFd, folder: &OwnedFd) -> io::Result<()> {
 }
 
 fn receive(line: &OwnedFd) -> io::Result<OwnedFd> {
-    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
-    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-    let mut byte = [0; 1];
-    rustix::net::recvmsg(
-        line,
-        &mut [std::io::IoSliceMut::new(&mut byte)],
-        &mut ancillary,
-        RecvFlags::CMSG_CLOEXEC,
-    )?;
-    let folder = ancillary.drain().find_map(|message| match message {
-        RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
-        _ => None,
-    });
+    let got = unix::message(line, &mut [0; 1], unix::Empty::Wait)?;
+    let folder = got.fds.into_iter().next();
     folder.ok_or_else(|| io::Error::other("the folder was not opened"))
 }

@@ -12,6 +12,11 @@
 //! objects the guest kernel knows), [`holder`] and [`owner`] (the ownership
 //! kernels over the log), [`link`] (the line that sends it) and [`cache`] (what
 //! the guest kernel may answer without us).
+// One process serves every mount, so a panic in shipped code ends a mount at
+// best: nothing asserts, and clippy.toml lists the calls that panic.
+#![cfg_attr(not(test), deny(clippy::disallowed_macros))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod cache;
 pub mod control;
 pub mod fuse;

@@ -192,6 +192,7 @@ impl InitOut {
 }
 
 /// `fields` one after another: all of a layout of `N` bytes, padding too.
+#[allow(clippy::disallowed_macros, reason = "debug builds only")]
 pub(super) fn packed<const N: usize>(fields: &[&[u8]]) -> [u8; N] {
     debug_assert_eq!(fields.iter().map(|f| f.len()).sum::<usize>(), N);
     let mut out = [0; N];
@@ -229,6 +230,10 @@ pub(super) fn notify(device: BorrowedFd<'_>, out: &mut [u8], code: i32, data: &[
 
 /// ENOENT, the request is no longer waiting, is not an error: its caller gave
 /// up, or a dead server had answered it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the lengths are those `out` was cut to"
+)]
 fn write(
     device: BorrowedFd<'_>,
     out: &mut [u8],

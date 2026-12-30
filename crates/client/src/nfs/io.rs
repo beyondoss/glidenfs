@@ -74,6 +74,7 @@ impl Client {
 
     /// `named` is asked for each send: a new session gives an open another
     /// stateid.
+    #[allow(clippy::disallowed_methods, reason = "both are cut to one length")]
     fn read_at(
         &self,
         named: &dyn Fn() -> Result<Target>,

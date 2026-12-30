@@ -102,4 +102,9 @@ disallowed-methods = [
     { path = "alloc::vec::Vec::remove", reason = "panics past the end" },
     { path = "core::cell::RefCell::borrow_mut", reason = "panics if borrowed: try_borrow_mut" },
     { path = "std::thread::spawn", reason = "panics when no thread can be made: thread::Builder" },
+    { path = "rustix::process::umask", reason = "it is the whole process's: a file another thread makes meanwhile gets it too" },
+    { path = "std::env::set_current_dir", reason = "it is the whole process's" },
+    { path = "rustix::process::chdir", reason = "it is the whole process's" },
+    { path = "rustix::process::fchdir", reason = "it is the whole process's" },
+    { path = "rustix::net::recvmsg", reason = "glidenfs_wire::unix::message says whether it may block" },
 ]

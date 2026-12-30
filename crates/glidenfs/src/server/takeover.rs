@@ -10,7 +10,7 @@ use glidenfs_kernels::handover::{
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{MemfdFlags, Mode, memfd_create},
+    fs::{MemfdFlags, memfd_create},
     net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
         sockopt::{self, Timeout},
@@ -135,7 +135,7 @@ fn send(socket: &OwnedFd, message: &Message, fds: &[BorrowedFd<'_>]) -> io::Resu
 fn receive(socket: &OwnedFd) -> io::Result<Option<(Message, Vec<OwnedFd>)>> {
     let mut bytes = vec![0; MESSAGE];
     let read = loop {
-        match handover::message(socket, &mut bytes) {
+        match handover::message(socket, &mut bytes, handover::Empty::Wait) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(None),
             read => break read?,
@@ -188,10 +188,7 @@ pub(super) fn door(control: &Path, args: &[OsString]) -> io::Result<Door> {
         _ => {}
     }
     let listener = socket()?;
-    let before = rustix::process::umask(Mode::RWXG | Mode::RWXO | Mode::XUSR);
-    let bound = rustix::net::bind(&listener, &SocketAddrUnix::new(&path)?);
-    rustix::process::umask(before);
-    bound?;
+    glidenfs_wire::unix::bind_private(&listener, &SocketAddrUnix::new(&path)?)?;
     rustix::net::listen(&listener, 1)?;
     Ok(Door {
         listener,

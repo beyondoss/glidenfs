@@ -42,11 +42,16 @@ pub fn bind(path: &Path) -> io::Result<OwnedFd> {
         Err(e) => return Err(e.into()),
     }
     let socket = socket(SocketFlags::NONBLOCK)?;
-    let before = rustix::process::umask(Mode::RWXG | Mode::RWXO | Mode::XUSR);
-    let bound = rustix::net::bind(&socket, &address);
-    rustix::process::umask(before);
-    bound?;
+    bind_private(&socket, &address)?;
     Ok(socket)
+}
+
+/// Bind `socket` at `address`, mode 0600 from the first. The file takes the
+/// mode of the socket, so the process's umask is left alone: another thread may
+/// be making a file.
+pub fn bind_private(socket: impl AsFd, address: &SocketAddrUnix) -> rustix::io::Result<()> {
+    rustix::fs::fchmod(&socket, Mode::RUSR | Mode::WUSR)?;
+    rustix::net::bind(socket, address)
 }
 
 /// The most descriptors one message carries: the kernel takes 253.
@@ -87,15 +92,29 @@ pub enum Cut {
     Descriptors,
 }
 
+/// What to do when nothing has come.
+#[derive(Clone, Copy)]
+pub enum Empty {
+    /// Wait for it: only on a thread that has nothing else to serve.
+    Wait,
+    /// [`io::ErrorKind::WouldBlock`].
+    Refuse,
+}
+
 /// One read of `socket` into `payload`.
-pub fn message(socket: impl AsFd, payload: &mut [u8]) -> io::Result<Message> {
+#[allow(clippy::disallowed_methods, reason = "the one place that receives")]
+pub fn message(socket: impl AsFd, payload: &mut [u8], empty: Empty) -> io::Result<Message> {
+    let flags = match empty {
+        Empty::Wait => RecvFlags::CMSG_CLOEXEC,
+        Empty::Refuse => RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT,
+    };
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
     let message = recvmsg(
         socket,
         &mut [IoSliceMut::new(payload)],
         &mut ancillary,
-        RecvFlags::CMSG_CLOEXEC,
+        flags,
     )?;
     let fds = ancillary
         .drain()

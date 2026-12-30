@@ -536,6 +536,7 @@ impl Slot {
 
     /// Copy `from`'s request here if it fits. Its length goes last, so a
     /// process that dies half way leaves this buffer free.
+    #[allow(clippy::disallowed_methods, reason = "both are the same range")]
     pub(super) fn copy_from(&mut self, from: &Slot) -> bool {
         let Some(len) = from.header().map(|h| h.len) else {
             return false;
