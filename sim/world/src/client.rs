@@ -3,9 +3,9 @@
 //! (write again), and writes down what it was answered.
 
 use crate::history::History;
-use crate::wire::{Conn, Dec, Enc, ReplyLimits, Res, StateId, create_session_op, nfs};
+use crate::wire::{Conn, Dec, Enc, Header, ReplyLimits, Res, StateId, call_record_as, compound_args, create_session_op, nfs, parse_compound, parse_reply};
 use sim_story::history::{Event, Object, Op, Outcome};
-use sim_story::plan::{Act, NAMES};
+use sim_story::plan::{Act, NAMES, Pair};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,8 @@ pub(crate) struct Client {
     clientid: u64,
     session: Option<[u8; 16]>,
     seq: u32,
+    /// The same of the second slot, which only [`Client::together`] uses.
+    second: u32,
     /// When the last SEQUENCE was answered: its lease runs from no earlier than when that was sent.
     renewed: Instant,
     dir: Vec<u8>,
@@ -109,6 +111,7 @@ impl Client {
             clientid: 0,
             session: None,
             seq: 0,
+            second: 0,
             renewed: Instant::now(),
             dir: Vec::new(),
             opens: BTreeMap::new(),
@@ -157,14 +160,14 @@ impl Client {
                 let mut d = Dec(&results);
                 let read = d.ok(nfs::EXCHANGE_ID).and_then(|()| Ok((d.quad()?, d.word()?, d.word()?)));
                 let (clientid, first, flags) = read.map_err(GaveUp)?;
-                let ops = create_session_op(clientid, first, 1, ReplyLimits { response: 1 << 20, cached: 2128 });
+                let ops = create_session_op(clientid, first, 2, ReplyLimits { response: 1 << 20, cached: 2128 });
                 let (status, results) = self.bare(&ops, 1)?;
                 if status == nfs::OK {
                     let mut d = Dec(&results);
                     let session = d.ok(nfs::CREATE_SESSION).and_then(|()| d.fixed::<16>()).map_err(GaveUp)?;
                     let known = flags & CONFIRMED != 0 && clientid == self.clientid;
                     self.complete &= known;
-                    (self.clientid, self.session, self.seq) = (clientid, Some(session), 0);
+                    (self.clientid, self.session, self.seq, self.second) = (clientid, Some(session), 0, 0);
                     return Ok(self.complete);
                 }
                 if ![STALE_CLIENTID, nfs::DELAY, GRACE].contains(&status) {
@@ -393,6 +396,8 @@ impl Client {
             Act::OpenAlone { file } => self.open(file, false, true),
             Act::OpenHandle { file } => self.open(file, true, false),
             Act::Look { file } => self.look(file),
+            Act::Together { file, block, pair } => self.together(file, block, pair),
+            Act::Reuse { file } => self.reuse(file),
             Act::Remove { file } => self.remove(file),
             Act::Resize { file } => self.resize(file),
             Act::Leave => self.leave(),
@@ -482,8 +487,19 @@ impl Client {
             Op::Make { name } | Op::Unlink { name } => vec![name],
             _ => Vec::new(),
         };
-        self.call(op, |c| {
+        let id = self.history.id();
+        let path: &[u32] = match op {
+            Op::Rename { name, to } if name != to => &[nfs::PUTFH, nfs::SAVEFH, nfs::PUTFH, nfs::RENAME],
+            Op::Make { .. } => &[nfs::PUTFH, nfs::CREATE],
+            Op::Unlink { .. } => &[nfs::PUTFH, nfs::REMOVE],
+            _ => &[],
+        };
+        self.call_as(id, op, |c| {
             let a = c.request(ops, count)?;
+            if a.status == nfs::OK && !path.is_empty() {
+                let mut d = Dec(&a.rest);
+                path.iter().try_for_each(|op| d.ok(*op)).and_then(|()| c.moved(id, &mut d)).map_err(GaveUp)?;
+            }
             if a.crossed || expected.is_none() {
                 // It may have run in the session that was lost: look.
                 for name in touched {
@@ -531,13 +547,13 @@ impl Client {
             let read: Res<(StateId, Vec<u8>)> = (|| {
                 d.ok(nfs::PUTFH)?;
                 d.ok(nfs::OPEN)?;
-                let id = d.stateid()?;
-                d.take(20)?;
+                let stateid = d.stateid()?;
+                if by_handle { d.take(20).map(drop)? } else { c.moved(id, &mut d)? }
                 d.word()?;
                 d.bitmap()?;
                 d.word()?;
                 d.ok(nfs::GETFH)?;
-                Ok((id, d.opaque(128)?.to_vec()))
+                Ok((stateid, d.opaque(128)?.to_vec()))
             })();
             let (stateid, fh) = read.map_err(GaveUp)?;
             let object = c.history.object(&fh);
@@ -551,7 +567,7 @@ impl Client {
 
     fn write(&mut self, file: u8, open: &Open, block: u8, tag: u64) -> Result<(), GaveUp> {
         let id = self.history.id();
-        self.call_as(id, Op::Write { object: open.object, block, tag }, |c| {
+        self.call_as(id, Op::Write { object: open.object, block, tag, stable: false }, |c| {
             let sent = c.build(2, |c| {
                 let open = c.opens.get(&file)?;
                 let mut ops = Enc::default();
@@ -658,6 +674,190 @@ impl Client {
         .map(drop)
     }
 
+    /// Two calls sent back to back in two slots, so that the server has both at once. The writes are asked to be stable. Until both are
+    /// answered the same bytes go out again after a lost connection; what a lost session leaves open is settled after it.
+    fn together(&mut self, file: u8, block: u8, pair: Pair) -> Result<(), GaveUp> {
+        let closes = matches!(pair, Pair::WriteClose | Pair::ReadClose);
+        if closes {
+            self.unlock(file)?;
+            self.commit(file)?;
+        }
+        // Both slots are of one session, and what the calls name is of it.
+        if self.session.is_none() {
+            self.renew()?;
+        }
+        let (Some(open), Some(session)) = (self.opens.get(&file).cloned(), self.session) else { return Ok(()) };
+        let object = open.object;
+        let mut write = |block: u8| {
+            self.written += 1;
+            let tag = u64::from(self.n + 1) << 56 | self.written;
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::WRITE).stateid(open.id);
+            ops.quad(u64::from(block) * 8).word(2).opaque(&tag.to_be_bytes());
+            (Op::Write { object, block, tag, stable: true }, ops)
+        };
+        let first = match pair {
+            Pair::ReadClose => None,
+            _ => Some(write(block)),
+        };
+        let second = match pair {
+            Pair::WriteWrite => Some(write(block)),
+            _ => None,
+        };
+        let read = || {
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::READ).stateid(open.id).quad(u64::from(block) * 8).word(8);
+            (Op::Read { object, block }, ops)
+        };
+        let close = || {
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&open.fh).words(&[nfs::CLOSE, 0]).stateid(open.id);
+            (Op::Close { object }, ops)
+        };
+        let resize = || {
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::SETATTR).words(&[0, 0, 0, 0, 1, 1 << 4, 8]).quad(4096);
+            (Op::Resize { object }, ops)
+        };
+        let calls = [
+            first.unwrap_or_else(read),
+            second.unwrap_or_else(|| match pair {
+                Pair::WriteClose | Pair::ReadClose => close(),
+                Pair::WriteResize => resize(),
+                Pair::WriteRead | Pair::WriteWrite => read(),
+            }),
+        ];
+        let ids = [self.history.id(), self.history.id()];
+        let bodies: Vec<Enc> = calls.iter().zip([self.seq, self.second]).enumerate().map(|(slot, ((_, ops), seq))| {
+            let mut all = Enc::default();
+            all.word(nfs::SEQUENCE).fixed(&session).words(&[seq + 1, slot as u32, 1, 1]);
+            all.append(ops);
+            all
+        }).collect();
+        for (id, (op, _)) in ids.iter().zip(&calls) {
+            self.asked += 1;
+            self.history.tell(Event::Asked { client: self.n, id: *id, at_us: self.history.now(), op: op.clone() });
+        }
+        let mut answers: [Option<(u32, Vec<u8>, bool)>; 2] = [None, None];
+        let (mut resent, mut gone) = (false, false);
+        while !gone && answers.iter().any(Option::is_none) {
+            if self.conn.is_none() {
+                self.conn = Conn::open_at(self.port).ok();
+            }
+            let Some(conn) = self.conn.as_mut() else {
+                self.pause_or_say(&ids, 100)?;
+                continue;
+            };
+            let mut out = Vec::new();
+            let mut sent = Ok(());
+            for slot in (0..2).filter(|s| answers[*s].is_none()) {
+                let xid = conn.next_xid();
+                out.push((xid, slot));
+                sent = sent.and_then(|()| conn.send(&call_record_as(1000, xid, Header::nfs4(1), &compound_args(&bodies[slot], 3).0)));
+            }
+            let mut wait = false;
+            while sent.is_ok() && !out.is_empty() {
+                let heard = conn.recv().and_then(|r| r.ok_or("closed".into())).and_then(|raw| {
+                    let xid = Dec(&raw).word()?;
+                    Ok((xid, parse_compound(&parse_reply(&raw)?.body)?))
+                });
+                let Ok((xid, reply)) = heard else {
+                    sent = Err(String::new());
+                    break;
+                };
+                let Some(at) = out.iter().position(|o| o.0 == xid) else { return Err(GaveUp(format!("a reply to no call: xid {xid}"))) };
+                let slot = out.remove(at).1;
+                let mut d = Dec(&reply.results);
+                match d.op(nfs::SEQUENCE).map_err(GaveUp)? {
+                    nfs::OK => {
+                        d.fixed::<16>().and_then(|_| (0..5).try_for_each(|_| d.word().map(drop))).map_err(GaveUp)?;
+                        self.renewed = Instant::now();
+                        *if slot == 0 { &mut self.seq } else { &mut self.second } += 1;
+                        answers[slot] = Some((reply.status, d.0.to_vec(), resent));
+                        // As it comes: the other may be answered long after.
+                        if !matches!(calls[slot].0, Op::Close { .. }) {
+                            let outcome = said(&calls[slot].0, reply.status, d.0).map_err(GaveUp)?;
+                            self.history.tell(Event::Answered { client: self.n, id: ids[slot], at_us: self.history.now(), outcome, resent });
+                        }
+                    }
+                    nfs::DELAY => wait = true,
+                    nfs::BADSESSION | DEADSESSION | STALE_CLIENTID => gone = true,
+                    other => return Err(GaveUp(format!("SEQUENCE answered {other}"))),
+                }
+            }
+            if sent.is_err() {
+                self.conn = None;
+                resent = true;
+            }
+            if sent.is_err() || wait {
+                self.pause_or_say(&ids, 50)?;
+            }
+        }
+        if gone {
+            self.session = None;
+            self.recover()?;
+            for (slot, (op, _)) in calls.iter().enumerate() {
+                // It may have run in the session that was lost.
+                if answers[slot].is_none() && !matches!(op, Op::Close { .. }) {
+                    self.history.tell(Event::Answered { client: self.n, id: ids[slot], at_us: self.history.now(), outcome: Outcome::Denied, resent });
+                }
+            }
+        }
+        if closes {
+            // Asked again if it is not known to have run.
+            if !answers[1].as_ref().is_some_and(|a| a.0 == nfs::OK) {
+                self.closing = true;
+                let sent = self.stateful(file, 2, |_, open| {
+                    let mut ops = Enc::default();
+                    ops.word(nfs::PUTFH).opaque(&open.fh).words(&[nfs::CLOSE, 0]).stateid(open.id);
+                    Some(ops)
+                });
+                self.closing = false;
+                sent?;
+            }
+            self.opens.remove(&file);
+            self.history.tell(Event::Answered { client: self.n, id: ids[1], at_us: self.history.now(), outcome: Outcome::Ok, resent });
+        } else if let Some(status) = answers.iter().flatten().map(|a| a.0).find(|s| revoked(*s)) {
+            self.lost(file, status);
+        }
+        Ok(())
+    }
+
+    /// [`Client::pause`] while the calls `ids` are out: giving up is told of each.
+    fn pause_or_say(&self, ids: &[u64], ms: u64) -> Result<(), GaveUp> {
+        self.pause(ms).inspect_err(|GaveUp(why)| {
+            for id in ids {
+                self.history.tell(Event::Unanswered { client: self.n, id: *id, at_us: self.history.now(), why: why.clone() });
+            }
+        })
+    }
+
+    /// GETATTR as one user, and the same request on the same sequence id as another (RFC 8881 §2.10.6.1.3.1, a false retry).
+    fn reuse(&mut self, file: u8) -> Result<(), GaveUp> {
+        let Some(fh) = self.handles.get(&file).cloned() else { return Ok(()) };
+        self.renew()?;
+        let object = self.history.object(&fh);
+        self.call(Op::Reuse { object }, |c| {
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&fh).words(&[GETATTR, 1, 1 << 3]);
+            let Some(first) = c.in_session(&ops, 2)? else { return Ok((Outcome::Ok, false)) };
+            let (Some(session), Some(conn)) = (c.session, c.conn.as_mut()) else { return Ok((Outcome::Ok, false)) };
+            let mut all = Enc::default();
+            all.word(nfs::SEQUENCE).fixed(&session).words(&[c.seq, 0, 0, 1]);
+            all.append(&ops);
+            conn.uid = 1001;
+            let again = conn.compound(&all, 3);
+            conn.uid = 1000;
+            let Ok(again) = again else {
+                c.conn = None;
+                return Ok((Outcome::Ok, first.resent));
+            };
+            let sequence = Dec(&again.results).op(nfs::SEQUENCE).map_err(GaveUp)?;
+            Ok((if sequence == nfs::OK { Outcome::Status(nfs::OK) } else { Outcome::Ok }, first.resent))
+        })
+        .map(drop)
+    }
+
     fn look(&mut self, file: u8) -> Result<(), GaveUp> {
         let Some(fh) = self.handles.get(&file).cloned() else { return Ok(()) };
         let object = self.history.object(&fh);
@@ -679,11 +879,25 @@ impl Client {
         .map(drop)
     }
 
+    /// Tells the change_info4 that `d` is at, of the call `id`.
+    fn moved(&self, id: u64, d: &mut Dec) -> Res<()> {
+        let (atomic, before, after) = (d.boolean()?, d.quad()?, d.quad()?);
+        if atomic {
+            self.history.tell(Event::Moved { client: self.n, id, before, after });
+        }
+        Ok(())
+    }
+
     fn remove(&mut self, file: u8) -> Result<(), GaveUp> {
-        self.call(Op::Remove { file }, |c| {
+        let id = self.history.id();
+        self.call_as(id, Op::Remove { file }, |c| {
             let mut ops = Enc::default();
             ops.word(nfs::PUTFH).opaque(&c.dir).word(nfs::REMOVE).opaque(format!("file-{file}").as_bytes());
             let a = c.request(&ops, 2)?;
+            if a.status == nfs::OK {
+                let mut d = Dec(&a.rest);
+                d.ok(nfs::PUTFH).and_then(|()| d.ok(nfs::REMOVE)).and_then(|()| c.moved(id, &mut d)).map_err(GaveUp)?;
+            }
             let outcome = match a.status {
                 nfs::OK => Outcome::Ok,
                 // It may have been taken away by this call, sent in the session that was lost.
@@ -810,6 +1024,26 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// The outcome of one of two calls sent at once. What the other did to its state is no fault, and what must wait did not run.
+fn said(op: &Op, status: u32, rest: &[u8]) -> Res<Outcome> {
+    Ok(match status {
+        nfs::OK if matches!(op, Op::Read { .. }) => {
+            let mut d = Dec(rest);
+            d.ok(nfs::PUTFH)?;
+            d.ok(nfs::READ)?;
+            d.boolean()?;
+            let data = d.opaque(8)?;
+            let mut value = [0; 8];
+            value[..data.len()].copy_from_slice(data);
+            Outcome::Value(u64::from_be_bytes(value))
+        }
+        nfs::OK => Outcome::Ok,
+        nfs::DENIED | nfs::SHARE_DENIED | LOCKED | nfs::DELAY | GRACE => Outcome::Denied,
+        s if revoked(s) => Outcome::Denied,
+        s => Outcome::Status(s),
+    })
 }
 
 fn granted(a: &Answer) -> Res<StateId> {

@@ -1,11 +1,11 @@
 //! The situations where bugs have been, and in which of them a story really was, from its history alone. One that no story of a run was in
 //! is a hole in the simulator, however green the run.
 
-use crate::check::object;
+use crate::check::{self, object};
 use crate::history::{Event, Object, Op, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SITUATIONS: [&str; 41] = [
+pub const SITUATIONS: [&str; 47] = [
     "kill during a WRITE",
     "kill during a COMMIT",
     "kill during an OPEN",
@@ -47,6 +47,12 @@ pub const SITUATIONS: [&str; 41] = [
     "a removed file made again while the old one is open",
     "a change value asked again after a write",
     "an open refused beside one that is alone",
+    "one client's calls at once: a write and a close",
+    "one client's calls at once: a read and a close",
+    "one client's calls at once: two writes, or a write and a read",
+    "a sequence id used again by another user",
+    "a size asked of a file another has alone",
+    "a size asked of a file another has alone, within a lease of a start",
 ];
 
 struct Call<'a> {
@@ -100,7 +106,7 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
         })
         .collect();
     let commits = |client: u8, object: Object, from: u64, to: u64| calls.values().filter(ok).any(|c| c.client == client && *c.op == Op::Commit { object } && c.asked >= from && c.done <= to);
-    let unsaved = |at: u64| calls.values().filter(ok).any(|w| matches!(w.op, Op::Write { object, .. } if w.done < at && !commits(w.client, *object, w.done, at)));
+    let unsaved = |at: u64| calls.values().filter(ok).any(|w| matches!(w.op, Op::Write { object, stable: false, .. } if w.done < at && !commits(w.client, *object, w.done, at)));
 
     let (mut started, mut copied, mut stopped) = (None, None, 0);
     for e in history {
@@ -246,10 +252,32 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
             }
         }
     }
+    for (n, a) in all.iter().enumerate() {
+        if matches!(a.op, Op::Reuse { .. }) {
+            out.insert("a sequence id used again by another user");
+        }
+        for b in all[n + 1..].iter().take_while(|b| b.asked < a.done).filter(|b| b.client == a.client && object(b.op) == object(a.op)) {
+            out.insert(match (a.op, b.op) {
+                (Op::Write { .. }, Op::Close { .. }) => "one client's calls at once: a write and a close",
+                (Op::Read { .. }, Op::Close { .. }) => "one client's calls at once: a read and a close",
+                (Op::Write { .. }, Op::Write { .. } | Op::Read { .. }) => "one client's calls at once: two writes, or a write and a read",
+                _ => continue,
+            });
+        }
+    }
     for w in calls.values().filter(ok).filter(|w| matches!(w.op, Op::Write { .. })) {
         let look = |c: &&Call| matches!(c.op, Op::Look { .. }) && object(c.op) == object(w.op);
         if calls.values().filter(look).any(|c| c.done < w.asked) && calls.values().filter(look).any(|c| c.asked > w.done) {
             out.insert("a change value asked again after a write");
+        }
+    }
+    let starts: Vec<u64> = history.iter().filter_map(|e| if let Event::Started { at_us } = e { Some(*at_us) } else { None }).collect();
+    for o in check::opens(history, &check::calls(history)).iter().filter(|o| o.alone) {
+        for c in calls.values().filter(|c| c.client != o.client && *c.op == Op::Resize { object: o.object } && c.asked > o.done && c.asked < o.until) {
+            out.insert("a size asked of a file another has alone");
+            if starts.iter().any(|s| *s > o.done && c.done > *s && c.asked < s + lease) {
+                out.insert("a size asked of a file another has alone, within a lease of a start");
+            }
         }
     }
     if calls.values().any(|c| matches!(c.op, Op::Open { .. }) && c.outcome == Some(&Outcome::Denied)) {

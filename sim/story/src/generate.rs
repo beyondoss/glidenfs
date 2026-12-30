@@ -9,7 +9,7 @@
 //!
 //! [`crate::reach`] counts what the stories got to.
 
-use crate::plan::{Act, BLOCKS, CLIENTS, FILES, LinkState, NAMES, Plan, Step, What};
+use crate::plan::{Act, BLOCKS, CLIENTS, FILES, LinkState, NAMES, Pair, Plan, Step, What};
 
 /// SplitMix64.
 struct Rng(u64);
@@ -46,6 +46,7 @@ const MOMENTS: u64 = 0x5ee6_a1b5_0d2c_9f43;
 const ACTS: u64 = 0x3a7c_91d4_6b2e_58f1;
 const FAULTS: u64 = 0x91c7_2f4e_d03a_6b85;
 const COPIES: u64 = 0x7d4e_29a1_c0b6_58f3;
+const SHUT: u64 = 0x2b8f_64e1_97d3_0ac5;
 const BUSY: u64 = 0xc4a9_1d76_3e85_20fb;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,9 +66,13 @@ enum Kind {
     Removes,
     /// Opens that shut the others out.
     Alone,
+    /// Two calls of one client at once.
+    Together,
+    /// Sequence ids used again by another user.
+    Reuses,
 }
 
-const KINDS: [Kind; 10] = [Kind::Data, Kind::Locks, Kind::Closes, Kind::ByHandle, Kind::Sizes, Kind::Leaves, Kind::Names, Kind::Looks, Kind::Removes, Kind::Alone];
+const KINDS: [Kind; 12] = [Kind::Data, Kind::Locks, Kind::Closes, Kind::ByHandle, Kind::Sizes, Kind::Leaves, Kind::Names, Kind::Looks, Kind::Removes, Kind::Alone, Kind::Together, Kind::Reuses];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -133,12 +138,14 @@ impl Story {
             }
             Kind::Sizes if has.known => Act::Resize { file },
             Kind::Looks if has.known => Act::Look { file },
+            Kind::Reuses if has.known && r.one_in(2) => Act::Reuse { file },
             Kind::Removes if r.one_in(3) => Act::Remove { file },
             Kind::Alone if !has.open => Act::OpenAlone { file },
             _ if !has.open => match has.known && self.on(Kind::ByHandle) && !r.one_in(4) {
                 true => Act::OpenHandle { file },
                 false => Act::Open { file },
             },
+            Kind::Together => Act::Together { file, block, pair: r.pick(&[Pair::WriteClose, Pair::WriteClose, Pair::ReadClose, Pair::WriteWrite, Pair::WriteRead, Pair::WriteResize]) },
             Kind::Locks if !has.locked => Act::Lock { file, range: r.below(3) as u8, exclusive: !r.one_in(3) },
             Kind::Locks if r.one_in(2) => Act::Test { file },
             Kind::Locks => Act::Unlock { file },
@@ -158,14 +165,14 @@ impl Story {
             Act::Commit { file } => has[usize::from(file)].dirty = false,
             Act::Lock { file, .. } => has[usize::from(file)].locked = true,
             Act::Unlock { file } => has[usize::from(file)].locked = false,
-            Act::Close { file } => has[usize::from(file)] = Has { known: true, ..Has::default() },
+            Act::Close { file } | Act::Together { file, pair: Pair::WriteClose | Pair::ReadClose, .. } => has[usize::from(file)] = Has { known: true, ..Has::default() },
             Act::Leave => has.iter_mut().for_each(|h| *h = Has { known: h.known, ..Has::default() }),
             Act::Make { name } => self.named[c][usize::from(name)] = true,
             Act::Unlink { name } => self.named[c][usize::from(name)] = false,
             Act::Rename { name, to } if name != to && self.named[c][usize::from(name)] => {
                 (self.named[c][usize::from(name)], self.named[c][usize::from(to)]) = (false, true);
             }
-            Act::Rename { .. } | Act::Read { .. } | Act::Test { .. } | Act::Resize { .. } | Act::Look { .. } | Act::Remove { .. } => {}
+            Act::Rename { .. } | Act::Read { .. } | Act::Test { .. } | Act::Resize { .. } | Act::Look { .. } | Act::Remove { .. } | Act::Together { .. } | Act::Reuse { .. } => {}
         }
         self.steps.push(Step { at_ms, what: What::Act { client, act } });
     }
@@ -203,6 +210,7 @@ pub fn plan(seed: u64) -> Plan {
     };
     let mut story = Story { has: Default::default(), named: Default::default(), kinds, steps: Vec::new() };
 
+    let mut s = Rng::of(seed, SHUT);
     let (mut m, mut a, mut f, mut c) = (Rng::of(seed, MOMENTS), Rng::of(seed, ACTS), Rng::of(seed, FAULTS), Rng::of(seed, COPIES));
     // Everyone has the files open before anything happens to them.
     for client in 0..clients {
@@ -240,6 +248,14 @@ pub fn plan(seed: u64) -> Plan {
         // Inside one of the rounds, just after one of its acts.
         let inside = now + f.below(rounds) * apart + f.below(width) + f.pick(&[0, 1, 5, 50]);
         let mut longest = 0;
+        // The others close the file and one opens it for itself alone. The others then ask for its size: at once, and after what comes next.
+        let shut = (story.on(Kind::Alone) && s.one_in(2)).then(|| s.below(u32::from(clients)) as u8);
+        if let Some(alone) = shut {
+            for client in 0..clients {
+                story.step(now, client, Act::Close { file: hot });
+            }
+            story.step(now + 20, alone, Act::OpenAlone { file: hot });
+        }
         let mut lapsed = false;
         for &fault in &faults {
             if fault == Fault::Copy {
@@ -290,6 +306,12 @@ pub fn plan(seed: u64) -> Plan {
                     story.fault(first, What::Act { client, act });
                 }
                 story.has[usize::from(client)].iter_mut().for_each(|h| *h = Has { known: h.known, ..Has::default() });
+            }
+        }
+        if let Some(alone) = shut {
+            let other = (alone + 1 + s.below(u32::from(clients) - 1) as u8) % clients;
+            for when in [now + 40, inside + 1, inside + longest, inside + longest + s.below(300)] {
+                story.step(when, other, Act::Resize { file: hot });
             }
         }
         // The next comes while this one's fault lasts, just after it, in the grace that follows it, or when all of that is over.

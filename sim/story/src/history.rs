@@ -8,7 +8,8 @@ pub type Object = u32;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Op {
     Open { file: u8, by_handle: bool, alone: bool },
-    Write { object: Object, block: u8, tag: u64 },
+    /// `stable`: asked to be on disk before it is answered, so that no COMMIT follows.
+    Write { object: Object, block: u8, tag: u64, stable: bool },
     Commit { object: Object },
     Read { object: Object, block: u8 },
     Lock { object: Object, range: u8, exclusive: bool },
@@ -21,6 +22,8 @@ pub enum Op {
     /// Denied: there was no such name.
     Remove { file: u8 },
     Leave,
+    /// A sequence id used again by another user. Ok: it did not get the reply that was kept.
+    Reuse { object: Object },
     Make { name: u8 },
     Rename { name: u8, to: u8 },
     Unlink { name: u8 },
@@ -47,6 +50,8 @@ pub enum Event {
     Answered { client: u8, id: u64, at_us: u64, outcome: Outcome, resent: bool },
     /// The OPEN `id` was of this file.
     Named { client: u8, id: u64, object: Object },
+    /// What the call `id` was told of the shared directory's change value (change_info4), if told that nothing came between.
+    Moved { client: u8, id: u64, before: u64, after: u64 },
     /// The client gave up: no answer came for this long after every fault had healed.
     Unanswered { client: u8, id: u64, at_us: u64, why: String },
     /// The client was told it no longer holds what it held of this file: its lease ran out, or a reclaim was refused.

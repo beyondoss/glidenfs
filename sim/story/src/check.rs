@@ -29,7 +29,7 @@ fn broke(rule: &str, kind: &str, text: String) -> Violation {
     Violation { rule: rule.into(), kind: kind.into(), text }
 }
 
-struct Call {
+pub(crate) struct Call {
     client: u8,
     op: Op,
     asked: u64,
@@ -39,7 +39,7 @@ struct Call {
     resent: bool,
 }
 
-fn calls(history: &[Event]) -> BTreeMap<u64, Call> {
+pub(crate) fn calls(history: &[Event]) -> BTreeMap<u64, Call> {
     let mut out = BTreeMap::new();
     for e in history {
         match e {
@@ -64,8 +64,9 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
     locks(history, &calls)?;
     kept(history, &calls)?;
     changes(history, &calls)?;
+    directory(history, &calls)?;
     let opens = opens(history, &calls);
-    shares(history, &opens)?;
+    shares(history, &calls, &opens)?;
     gone_files(history, &calls, &opens)?;
     refused(history, &calls)
 }
@@ -84,7 +85,7 @@ fn answered(history: &[Event]) -> Result<(), Violation> {
 
 /// Whether the write `w` (asked, done, tag, client) may be gone at `now`, for the volume went back to a copy taken before it was answered.
 /// Its client can know: the next COMMIT has another verifier, and it writes again. So a write that its client had not committed, and commits
-/// after the return without writing it again, must be there.
+/// after the return without writing it again, must be there. One answered as stable was committed then.
 fn gone(history: &[Event], calls: &BTreeMap<u64, Call>, object: Object, w: &(u64, u64, u64, u64), now: u64) -> bool {
     let mut copied = None;
     let mut back = None;
@@ -100,7 +101,8 @@ fn gone(history: &[Event], calls: &BTreeMap<u64, Call>, object: Object, w: &(u64
     let commit = |from: u64, to: u64| calls.values().filter(mine).filter(|c| c.op == Op::Commit { object } && c.asked >= from && c.done < to).map(|c| c.done).min();
     let lost = history.iter().any(|e| matches!(e, Event::Lost { client, object: o, at_us, .. } if u64::from(*client) == w.3 && *o == object && *at_us > w.1));
     let again = calls.values().any(|c| c.asked > back && matches!(c.op, Op::Write { tag, .. } if tag == w.2));
-    let promised = commit(w.1, back).is_none() && !lost && !again && commit(back, now).is_some();
+    let stable = calls.values().any(|c| c.done == w.1 && matches!(c.op, Op::Write { tag, stable: true, .. } if tag == w.2));
+    let promised = !stable && commit(w.1, back).is_none() && !lost && !again && commit(back, now).is_some();
     !promised
 }
 
@@ -109,7 +111,7 @@ fn reads(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation
     let mut commits: BTreeMap<(u8, Object), Vec<u64>> = BTreeMap::new();
     for c in calls.values() {
         match (&c.op, &c.outcome) {
-            (Op::Write { object, block, tag }, outcome) => {
+            (Op::Write { object, block, tag, .. }, outcome) => {
                 // One not answered as done may still have run, a lost reply before a lost session: it may be read, and passes over nothing.
                 let done = if *outcome == Some(Outcome::Ok) { c.done } else { u64::MAX };
                 writes.entry((*object, *block)).or_default().push((c.asked, done, *tag, u64::from(c.client)));
@@ -146,7 +148,8 @@ fn reads(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation
         };
         if let Some((tag, client)) = newer {
             let done = of.iter().filter(|w| w.2 == tag).map(|w| w.1).min().unwrap_or(u64::MAX);
-            let committed = commits.get(&(client as u8, *object)).is_some_and(|at| at.iter().any(|a| *a > done && *a < c.asked));
+            let stable = calls.values().any(|c| c.done == done && matches!(c.op, Op::Write { tag: t, stable: true, .. } if t == tag));
+            let committed = stable || commits.get(&(client as u8, *object)).is_some_and(|at| at.iter().any(|a| *a > done && *a < c.asked));
             let (rule, kind) = if committed { ("durable", "committed-write-gone") } else { ("read", "stale") };
             return Err(broke(rule, kind, format!("call {id} read {seen:#x} of file {object} block {block} after {tag:#x} was answered")));
         }
@@ -177,7 +180,7 @@ fn locks(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation
         let (Op::Lock { object, range, exclusive }, Some(Outcome::Ok)) = (&c.op, &c.outcome) else { continue };
         let released = calls
             .values()
-            .filter(|u| u.client == c.client && u.asked >= c.done)
+            .filter(|u| u.client == c.client && u.asked >= c.asked)
             .filter(|u| matches!(&u.op, Op::Unlock { object: o } | Op::Close { object: o } if o == object))
             .map(|u| u.asked);
         let lost = history.iter().filter_map(|e| match e {
@@ -278,7 +281,7 @@ fn kept(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation>
 pub(crate) fn object(op: &Op) -> Option<Object> {
     match op {
         Op::Write { object, .. } | Op::Commit { object } | Op::Read { object, .. } | Op::Lock { object, .. } | Op::Unlock { object } | Op::Test { object }
-        | Op::Close { object } | Op::Resize { object } | Op::Look { object } => Some(*object),
+        | Op::Close { object } | Op::Resize { object } | Op::Look { object } | Op::Reuse { object } => Some(*object),
         Op::Open { .. } | Op::Leave | Op::Make { .. } | Op::Rename { .. } | Op::Unlink { .. } | Op::Remove { .. } => None,
     }
 }
@@ -320,20 +323,52 @@ fn changes(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violati
     Ok(())
 }
 
-/// One client's open of a file: from when it was asked, and answered, until the client itself ended it or was told it is lost.
-struct Opened {
-    client: u8,
-    object: Object,
-    alone: bool,
-    asked: u64,
-    done: u64,
-    /// Until its CLOSE was asked, or the loss told.
-    until: u64,
-    /// When its CLOSE was answered.
-    closed: Option<u64>,
+/// Every change of the shared directory moves its change value, and no two are told of the same step of it (RFC 8881 §3.3.3): a client takes
+/// `after` for what its own call left, and would otherwise keep names that another changed.
+fn directory(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation> {
+    let moves: Vec<(u64, &Call, u64, u64)> = history.iter().filter_map(|e| match e {
+        Event::Moved { id, before, after, .. } => Some((*id, calls.get(id)?, *before, *after)),
+        _ => None,
+    }).collect();
+    for (id, c, before, after) in &moves {
+        // An OPEN of a file that was there changes no name.
+        if before == after && !matches!(c.op, Op::Open { .. }) || after < before {
+            return Err(broke("change", "directory-unmoved", format!("call {id} {:?} changed the directory from {before:#x} to {after:#x}", c.op)));
+        }
+    }
+    let moved: Vec<_> = moves.iter().filter(|m| m.2 != m.3).collect();
+    for (n, a) in moved.iter().enumerate() {
+        for b in moved[n + 1..].iter().filter(|b| b.0 != a.0) {
+            let (from, to) = (a.1.asked.min(b.1.asked), a.1.done.max(b.1.done));
+            if history.iter().any(|e| matches!(e, Event::Restored { at_us } if (from..=to).contains(at_us))) {
+                continue;
+            }
+            if a.2 < b.3 && b.2 < a.3 {
+                return Err(broke("change", "directory-shared", format!("call {} moved the directory from {:#x} to {:#x}, and call {} from {:#x} to {:#x}", a.0, a.2, a.3, b.0, b.2, b.3)));
+            }
+            let (first, then) = if a.1.done < b.1.asked { (a, b) } else if b.1.done < a.1.asked { (b, a) } else { continue };
+            if then.2 < first.3 {
+                return Err(broke("change", "directory-went-back", format!("call {} left the directory at {:#x}, and call {} after it began at {:#x}", first.0, first.3, then.0, then.2)));
+            }
+        }
+    }
+    Ok(())
 }
 
-fn opens(history: &[Event], calls: &BTreeMap<u64, Call>) -> Vec<Opened> {
+/// One client's open of a file: from when it was asked, and answered, until the client itself ended it or was told it is lost.
+pub(crate) struct Opened {
+    pub(crate) client: u8,
+    pub(crate) object: Object,
+    pub(crate) alone: bool,
+    pub(crate) asked: u64,
+    pub(crate) done: u64,
+    /// Until its CLOSE was asked, or the loss told.
+    pub(crate) until: u64,
+    /// When its CLOSE was answered.
+    pub(crate) closed: Option<u64>,
+}
+
+pub(crate) fn opens(history: &[Event], calls: &BTreeMap<u64, Call>) -> Vec<Opened> {
     history.iter().filter_map(|e| {
         let Event::Named { client, id, object } = e else { return None };
         let c = calls.get(id)?;
@@ -354,7 +389,18 @@ fn opens(history: &[Event], calls: &BTreeMap<u64, Call>) -> Vec<Opened> {
     }).collect()
 }
 
-fn shares(history: &[Event], opens: &[Opened]) -> Result<(), Violation> {
+fn shares(history: &[Event], calls: &BTreeMap<u64, Call>, opens: &[Opened]) -> Result<(), Violation> {
+    // The size is set with the anonymous stateid, which is refused beside an open that denies writing, over a restart too.
+    for (id, c) in calls {
+        let (Op::Resize { object }, Some(Outcome::Ok)) = (&c.op, &c.outcome) else { continue };
+        for o in opens.iter().filter(|o| o.alone && o.object == *object && o.client != c.client && c.asked > o.done && c.done < o.until) {
+            let heard = !history.iter().any(|e| matches!(e, Event::Link { client, at_us, .. } if *client == o.client && *at_us < c.done));
+            let back = history.iter().any(|e| matches!(e, Event::Restored { at_us } if *at_us < c.done));
+            if heard && !back {
+                return Err(broke("shares", "size-beside-alone", format!("call {id} of client {} set the size of file {object} at {} us beside client {}, which had it open alone since {}", c.client, c.done, o.client, o.done)));
+            }
+        }
+    }
     for a in opens {
         for b in opens.iter().filter(|b| b.client != a.client && b.object == a.object && (a.alone || b.alone) && b.asked > a.done && b.done < a.until) {
             // What a client that was cut off had may be given away.

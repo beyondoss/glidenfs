@@ -53,6 +53,15 @@ pub enum LinkState {
     LoseReplies,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pair {
+    WriteClose,
+    ReadClose,
+    WriteWrite,
+    WriteRead,
+    WriteResize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Act {
     Open { file: u8 },
@@ -78,5 +87,9 @@ pub enum Act {
     Leave,
     Make { name: u8 },
     Rename { name: u8, to: u8 },
+    /// Two calls of one client at once, each in a slot of its own.
+    Together { file: u8, block: u8, pair: Pair },
+    /// A call, and then another user's with the same sequence id, which must not be answered with the first one's reply.
+    Reuse { file: u8 },
     Unlink { name: u8 },
 }
