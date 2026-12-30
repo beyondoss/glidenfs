@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The unit in deploy/ under a real systemd: `systemctl reload` upgrades the
 # server while a client writes, systemd follows the new process and restarts
-# that one when it is killed, and an upgrade that cannot be leaves the old
-# server serving. Root, on a machine to throw away.
+# that one when it is killed, an upgrade that cannot be leaves the old server
+# serving, and a stop after an upgrade is clean. Root, on a machine to throw away.
 #   usage: verify/service/upgrade.sh GLIDENFS IP
 # GLIDENFS is a release build and IP an address of this machine, not loopback.
 set -euo pipefail
@@ -91,3 +91,14 @@ umount "$mounted"
 kill -KILL "$before"
 until_ok bash -c "p=\$(systemctl show -p MainPID --value glidenfs); [[ \$p != 0 && \$p != $before ]] && systemctl is-active -q glidenfs"
 echo "PASS the successor, killed, is started again"
+
+# Stopped after an upgrade it closes its volume first, as before one. Whether
+# systemd holds the successor for its own child is a race, hence the rounds.
+for round in $(seq 20); do
+    systemctl start glidenfs || fail "start, round $round"
+    "${add[@]}" >/dev/null || fail "add, round $round"
+    systemctl reload glidenfs || fail "reload before stop $round"
+    systemctl stop glidenfs
+    [[ $(systemctl show -p Result --value glidenfs) == success ]] || fail "stop $round after a reload was not clean"
+done
+echo "PASS 20 stops after a reload, all clean"

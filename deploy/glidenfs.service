@@ -26,10 +26,12 @@ NotifyAccess=exec
 Environment="GNFS_ARGS=--control /run/glidenfs.sock --ids 268435456 --recovery --attested"
 ExecStart=/usr/local/bin/glidenfs $GNFS_ARGS
 ExecReload=/usr/local/bin/glidenfs upgrade $GNFS_ARGS
+# After a reload systemd may not hold the server for its own child, and then sends
+# SIGKILL right behind SIGTERM. So the stop waits here until the volumes closed.
+ExecStop=-/bin/sh -c 'kill "$$MAINPID" && while kill -0 "$$MAINPID" 2>/dev/null; do sleep 0.1; done'
 # A server started again holds no volume until its launcher adds them.
 Restart=on-failure
 RestartSec=1
-KillMode=mixed
 TimeoutStopSec=90
 MemoryHigh=75%
 MemoryMax=85%

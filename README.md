@@ -46,7 +46,7 @@ chmod 600 $ROOT/private/.glidenfs-key $ROOT/private/.glidenfs-epoch
 chown -R 4294967294:4294967294 $ROOT/private
 ```
 
-Copy `glidenfs` from `target/release` to `/usr/local/bin`. Start the server, then add the volume. `SERVER_IP` is the address clients dial, `CLIENT_IP` the one client allowed in, and `268435456` the first of a free range of host ids.
+Copy `glidenfs` from `target/release` to `/usr/local/bin`. Start the server, then add the volume. `SERVER_IP` is the address clients dial, `CLIENT_IP` the one client allowed in, and `268435456` the first of a free range of host ids. If Linux's own NFS server runs on the machine, it holds port 2049: stop it or use another port.
 
 ```sh
 sudo systemd-run --unit=gnfs -p TimeoutStopSec=90 \

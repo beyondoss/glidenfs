@@ -79,8 +79,11 @@ follows that process and restarts it on failure. The unit needs
 `NotifyAccess=exec`: with `main`, systemd gives the reload command no socket,
 and the second upgrade ends the unit. An old server killed between its commit
 and that message takes the unit down with it, to be started again.
+After a reload systemd may not hold the successor for its own child, and would
+then follow SIGTERM with SIGKILL at once: `ExecStop=` sends SIGTERM and waits.
 [`verify/service/upgrade.sh`](verify/service/upgrade.sh) runs the unit under a
-real systemd: five reloads under a writing client, a refused one, and a kill.
+real systemd: five reloads under a writing client, a refused one, a kill, and 20
+stops after a reload.
 [`verify/service/handover.py`](verify/service/handover.py) does to the confined
 server what a lab cannot make it do by chance: a volume on a frozen file system
 (given up after 5 s, the old server goes on), `kill -9` of either side at every
