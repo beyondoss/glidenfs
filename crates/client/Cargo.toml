@@ -31,6 +31,10 @@ undocumented_unsafe_blocks = "deny"
 # shipped code, wanted in tests.
 disallowed_macros = "allow"
 
+[features]
+# Serve a device the caller made, which no kernel mounted (`sim/`).
+fixture = []
+
 [dependencies]
 blake3 = "1.8.5"
 glidenfs-kernels = { path = "../kernels" }

@@ -189,6 +189,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "glidenfs-client"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "glidenfs-kernels",
+ "glidenfs-wire",
+ "rustix",
+]
+
+[[package]]
 name = "glidenfs-kernels"
 version = "0.1.0"
 dependencies = [
@@ -429,6 +439,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sim-client-node"
+version = "0.0.0"
+dependencies = [
+ "glidenfs-client",
+ "rustix",
+]
+
+[[package]]
 name = "sim-link"
 version = "0.0.0"
 
@@ -471,7 +489,7 @@ dependencies = [
 [[package]]
 name = "simos"
 version = "0.0.0"
-source = "git+https://github.com/beyondoss/glidefs?rev=559064bda658211d1ebbce1475ded5567eccdd53#559064bda658211d1ebbce1475ded5567eccdd53"
+source = "git+https://github.com/beyondoss/glidefs?rev=dc1647f89a3cbc560d02382334b9eb6ece8163cf#dc1647f89a3cbc560d02382334b9eb6ece8163cf"
 dependencies = [
  "libc",
  "rustix",

@@ -15,4 +15,4 @@ serde_json = "1"
 sim-link = { path = "../link" }
 sim-story = { path = "../story" }
 rustix = { version = "1", features = ["use-libc", "net", "fs"] }
-simos = { git = "https://github.com/beyondoss/glidefs", rev = "559064bda658211d1ebbce1475ded5567eccdd53" }
+simos = { git = "https://github.com/beyondoss/glidefs", rev = "dc1647f89a3cbc560d02382334b9eb6ece8163cf" }

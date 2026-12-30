@@ -58,6 +58,12 @@ impl Device {
         }
     }
 
+    /// A device whose other end has had its INIT answered, with new slots.
+    #[cfg(feature = "fixture")]
+    pub fn unmounted(fuse: OwnedFd, config: Config) -> io::Result<Self> {
+        Ok(Self::kept(fuse, super::slots::memory(config)?, None, None))
+    }
+
     /// The device and the memory file, to keep for a successor.
     pub fn descriptors(&self) -> (BorrowedFd<'_>, BorrowedFd<'_>) {
         (self.fuse.as_fd(), self.memory.as_fd())

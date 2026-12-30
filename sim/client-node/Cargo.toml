@@ -1,0 +1,16 @@
+[package]
+name = "sim-client-node"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The unmodified GlideNFS client as a library a world loads"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# `fixture` serves a device that no kernel mounted: the world is its kernel.
+glidenfs-client = { path = "../../crates/client", features = ["fixture"] }
+# Through libc, where simos sees it.
+rustix = { version = "1", features = ["use-libc"] }

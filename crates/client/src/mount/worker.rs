@@ -85,7 +85,28 @@ fn medium(device: &Device) -> io::Result<Arc<dyn Medium>> {
 
 /// Mount at `target` and lay out what outlives a process.
 pub fn attach(target: &Path) -> io::Result<Device> {
-    let device = fuse::attach(target, FUSE)?;
+    lay_out(fuse::attach(target, FUSE)?)
+}
+
+/// [`attach`] for a device that is no mount.
+#[cfg(feature = "fixture")]
+pub fn unmounted(fuse: std::os::fd::OwnedFd) -> io::Result<Device> {
+    lay_out(Device::unmounted(fuse, FUSE)?)
+}
+
+/// Serve `device` until its other end goes, as [`crate::mounts`] would.
+#[cfg(feature = "fixture")]
+pub fn serve(device: &Arc<Device>, settings: &Settings) -> io::Result<()> {
+    let (over, told) = std::sync::mpsc::channel();
+    let end = End::new(move |why| drop(over.send(why)));
+    match work(device, settings, || (), &end) {
+        Ok(()) => told.recv().map_err(io::Error::other)?,
+        Err(Failed::Starting(e) | Failed::Serving(e)) => Err(e),
+    }
+}
+
+/// Make room in `device`'s memory file for what outlives a process.
+fn lay_out(device: Device) -> io::Result<Device> {
     let (_, base) = device.reserved(FUSE)?;
     let end = spec_at(base).saturating_add(SPEC);
     device.reserve(FUSE, end - base)?;

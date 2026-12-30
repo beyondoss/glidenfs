@@ -14,6 +14,8 @@ mod worker;
 
 pub use crate::platform::{Platform, Snapshots, VMCLOCK};
 pub use worker::{BOOT_ID, FUSE, Failed, Settings, attach, platform};
+#[cfg(feature = "fixture")]
+pub use worker::{serve, unmounted};
 pub(crate) use worker::{spec_at, work};
 
 use caller::Caller;

@@ -4,9 +4,9 @@ use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFla
 use std::ffi::{CString, c_char, c_void};
 use std::io::{self, Read as _, Write as _};
 use std::net::TcpStream;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -31,25 +31,31 @@ pub(crate) struct Image(Run);
 
 /// Load `starts` images of `lib`. Before the simulation: loading is not simulated.
 pub(crate) fn load(lib: &Path, starts: usize) -> Result<Vec<Image>, String> {
-    let one = |n: usize| {
-        let copy = format!("./server-{n}.so");
-        std::fs::copy(lib, &copy).map_err(|e| format!("copy the server: {e}"))?;
-        let path = CString::new(copy).expect("no nul");
-        // SAFETY: a C string; the library's initializers are the server's.
-        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            // SAFETY: `dlerror` after a failed `dlopen` is a C string.
-            return Err(unsafe { std::ffi::CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned());
-        }
-        // SAFETY: the handle just opened and a C string.
-        let entry = unsafe { libc::dlsym(handle, c"sim_server_run".as_ptr()) };
-        if entry.is_null() {
-            return Err("the library has no sim_server_run".to_string());
-        }
-        // SAFETY: that symbol has this signature.
-        Ok(Image(unsafe { std::mem::transmute::<*mut c_void, Run>(entry) }))
-    };
-    (0..starts).map(one).collect()
+    // SAFETY: that symbol has this signature.
+    (0..starts)
+        .map(|n| Ok(Image(unsafe { std::mem::transmute::<*mut c_void, Run>(own_copy(lib, &format!("server-{n}"), &[c"sim_server_run"])?[0]) })))
+        .collect()
+}
+
+/// The addresses of `symbols` in a copy of `lib` that nothing else has loaded.
+pub(crate) fn own_copy(lib: &Path, name: &str, symbols: &[&std::ffi::CStr]) -> Result<Vec<*mut c_void>, String> {
+    let copy = format!("./{name}.so");
+    std::fs::copy(lib, &copy).map_err(|e| format!("copy {name}: {e}"))?;
+    let path = CString::new(copy).expect("no nul");
+    // SAFETY: a C string; the library's initializers are the server's.
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        // SAFETY: `dlerror` after a failed `dlopen` is a C string.
+        return Err(unsafe { std::ffi::CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned());
+    }
+    symbols
+        .iter()
+        .map(|symbol| {
+            // SAFETY: the handle just opened and a C string.
+            let entry = unsafe { libc::dlsym(handle, symbol.as_ptr()) };
+            if entry.is_null() { Err(format!("{name} has no {symbol:?}")) } else { Ok(entry) }
+        })
+        .collect()
 }
 
 pub(crate) struct Server {

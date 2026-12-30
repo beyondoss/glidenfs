@@ -10,11 +10,11 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const PORT: u16 = 2049;
+pub(crate) const PORT: u16 = 2049;
 const LINKS: u16 = 3000;
 
 /// The machine's own files the server reads before it takes a volume: the volume is on an ext4 mounted with its journal in order.
-fn machine(root: &Path) -> Result<(), String> {
+pub(crate) fn machine(root: &Path) -> Result<(), String> {
     let dev = std::fs::metadata(root).map_err(|e| e.to_string())?.dev();
     let id = format!("{}:{}", libc::major(dev), libc::minor(dev));
     simos::machine_file("/proc/self/mountinfo", format!("1 0 {id} / / rw - ext4 /dev/sim rw\n"));
@@ -66,7 +66,7 @@ fn restore(at: &Path, copy: &Files) -> std::io::Result<()> {
     Ok(())
 }
 
-fn start(image: Image, start: u32, lease_s: u32) -> Server {
+pub(crate) fn start(image: Image, start: u32, lease_s: u32) -> Server {
     let port = PORT.to_string();
     let args = ["--recovery", "127.0.0.1", &port, "volume", "127.0.0.1"];
     Server::start(image, simos::Proc(1000 + start), &args, lease_s)

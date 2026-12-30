@@ -7,6 +7,8 @@ mod wire;
 
 mod client;
 mod history;
+mod kernel;
+mod mounted;
 mod server;
 mod story;
 
@@ -32,13 +34,23 @@ fn main() {
         std::process::abort();
     }));
     let lib = PathBuf::from(std::env::args().nth(1).expect("the server's library"));
+    if let Some(client) = std::env::args().nth(2) {
+        let seed = std::env::args().nth(3).and_then(|s| s.parse().ok()).expect("a seed");
+        mounted::play(&lib, &PathBuf::from(client), seed);
+    }
     let plan: sim_story::plan::Plan = serde_json::from_reader(std::io::stdin().lock()).expect("a plan on stdin");
     // One start, and one more for each kill and stop.
     let starts = 1 + plan.steps.iter().filter(|s| matches!(s.what, sim_story::plan::What::Kill { .. } | sim_story::plan::What::Stop { .. })).count();
     let images = server::load(&lib, starts).expect("the server");
+    let config = schedule(plan.seed);
+    let (told, report) = simos::run(config, || story::tell(&plan, images));
+    end(told, report.fingerprint)
+}
+
+fn schedule(seed: u64) -> simos::Config {
     let config = simos::Config {
-        seed: plan.seed,
-        schedule: match plan.seed % 2 {
+        seed: seed,
+        schedule: match seed % 2 {
             0 => simos::Schedule::Random { one_in: 2 },
             _ => simos::Schedule::Pct { depth: 3 },
         },
@@ -46,13 +58,16 @@ fn main() {
         limit: Duration::from_secs(3600),
     };
     // In half the stories threads are taken off the processor in the middle of things, as on a busy machine.
-    simos::set_descheduled(if plan.seed / 2 % 2 == 1 { 100 } else { 0 });
-    let (told, report) = simos::run(config, || story::tell(&plan, images));
+    simos::set_descheduled(if seed / 2 % 2 == 1 { 100 } else { 0 });
+    config
+}
+
+fn end(told: Result<(), String>, fingerprint: u64) -> ! {
     if let Err(why) = told {
         eprintln!("sim: the world fell short: {why}");
         std::process::exit(9);
     }
-    println!("{{\"fingerprint\":{}}}", report.fingerprint);
+    println!("{{\"fingerprint\":{}}}", fingerprint);
     // Not `exit`: threads of the story stay parked.
     // SAFETY: no pointers.
     unsafe {

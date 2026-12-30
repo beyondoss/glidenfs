@@ -1,0 +1,59 @@
+//! The client that runs in a sandbox, unmodified, as a library: each process a world starts loads its own copy.
+
+use glidenfs_client::{fuse::Device, mount, nfs::Route};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::fd::{AsFd as _, BorrowedFd, IntoRawFd as _};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a call waits for a server that does not answer.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+fn copy(fd: i32) -> std::io::Result<std::os::fd::OwnedFd> {
+    // SAFETY: the callers' descriptors are open.
+    unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()
+}
+
+/// Lay out a mount for the device `fuse`: the descriptor of its memory file, which outlives every process that serves it. -1: it failed.
+///
+/// # Safety
+/// `fuse` is open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sim_client_lay_out(fuse: i32) -> i32 {
+    let made = copy(fuse).and_then(mount::unmounted).and_then(|device| copy(std::os::fd::AsRawFd::as_raw_fd(&device.descriptors().1.as_fd())));
+    match made {
+        Ok(memory) => memory.into_raw_fd(),
+        Err(e) => {
+            eprintln!("sim: the mount could not be laid out: {e}");
+            -1
+        }
+    }
+}
+
+/// Serve the mount of `fuse` and `memory` from the server on `port`, until the device's other end goes. Returns the exit code.
+///
+/// # Safety
+/// Both are open for as long as this runs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sim_client_run(fuse: i32, memory: i32, port: u16) -> i32 {
+    let run = || {
+        let device = Arc::new(Device::kept(copy(fuse)?, copy(memory)?, None, None));
+        let settings = mount::Settings {
+            route: Route { server: SocketAddr::from((Ipv4Addr::LOCALHOST, port)), privileged_port: false, stall: Duration::from_secs(20) },
+            folder: vec![b"v000".to_vec()],
+            ring: PathBuf::from("ring"),
+            patience: PATIENCE,
+            boot_id: mount::BOOT_ID.into(),
+            snapshots: mount::Snapshots::Never,
+        };
+        mount::serve(&device, &settings)
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("sim: the client ended: {e}");
+            1
+        }
+    }
+}

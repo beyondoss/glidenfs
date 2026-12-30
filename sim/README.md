@@ -10,9 +10,13 @@ It needs Linux and root, and makes its volumes on the machine's own disk.
     sim/go.sh same 1 100                    # each story twice: do they agree?
     sim/go.sh seeds 100 $PWD/sim/stories/*  # each written story under 100 schedules
     sim/exam/blind.sh 0 1                   # every planted bug of crates/state/faults against random stories
+    sim/mounted.sh 0 400                    # the real client under a program, killed while it writes
+    sim/exam/client.sh 0 1                  # every planted bug of crates/client/faults against those
 
 * `story/`: plans, histories, the generator (`generate.rs` says how stories are drawn), the checks, and what a run must reach (`reach.rs`).
 * `world/`: one story: the server, the clients, the faults. `link/`: a client's network. `run/`: the command.
+* `world/src/kernel.rs` stands for the guest kernel under the real client (`client-node/`). It caches nothing, so a client that forgets to tell
+  the kernel of a change is not found out here.
 * `stories/`: stories of bugs that were fixed, each written from its fix.
 
 Not simulated: the disk is a real file system, so a rare failure does not play again from its seed (failed stories are kept in
