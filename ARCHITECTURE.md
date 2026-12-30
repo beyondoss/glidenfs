@@ -114,7 +114,8 @@ recovers reads its files as their owner, which its main thread never does.
 
 1. The old server stops every connection between two records and waits for
    what runs. If it does not end within 5 s, the handover is abandoned.
-2. It sends what it holds. The successor takes it up with nothing read,
+2. It sends what it holds, with the blake3 of the carried image. A successor
+   that reads other bytes refuses them; else it takes them up with nothing read,
    accepted or ticked, and says it is ready.
 3. The old server says the commit and exits at once, running no destructor.
    Only then does the successor serve. If the old server dies once the

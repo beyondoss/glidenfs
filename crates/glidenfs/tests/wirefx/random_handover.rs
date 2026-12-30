@@ -241,6 +241,9 @@ struct Sent {
     rest: Vec<u8>,
 }
 
+/// What was held under one key, with the range of its lock.
+type Lost = (Key, Held, Option<(Kind, Span)>);
+
 /// One server with its clients and what they hold.
 struct World {
     server: Launched,
@@ -252,7 +255,7 @@ struct World {
     /// The locked ranges to ask back after a crash.
     ranges: BTreeMap<Key, (Kind, Span)>,
     /// What was held when a server crashed, not yet reclaimed.
-    lost: Vec<(Key, Held, Option<(Kind, Span)>)>,
+    lost: Vec<Lost>,
     sent: BTreeMap<(usize, u32), Sent>,
     /// Stateids `other` fields in the order first seen: they differ between
     /// the two servers, their order does not.

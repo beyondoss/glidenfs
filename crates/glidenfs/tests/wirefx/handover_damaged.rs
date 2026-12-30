@@ -255,8 +255,9 @@ fn run(harm: &[Harm]) -> Res<()> {
     if refused && harm.is_empty() {
         return fail(format!("an undamaged handover was refused: {said}"));
     }
-    if refused && !said.contains("handover") {
-        return fail(format!("refused with no reason: {said}"));
+    // The old server says why it goes on once it sees the successor gone.
+    if refused {
+        server.says("handover ABORTED")?;
     }
     let again = holder.client.call(0, (seq, 1, 1, true), &ops, 2)?;
     if again.sequence != nfs::OK || again.rest != first.rest {

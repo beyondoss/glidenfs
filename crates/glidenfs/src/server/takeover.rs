@@ -32,7 +32,7 @@ use std::{
 /// The layout of what is carried and of the messages. A successor of another
 /// is refused, and the old server goes on. Raised with every change to what a
 /// `Carried*` type holds.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// How long what runs has to end before the handover is given up.
 const DRAIN: Duration = Duration::from_secs(5);
 /// How long the old server waits for a word of its successor.
@@ -53,6 +53,8 @@ enum Message {
     /// server's pidfd that come with this one.
     State {
         length: u64,
+        /// The blake3 of the image: a successor takes up only those bytes.
+        digest: [u8; 32],
         descriptors: u32,
     },
     Descriptors,
@@ -306,6 +308,7 @@ fn stopped(serving: &mut Serving, control: &Control, peer: &OwnedFd) -> io::Resu
     let this = pidfd_open(getpid(), PidfdFlags::empty())?;
     let state = Message::State {
         length: u64::try_from(image.len()).map_err(io::Error::other)?,
+        digest: blake3::hash(&image).into(),
         descriptors: u32::try_from(fds.0.len()).map_err(io::Error::other)?,
     };
     send(peer, &state, &[memory.as_fd(), this.as_fd()])?;
@@ -355,14 +358,15 @@ impl Successor {
             args,
         };
         send(&socket, &hello, &[])?;
-        let (length, count, first) = match receive(&socket)? {
+        let (length, digest, count, first) = match receive(&socket)? {
             Some((
                 Message::State {
                     length,
+                    digest,
                     descriptors,
                 },
                 fds,
-            )) => (length, descriptors, fds),
+            )) => (length, digest, descriptors, fds),
             Some((Message::Abort(why), _)) => return Err(wrong(&why)),
             _ => return Err(wrong("the server sent no state")),
         };
@@ -371,6 +375,9 @@ impl Successor {
             .map_err(|_: Vec<OwnedFd>| wrong("no memfd and pidfd"))?;
         let mut image = vec![0; usize::try_from(length).map_err(io::Error::other)?];
         File::from(memory).read_exact_at(&mut image, 0)?;
+        if blake3::hash(&image) != digest {
+            return Err(wrong("the carried state is not what was sent"));
+        }
         let mut fds = Vec::new();
         while fds.len() < usize::try_from(count).map_err(io::Error::other)? {
             let Some((Message::Descriptors, batch)) = receive(&socket)? else {
@@ -475,8 +482,8 @@ mod tests {
     #[test]
     fn a_change_to_a_carried_type_raises_the_version() -> io::Result<()> {
         const PINNED: (u32, &str) = (
-            2,
-            "1ae5f321631aeb673750c297c7cbcfd06f2790208834fd6100794f5d5e46b33f",
+            3,
+            "87da125514e2e72f03117d8f9d3d0449fdc54ebac2893c3c1ab3e24127d46e62",
         );
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut files = Vec::new();

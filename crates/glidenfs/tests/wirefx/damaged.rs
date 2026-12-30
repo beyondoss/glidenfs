@@ -312,9 +312,11 @@ fn run(
         return fail("the neighbour was restarted");
     }
     if let Err(refused) = served {
-        if said.trim().is_empty() {
-            return fail(format!("{refused}, and no reason said"));
-        }
+        // stderr is read on a thread of its own: the reason may come after
+        // the answer on the socket.
+        server
+            .says(&format!("export {}: ", folder.port))
+            .map_err(|e| format!("{refused}, and no reason said: {e}"))?;
         if bad == good {
             return fail(format!("undamaged, {refused}: {said}"));
         }
