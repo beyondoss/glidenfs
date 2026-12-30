@@ -720,7 +720,7 @@ impl fuse::Filesystem for Mount {
     }
 
     fn taken(&self, header: Header) {
-        // Noted before it is run, here or by another reader: see `closing`.
+        // Noted before the next request is read: see `closing`.
         if header.opcode == fuse::opcode::RELEASE {
             lock(&self.releases).insert(header.unique, NodeId(header.nodeid));
         }
