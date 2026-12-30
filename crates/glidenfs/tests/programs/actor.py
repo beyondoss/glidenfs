@@ -3,6 +3,9 @@
 import errno, fcntl, hashlib, mmap, os, stat, struct, sys
 
 root = sys.argv[1]
+# The plain folder's process answers a `flock` the open mode does not allow as
+# the Linux NFS client does: the one difference expected (ARCHITECTURE).
+AS_NFS = sys.argv[2:] == ["as-nfs"]
 slots = {}
 os.umask(0)
 
@@ -78,6 +81,9 @@ def call(words):
         elif op == "lockf":
             fcntl.lockf(fd, LOCKS[a[1]], int(a[3]), int(a[2]))
         elif op == "flock":
+            mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+            if AS_NFS and (a[1], mode) in (("ex", os.O_RDONLY), ("sh", os.O_WRONLY)):
+                raise OSError(errno.EBADF, "flock")
             fcntl.flock(fd, LOCKS[a[1]])
         elif op == "getlk":
             want = struct.pack("hhqqi4x", fcntl.F_WRLCK, 0, int(a[1]), int(a[2]), 0)

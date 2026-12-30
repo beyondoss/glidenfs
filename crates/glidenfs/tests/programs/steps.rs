@@ -78,7 +78,11 @@ fn words(tc: &TestCase) -> String {
         24 => {
             let mode = ["644", "600", "755", "4755", "0"];
             let at = tc.draw(gs::integers::<usize>().max_value(mode.len() - 1));
-            format!("chmod {} {}", name(tc), mode.get(at).copied().unwrap_or("644"))
+            format!(
+                "chmod {} {}",
+                name(tc),
+                mode.get(at).copied().unwrap_or("644")
+            )
         }
         25 => format!("fsync {slot}"),
         26 => format!("mapread {} {offset} {length}", name(tc)),

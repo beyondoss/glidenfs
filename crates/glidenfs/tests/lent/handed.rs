@@ -4,6 +4,7 @@
 //! is at the server once. Then with a second mount looking into the folder, so
 //! that recalls are under way while servers change.
 use super::rare::{self, same_at_the_server, until};
+use super::served::{Line, Served};
 use super::server::{IDS, fresh_root, provision};
 use super::{
     PATIENCE, borrow, check, counts, mounted_saying, port, signal_server, through, unmounted,
@@ -17,7 +18,6 @@ use std::{
     thread,
     time::Duration,
 };
-use super::served::{Line, Served};
 
 /// Handovers with the holder alone, then with another mount looking in.
 const ALONE: usize = 30;

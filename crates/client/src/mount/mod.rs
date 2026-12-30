@@ -19,9 +19,9 @@ pub use worker::{BOOT_ID, FUSE, Failed, Settings, attach, platform, work};
 use caller::Caller;
 
 use crate::{
-    fuse::{self, Call, Device, Header, Notifier, Request, reply},
+    fuse::{self, Call, Device, Header, LockKind, Notifier, Request, reply},
     log,
-    nfs::{self, Client, Cred, Unique},
+    nfs::{self, Client, Cred, OpenId, Unique},
     owner::Owner,
     probe::{self, Point},
     ring,
@@ -544,6 +544,23 @@ impl Mount {
         } = call
         {
             lock(&self.programs).closed(handle);
+        }
+        // A `flock` the open mode does not allow is EBADF, as the Linux NFS
+        // client's is, lent folder or not: the server's lock needs that
+        // access, also for one answered here and taken there later. A record
+        // lock's is refused by the VFS.
+        if let Call::Setlk {
+            handle,
+            lock,
+            flock: true,
+            ..
+        } = call
+            && lock.kind != LockKind::Unlock
+            && self
+                .client
+                .lacks(OpenId(handle), lock.kind == LockKind::Write)
+        {
+            return Ok(Reply::Fail(Errno::BADF));
         }
         match self.own(asked, &call)? {
             Some(reply) => Ok(reply),

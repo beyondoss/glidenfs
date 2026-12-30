@@ -8,8 +8,6 @@
 mod churn;
 #[path = "client/counts.rs"]
 mod counts;
-#[path = "client/served.rs"]
-mod served;
 #[path = "lent/crashed.rs"]
 mod crashed;
 #[path = "lent/crossed.rs"]
@@ -39,6 +37,8 @@ mod port;
 mod rare;
 #[path = "lent/roomy.rs"]
 mod roomy;
+#[path = "client/served.rs"]
+mod served;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "client/server.rs"]
 mod server;

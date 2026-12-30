@@ -20,6 +20,10 @@
 //!   the lock it ends ... Another sandbox can see it too", so it is asked
 //!   again for up to [`CLOSING`].
 //!
+//! - a `flock` the open mode does not allow is EBADF, as over Linux NFS, where
+//!   ext4 takes it (ARCHITECTURE: "A `flock` the open mode does not allow"):
+//!   the plain folder's process answers it so.
+//!
 //! `fallocate` is not offered, and is not called.
 //!
 //! One process per role: the test runs itself under `sudo -n`; that one serves,
@@ -84,10 +88,11 @@ struct Actor {
 }
 
 impl Actor {
-    fn start(root: &Path) -> io::Result<Self> {
+    fn start(root: &Path, args: &[&str]) -> io::Result<Self> {
         let mut child = Command::new("python3")
             .args(["-u", "-c", include_str!("actor.py")])
             .arg(root)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -141,8 +146,8 @@ struct Pair {
 impl Pair {
     fn start(ours: &Path, plain: &Path) -> io::Result<Self> {
         Ok(Self {
-            ours: Actor::start(ours)?,
-            plain: Actor::start(plain)?,
+            ours: Actor::start(ours, &[])?,
+            plain: Actor::start(plain, &["as-nfs"])?,
         })
     }
 
@@ -419,10 +424,7 @@ fn property(name: &str, lends: bool, cases: u64) -> io::Result<()> {
     let port = port::free_port()?;
     server.add(&export, port)?;
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let supervisors = [
-        mounted(&dir, "a", address)?,
-        mounted(&dir, "b", address)?,
-    ];
+    let supervisors = [mounted(&dir, "a", address)?, mounted(&dir, "b", address)?];
     let world = RefCell::new(World {
         server,
         dir: dir.clone(),
@@ -431,23 +433,27 @@ fn property(name: &str, lends: bool, cases: u64) -> io::Result<()> {
         seen: Seen::default(),
     });
     let began = Instant::now();
+    // What a random program once found, run every time.
+    for (mode, kind) in [("wo", "sh"), ("ro", "ex")] {
+        let words = [format!("open 0 a {mode}"), format!("lock 0 {kind} 0 0")];
+        world.borrow_mut().run(&Program {
+            two_mounts: false,
+            flocks: true,
+            steps: words.map(|words| Step::Call { who: 0, words }).to_vec(),
+        })?;
+    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Hegel::new(|tc: TestCase| {
             let program = tc.draw(steps::program());
             let result = world.borrow_mut().run(&program);
-            if let Err(e) = result {
-                panic!("{e}");
-            }
+            // A panic is how a property fails.
+            assert!(result.is_ok(), "{result:?}");
         })
         .settings(settings(cases))
         .run();
     }));
     let world = world.into_inner();
-    println!(
-        "PROGRAMS {name}: {:?} in {:?}",
-        world.seen,
-        began.elapsed()
-    );
+    println!("PROGRAMS {name}: {:?} in {:?}", world.seen, began.elapsed());
     let said = |mount: &str| fs::read_to_string(dir.join(format!("said-{mount}")));
     let (mut lent, mut asked_back) = (0, 0);
     for mount in MOUNTS {
@@ -481,11 +487,11 @@ fn parent() -> io::Result<()> {
     let only = std::env::var("GNFS_PROGRAMS").unwrap_or_default();
     let mut failed = Vec::new();
     for (name, lends, cases) in [("plain", false, 20), ("lent", true, 8)] {
-        if only.is_empty() || only == name {
-            if let Err(e) = property(name, lends, cases) {
-                println!("PROGRAMS {name} FAILED: {e}");
-                failed.push(name);
-            }
+        if (only.is_empty() || only == name)
+            && let Err(e) = property(name, lends, cases)
+        {
+            println!("PROGRAMS {name} FAILED: {e}");
+            failed.push(name);
         }
     }
     check(|| format!("failed: {failed:?}"), failed.is_empty())

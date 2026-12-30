@@ -356,6 +356,16 @@ impl Client {
         writes
     }
 
+    /// Whether the open `id` lacks the access the server asks of a lock:
+    /// writing for an exclusive one, reading for a shared one.
+    pub fn lacks(&self, id: OpenId, write: bool) -> bool {
+        let without = if write { Access::Read } else { Access::Write };
+        let mut lacks = false;
+        self.store
+            .with_open(id, &mut |open| lacks = open.access == without);
+        lacks
+    }
+
     /// Whether a loss took the open `id`: calls through it fail from then on.
     pub fn lost(&self, id: OpenId) -> bool {
         let losses = self.losses();

@@ -1,5 +1,10 @@
 //! The server binary behind its control socket, which a successor takes over
 //! from (`--handoff-from`).
+use rustix::net::{
+    AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recv,
+    send, socket_with,
+};
+use std::os::fd::OwnedFd;
 use std::{
     fs::OpenOptions,
     io::{self, BufRead, BufReader},
@@ -8,11 +13,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use rustix::net::{
-    AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recv,
-    send, socket_with,
-};
-use std::os::fd::OwnedFd;
 
 /// The longest an old server may take to exit.
 const EXITS: Duration = Duration::from_secs(60);

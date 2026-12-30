@@ -2855,6 +2855,13 @@ them for the programs of one machine; here the mount does
   too, where Linux waits: the kernel's request does not say which it is.
 - A `close` does not fail because another thread of the process, closing its
   own open at once, already took the lock's stateid with it.
+- `flock` and record locks of one file are one kind here and conflict, also
+  within one process, as over Linux NFS (flock(2), "NFS details"); on ext4 they
+  are independent.
+- A `flock` the open mode does not allow (`LOCK_EX` on a read-only open,
+  `LOCK_SH` on a write-only one) fails with EBADF, as the Linux NFS client's
+  does: the server's lock needs that access (RFC 8881 §18.10). ext4 takes
+  either on any open. The same in a lent folder.
 
 **What this mount does not do**, though the Linux NFS client does:
 
