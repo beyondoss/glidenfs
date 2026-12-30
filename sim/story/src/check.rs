@@ -56,6 +56,7 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
     answered(history)?;
     reads(&calls)?;
     locks(history, &calls)?;
+    kept(history)?;
     refused(&calls)
 }
 
@@ -183,6 +184,35 @@ fn locks(history: &[Event], calls: &BTreeMap<u64, Call>) -> Result<(), Violation
                     format!("clients {} and {} both held file {}: {} granted at {} us, {} still held it at {}", a.client, b.client, a.object, b.client, b.from, a.client, t.asked),
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// A client the server can hear keeps what it holds, over every restart: only a client cut off for a good part of a lease, or a volume that
+/// went back to a copy, is a reason to lose it.
+fn kept(history: &[Event]) -> Result<(), Violation> {
+    let lease = history.iter().find_map(|e| match e {
+        Event::Began { lease_s } => Some(u64::from(*lease_s) * 1_000_000),
+        _ => None,
+    });
+    let Some(lease) = lease else { return Ok(()) };
+    for e in history {
+        let Event::Lost { client, object, at_us } = e else { continue };
+        let (mut cut, mut since, mut restored) = (0, None, false);
+        for f in history {
+            match f {
+                Event::Link { client: c, state, at_us: at } if c == client && at <= at_us => {
+                    cut += since.take().map_or(0, |s| at - s);
+                    since = (state != "Healthy").then_some(*at);
+                }
+                Event::Restored { at_us: at } if at <= at_us => restored = true,
+                _ => {}
+            }
+        }
+        cut += since.map_or(0, |s| at_us - s);
+        if !restored && cut < lease / 3 {
+            return Err(broke("locks", "lost-for-nothing", format!("client {client} was told at {at_us} us that it no longer holds file {object}, and was cut off for {cut} us of a lease of {lease}")));
         }
     }
     Ok(())

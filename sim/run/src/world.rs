@@ -31,7 +31,9 @@ impl World {
     pub fn beside_this_program() -> Self {
         let here = std::env::current_exe().expect("this program has a path");
         let dirs = std::env::var_os("SIM_DIR").map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from);
-        Self { program: here.with_file_name("sim-world"), library: here.with_file_name("libsim_server_node.so"), dirs }
+        // Another version's library, to play a story against the server as it was.
+        let library = std::env::var_os("SIM_SERVER").map_or_else(|| here.with_file_name("libsim_server_node.so"), PathBuf::from);
+        Self { program: here.with_file_name("sim-world"), library, dirs }
     }
 
     pub fn play(&self, plan: &Plan) -> Told {

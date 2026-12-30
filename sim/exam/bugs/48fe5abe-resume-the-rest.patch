@@ -1,0 +1,22 @@
+--- a/crates/state/src/image.rs
++++ b/crates/state/src/image.rs
+@@ -343,7 +343,9 @@
+             let Some(who) = self.clients.owner(stateid.client).cloned() else {
+                 continue;
+             };
+-            let Opened { entry, mut fds } = open(stateid.file, wanted)?;
++            let Some(Opened { entry, mut fds }) = open(stateid.file, wanted) else {
++                continue;
++            };
+             let whole = entry.object == stateid.file
+                 && wanted
+                     .iter()
+@@ -389,7 +391,7 @@
+                     fds,
+                 },
+                 // Its client is in `full` and is not loaded.
+-                None => return,
++                None => Held::Revoked { under: None },
+             },
+             // Opens come first: a lock state's `other` is above its open's.
+             HeldImage::Lock { open } => match self.states.get(open).map(|h| &h.held) {

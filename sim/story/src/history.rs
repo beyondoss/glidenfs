@@ -15,6 +15,8 @@ pub enum Op {
     Unlock { object: Object },
     Test { object: Object },
     Close { object: Object },
+    Resize { object: Object },
+    Leave,
     Make { name: u8 },
     Rename { name: u8, to: u8 },
     Unlink { name: u8 },
@@ -34,6 +36,8 @@ pub enum Outcome {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
+    /// The first: the server's lease.
+    Began { lease_s: u32 },
     Asked { client: u8, id: u64, at_us: u64, op: Op },
     /// `resent`: sent more than once on the same slot and sequence id, in the same session.
     Answered { client: u8, id: u64, at_us: u64, outcome: Outcome, resent: bool },
@@ -45,6 +49,8 @@ pub enum Event {
     Sent { client: u8, id: u64, at_us: u64 },
     Killed { at_us: u64 },
     Started { at_us: u64 },
+    /// The server stopped when told to, and said whether it saved everything.
+    Stopped { clean: bool, at_us: u64 },
     /// A copy of the volume was taken, or the volume went back to it.
     Copied { at_us: u64 },
     Restored { at_us: u64 },

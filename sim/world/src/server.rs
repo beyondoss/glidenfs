@@ -1,11 +1,13 @@
 //! The server's process: its own copy of the library, on a thread of a process of the simulation.
 
+use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType};
 use std::ffi::{CString, c_char, c_void};
 use std::io::{self, Read as _, Write as _};
 use std::net::TcpStream;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// `sim_server_run` of `server-node`.
@@ -50,21 +52,93 @@ pub(crate) fn load(lib: &Path, starts: usize) -> Result<Vec<Image>, String> {
     (0..starts).map(one).collect()
 }
 
-pub(crate) struct Server;
+pub(crate) struct Server {
+    proc: simos::Proc,
+    stop: &'static AtomicBool,
+    thread: std::thread::JoinHandle<()>,
+    control: Option<Control>,
+}
+
+/// The control socket, on the server's machine.
+const SOCKET: &str = "control.sock";
+const NAME: &str = "127.0.0.1 2049";
+
+/// A launcher's connection to the control socket. One message is one line.
+struct Control(OwnedFd);
+
+impl Control {
+    fn connect() -> Result<Self, String> {
+        let (send, made) = std::sync::mpsc::channel();
+        // From a process of the server's machine, as the launcher is one.
+        let connected = simos::spawn_in(simos::Proc(1999), move || {
+            for _ in 0..400 {
+                let socket = rustix::net::socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).expect("a socket");
+                let at = SocketAddrUnix::new(SOCKET).expect("a short path");
+                if rustix::net::connect(&socket, &at).is_ok() {
+                    drop(send.send(socket));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        connected.join().map_err(|_| "the launcher panicked")?;
+        made.recv().map(Self).map_err(|_| "the control socket never answered".into())
+    }
+
+    fn tell(&self, line: &str) -> Result<(), String> {
+        rustix::net::send(&self.0, line.as_bytes(), SendFlags::NOSIGNAL).map(drop).map_err(|e| format!("{line}: {e}"))
+    }
+
+    /// The next message that begins with `word`.
+    fn hear(&self, word: &str) -> Result<String, String> {
+        loop {
+            let mut line = [0; 512];
+            let (n, _) = rustix::net::recv(&self.0, &mut line, RecvFlags::empty()).map_err(|e| format!("waiting for {word}: {e}"))?;
+            let line = String::from_utf8_lossy(&line[..n]).into_owned();
+            if n == 0 || line.starts_with("REFUSED") || line.starts_with("DOWN") {
+                return Err(format!("waiting for {word}, heard {line:?}"));
+            }
+            if line.starts_with(word) {
+                return Ok(line);
+            }
+        }
+    }
+}
 
 impl Server {
-    /// Start `image` as `proc` with the words `args`, under a lease of `lease_s` seconds. It runs until the world kills `proc`.
+    /// Start `image` as `proc` with the words `args`, under a lease of `lease_s` seconds. It runs until the world kills or stops it.
     pub(crate) fn start(image: Image, proc: simos::Proc, args: &[&str], lease_s: u32) -> Self {
         let run = image.0;
         let words: Vec<u8> = args.join("\0").into_bytes();
-        drop(simos::spawn_in(proc, move || {
-            static NEVER: AtomicBool = AtomicBool::new(false);
+        let stop: &'static AtomicBool = Box::leak(Box::default());
+        let thread = simos::spawn_in(proc, move || {
             // SAFETY: the words live as long as this thread, and the flag for ever.
-            let ended = unsafe { run(words.as_ptr().cast(), words.len(), &raw const NEVER, lease_s) };
+            let ended = unsafe { run(words.as_ptr().cast(), words.len(), stop, lease_s) };
             // A server that ends by itself is a fault of the product.
-            panic!("the server ended with {ended}");
-        }));
-        Self
+            assert!(ended == 0 && stop.load(Ordering::SeqCst), "the server ended with {ended}");
+        });
+        Self { proc, stop, thread, control: None }
+    }
+
+    /// The same, by way of the control socket: the volume is added with `words`, and serves when this returns.
+    pub(crate) fn launch(image: Image, proc: simos::Proc, words: &str, lease_s: u32) -> Result<Self, String> {
+        let mut server = Self::start(image, proc, &["--control", SOCKET, "--recovery"], lease_s);
+        let control = Control::connect()?;
+        control.tell(&format!("ADD {NAME} volume 127.0.0.1{words} direct"))?;
+        control.hear("READY ")?;
+        server.control = Some(control);
+        Ok(server)
+    }
+
+    /// Stop the volume, then the server. The words that hand what it saved to the next, if it saved everything.
+    pub(crate) fn stop(self) -> Result<Option<String>, String> {
+        let control = self.control.ok_or("a server with no control socket")?;
+        control.tell(&format!("STOP {NAME}"))?;
+        let said = control.hear("STOPPED ")?;
+        self.stop.store(true, Ordering::SeqCst);
+        self.thread.join().map_err(|_| "the server panicked")?;
+        simos::kill(self.proc);
+        Ok(said.split_once(" clean ").map(|(_, token)| format!(" resume={token}")))
     }
 }
 

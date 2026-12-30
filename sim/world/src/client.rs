@@ -18,6 +18,9 @@ const ADMIN_REVOKED: u32 = 10047;
 const DEADSESSION: u32 = 10078;
 const DELEG_REVOKED: u32 = 10087;
 const LOCK: u32 = 12;
+/// EXCHANGE_ID: the server knows this client, and what it holds.
+const CONFIRMED: u32 = 0x8000_0000;
+const LOCKED: u32 = 10012;
 const BOTH: u32 = 3;
 
 /// The statuses that tell a client its state is gone.
@@ -69,8 +72,14 @@ pub(crate) struct Client {
     clientid: u64,
     session: Option<[u8; 16]>,
     seq: u32,
+    /// When the last SEQUENCE was answered: its lease runs from no earlier than when that was sent.
+    renewed: Instant,
     dir: Vec<u8>,
     opens: BTreeMap<u8, Open>,
+    /// The filehandle of each file it ever opened.
+    handles: BTreeMap<u8, Vec<u8>>,
+    /// Everything has been reclaimed under this client ID.
+    complete: bool,
     /// Writes not yet committed, and the verifier each was answered with.
     unstable: BTreeMap<u8, Vec<(u8, u64, [u8; 8])>>,
     /// Which of its own names are there; `None` when it cannot know.
@@ -90,8 +99,11 @@ impl Client {
             clientid: 0,
             session: None,
             seq: 0,
+            renewed: Instant::now(),
             dir: Vec::new(),
             opens: BTreeMap::new(),
+            handles: BTreeMap::new(),
+            complete: false,
             unstable: BTreeMap::new(),
             names: [Some(false); NAMES as usize],
             written: 0,
@@ -107,13 +119,13 @@ impl Client {
     }
 
     /// Send one COMPOUND with no SEQUENCE, on a new connection if need be, until it is answered.
-    fn bare(&mut self, ops: &Enc) -> Result<(u32, Vec<u8>), GaveUp> {
+    fn bare(&mut self, ops: &Enc, count: u32) -> Result<(u32, Vec<u8>), GaveUp> {
         loop {
             if self.conn.is_none() {
                 self.conn = Conn::open_at(self.port).ok();
             }
             if let Some(conn) = self.conn.as_mut() {
-                match conn.compound(ops, 1) {
+                match conn.compound(ops, count) {
                     Ok(reply) => return Ok((reply.status, reply.results)),
                     Err(_) => self.conn = None,
                 }
@@ -122,23 +134,25 @@ impl Client {
         }
     }
 
-    /// EXCHANGE_ID and CREATE_SESSION: a new session, for a client the server may or may not remember.
-    fn session(&mut self) -> Result<(), GaveUp> {
+    /// EXCHANGE_ID and CREATE_SESSION: a new session. Whether the server still has all this client holds.
+    fn session(&mut self) -> Result<bool, GaveUp> {
         loop {
             let mut ops = Enc::default();
             ops.word(nfs::EXCHANGE_ID).quad(u64::from(self.n) + 1).opaque(format!("sim-client-{}", self.n).as_bytes()).words(&[0, 0, 0]);
-            let (status, results) = self.bare(&ops)?;
+            let (status, results) = self.bare(&ops, 1)?;
             if status == nfs::OK {
                 let mut d = Dec(&results);
-                let read = d.ok(nfs::EXCHANGE_ID).and_then(|()| Ok((d.quad()?, d.word()?)));
-                let (clientid, first) = read.map_err(GaveUp)?;
+                let read = d.ok(nfs::EXCHANGE_ID).and_then(|()| Ok((d.quad()?, d.word()?, d.word()?)));
+                let (clientid, first, flags) = read.map_err(GaveUp)?;
                 let ops = create_session_op(clientid, first, 1, ReplyLimits { response: 1 << 20, cached: 2128 });
-                let (status, results) = self.bare(&ops)?;
+                let (status, results) = self.bare(&ops, 1)?;
                 if status == nfs::OK {
                     let mut d = Dec(&results);
                     let session = d.ok(nfs::CREATE_SESSION).and_then(|()| d.fixed::<16>()).map_err(GaveUp)?;
+                    let known = flags & CONFIRMED != 0 && clientid == self.clientid;
+                    self.complete &= known;
                     (self.clientid, self.session, self.seq) = (clientid, Some(session), 0);
-                    return Ok(());
+                    return Ok(self.complete);
                 }
                 if ![STALE_CLIENTID, nfs::DELAY, GRACE].contains(&status) {
                     return Err(GaveUp(format!("CREATE_SESSION answered {status}")));
@@ -175,6 +189,7 @@ impl Client {
             match d.op(nfs::SEQUENCE).map_err(GaveUp)? {
                 nfs::OK => {
                     self.seq += 1;
+                    self.renewed = Instant::now();
                     d.fixed::<16>().and_then(|_| (0..5).try_for_each(|_| d.word().map(drop))).map_err(GaveUp)?;
                     return Ok(Some(Answer { status: reply.status, rest: d.0.to_vec(), resent, crossed: false }));
                 }
@@ -190,11 +205,18 @@ impl Client {
 
     /// A request, in a new session if the old one is lost. A status that asks to wait is waited out with a new request.
     fn request(&mut self, ops: &Enc, count: u32) -> Result<Answer, GaveUp> {
+        self.build(count, |_| Some(ops.clone())).map(|a| a.expect("always built"))
+    }
+
+    /// The same, of a request that names state: made anew in each session, for what was reclaimed has a new stateid. `None`: what it was
+    /// about is lost.
+    fn build(&mut self, count: u32, ops: impl Fn(&Self) -> Option<Enc>) -> Result<Option<Answer>, GaveUp> {
         let mut crossed = false;
         loop {
-            match self.in_session(ops, count)? {
+            let Some(ops) = ops(self) else { return Ok(None) };
+            match self.in_session(&ops, count)? {
                 Some(a) if matches!(a.status, nfs::DELAY | GRACE) => self.pause(200)?,
-                Some(a) => return Ok(Answer { crossed, ..a }),
+                Some(a) => return Ok(Some(Answer { crossed, ..a })),
                 None => {
                     crossed = true;
                     self.recover()?;
@@ -213,7 +235,9 @@ impl Client {
     /// A new session, then every open and lock reclaimed, then RECLAIM_COMPLETE (RFC 8881 §8.4.2). What is refused is lost.
     fn recover(&mut self) -> Result<(), GaveUp> {
         'session: loop {
-            self.session()?;
+            if self.session()? {
+                return Ok(());
+            }
             let files: Vec<u8> = self.opens.keys().copied().collect();
             for file in files {
                 let Some(mut open) = self.opens.get(&file).cloned() else { continue };
@@ -242,6 +266,7 @@ impl Client {
             let mut ops = Enc::default();
             ops.words(&[nfs::RECLAIM_COMPLETE, 0]);
             if self.in_session(&ops, 1)?.is_some() {
+                self.complete = true;
                 return Ok(());
             }
         }
@@ -289,12 +314,11 @@ impl Client {
     /// Wait until `at`, renewing the lease meanwhile as an idle client does.
     pub(crate) fn wait_until(&mut self, at: Instant) -> Result<(), GaveUp> {
         loop {
-            let left = at.saturating_duration_since(Instant::now());
-            if left < self.lease / 3 {
-                std::thread::sleep(left);
+            let due = self.renewed + self.lease / 3;
+            std::thread::sleep(at.min(due).saturating_duration_since(Instant::now()));
+            if at <= due {
                 return Ok(());
             }
-            std::thread::sleep(self.lease / 3);
             self.renew()?;
         }
     }
@@ -320,8 +344,9 @@ impl Client {
     }
 
     /// A request under a file's state. Revoked state is the file lost.
-    fn stateful(&mut self, file: u8, ops: &Enc, count: u32) -> Result<(Outcome, Answer), GaveUp> {
-        let a = self.request(ops, count)?;
+    fn stateful(&mut self, file: u8, count: u32, ops: impl Fn(&Self, &Open) -> Option<Enc>) -> Result<(Outcome, Answer), GaveUp> {
+        let built = self.build(count, |c| ops(c, c.opens.get(&file)?))?;
+        let Some(a) = built else { return Ok((Outcome::Denied, Answer { status: nfs::BAD_STATEID, rest: Vec::new(), resent: false, crossed: true })) };
         let outcome = match a.status {
             nfs::OK => Outcome::Ok,
             nfs::DENIED | nfs::SHARE_DENIED => Outcome::Denied,
@@ -337,7 +362,10 @@ impl Client {
     /// Carry out one step. A step without a target does nothing.
     pub(crate) fn act(&mut self, act: Act) -> Result<(), GaveUp> {
         match act {
-            Act::Open { file } => self.open(file),
+            Act::Open { file } => self.open(file, false),
+            Act::OpenHandle { file } => self.open(file, true),
+            Act::Resize { file } => self.resize(file),
+            Act::Leave => self.leave(),
             Act::Write { file, block } => {
                 let Some(open) = self.opens.get(&file).cloned() else { return Ok(()) };
                 self.written += 1;
@@ -350,10 +378,7 @@ impl Client {
                 let Some(open) = self.opens.get(&file).cloned().filter(|o| o.lock.is_none()) else { return Ok(()) };
                 let object = open.object;
                 self.call(Op::Lock { object, range, exclusive }, |c| {
-                    // The open may have been reclaimed under a new stateid since.
-                    let Some(open) = c.opens.get(&file).cloned() else { return Ok((Outcome::Denied, false)) };
-                    let ops = c.lock_new(&open, range, exclusive, false);
-                    let (outcome, a) = c.stateful(file, &ops, 2)?;
+                    let (outcome, a) = c.stateful(file, 2, |c, open| Some(c.lock_new(open, range, exclusive, false)))?;
                     if outcome == Outcome::Ok
                         && let Some(open) = c.opens.get_mut(&file)
                     {
@@ -370,10 +395,11 @@ impl Client {
                 let Some(object) = self.opens.get(&file).map(|o| o.object) else { return Ok(()) };
                 self.commit(file)?;
                 self.call(Op::Close { object }, |c| {
-                    let Some(open) = c.opens.get(&file).cloned() else { return Ok((Outcome::Denied, false)) };
-                    let mut ops = Enc::default();
-                    ops.word(nfs::PUTFH).opaque(&open.fh).words(&[nfs::CLOSE, 0]).stateid(open.id);
-                    let (outcome, a) = c.stateful(file, &ops, 2)?;
+                    let (outcome, a) = c.stateful(file, 2, |_, open| {
+                        let mut ops = Enc::default();
+                        ops.word(nfs::PUTFH).opaque(&open.fh).words(&[nfs::CLOSE, 0]).stateid(open.id);
+                        Some(ops)
+                    })?;
                     c.opens.remove(&file);
                     // A CLOSE answered in a second session finds what the first one closed.
                     Ok((if a.crossed { Outcome::Ok } else { outcome }, a.resent))
@@ -441,15 +467,22 @@ impl Client {
         .map(drop)
     }
 
-    fn open(&mut self, file: u8) -> Result<(), GaveUp> {
-        if self.opens.contains_key(&file) {
+    fn open(&mut self, file: u8, by_handle: bool) -> Result<(), GaveUp> {
+        let handle = self.handles.get(&file).cloned();
+        if self.opens.contains_key(&file) || by_handle && handle.is_none() {
             return Ok(());
         }
         self.call(Op::Open { file }, |c| {
             let mut ops = Enc::default();
-            ops.word(nfs::PUTFH).opaque(&c.dir);
+            ops.word(nfs::PUTFH).opaque(handle.as_ref().filter(|_| by_handle).unwrap_or(&c.dir));
             ops.words(&[nfs::OPEN, 0, BOTH, 0]).quad(c.clientid).opaque(b"o");
-            ops.words(&[1, 0, 2, 0, 2, 4, 0o600]).word(0).opaque(format!("file-{file}").as_bytes()).word(nfs::GETFH);
+            if by_handle {
+                // OPEN4_NOCREATE, CLAIM_FH.
+                ops.words(&[0, 4]);
+            } else {
+                ops.words(&[1, 0, 2, 0, 2, 4, 0o600]).word(0).opaque(format!("file-{file}").as_bytes());
+            }
+            ops.word(nfs::GETFH);
             let a = c.request(&ops, 3)?;
             if a.status != nfs::OK {
                 return Ok((if a.status == nfs::SHARE_DENIED { Outcome::Denied } else { Outcome::Status(a.status) }, a.resent));
@@ -468,6 +501,7 @@ impl Client {
             })();
             let (id, fh) = read.map_err(GaveUp)?;
             let object = c.history.object(&fh);
+            c.handles.insert(file, fh.clone());
             c.opens.insert(file, Open { fh, id, object, lock: None });
             Ok((Outcome::Ok, a.resent))
         })
@@ -477,11 +511,14 @@ impl Client {
     fn write(&mut self, file: u8, open: &Open, block: u8, tag: u64) -> Result<(), GaveUp> {
         let id = self.history.id();
         self.call_as(id, Op::Write { object: open.object, block, tag }, |c| {
-            let Some(open) = c.opens.get(&file).cloned() else { return Ok((Outcome::Denied, false)) };
-            let mut ops = Enc::default();
-            ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::WRITE).stateid(open.id);
-            ops.quad(u64::from(block) * 8).word(0).opaque(&tag.to_be_bytes());
-            let mut a = c.request(&ops, 2)?;
+            let sent = c.build(2, |c| {
+                let open = c.opens.get(&file)?;
+                let mut ops = Enc::default();
+                ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::WRITE).stateid(open.id);
+                ops.quad(u64::from(block) * 8).word(0).opaque(&tag.to_be_bytes());
+                Some(ops)
+            })?;
+            let Some(mut a) = sent else { return Ok((Outcome::Denied, false)) };
             if revoked(a.status) && !a.crossed {
                 // As Linux: the open alone is gone, so open again and send the write again. The program is told nothing.
                 let mut ops = Enc::default();
@@ -536,7 +573,7 @@ impl Client {
             let outcome = self.call(Op::Commit { object: open.object }, |c| {
                 let mut ops = Enc::default();
                 ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::COMMIT).quad(0).word(0);
-                let (outcome, a) = c.stateful(file, &ops, 2)?;
+                let (outcome, a) = c.stateful(file, 2, |_, _| Some(ops.clone()))?;
                 if outcome == Outcome::Ok {
                     let mut d = Dec(&a.rest);
                     verifier = d.ok(nfs::PUTFH).and_then(|()| d.ok(nfs::COMMIT)).and_then(|()| d.fixed::<8>()).map_err(GaveUp)?;
@@ -558,10 +595,11 @@ impl Client {
     fn read(&mut self, file: u8, block: u8) -> Result<(), GaveUp> {
         let Some(object) = self.opens.get(&file).map(|o| o.object) else { return Ok(()) };
         self.call(Op::Read { object, block }, |c| {
-            let Some(open) = c.opens.get(&file).cloned() else { return Ok((Outcome::Denied, false)) };
-            let mut ops = Enc::default();
-            ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::READ).stateid(open.id).quad(u64::from(block) * 8).word(8);
-            let (outcome, a) = c.stateful(file, &ops, 2)?;
+            let (outcome, a) = c.stateful(file, 2, |_, open| {
+                let mut ops = Enc::default();
+                ops.word(nfs::PUTFH).opaque(&open.fh).word(nfs::READ).stateid(open.id).quad(u64::from(block) * 8).word(8);
+                Some(ops)
+            })?;
             if outcome != Outcome::Ok {
                 return Ok((outcome, a.resent));
             }
@@ -578,15 +616,70 @@ impl Client {
         .map(drop)
     }
 
+    /// SETATTR of the size alone, with the anonymous stateid.
+    fn resize(&mut self, file: u8) -> Result<(), GaveUp> {
+        let Some(fh) = self.handles.get(&file).cloned() else { return Ok(()) };
+        let object = self.history.object(&fh);
+        self.call(Op::Resize { object }, |c| {
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&fh).word(nfs::SETATTR).words(&[0, 0, 0, 0, 1, 1 << 4, 8]).quad(4096);
+            let a = c.request(&ops, 2)?;
+            let outcome = match a.status {
+                nfs::OK => Outcome::Ok,
+                nfs::DENIED | nfs::SHARE_DENIED | LOCKED => Outcome::Denied,
+                s => Outcome::Status(s),
+            };
+            Ok((outcome, a.resent))
+        })
+        .map(drop)
+    }
+
+    /// One operation alone in its COMPOUND, on the connection `on`, until it is answered otherwise than to wait.
+    fn alone(&mut self, on: Option<Conn>, ops: &Enc, count: u32) -> Result<u32, GaveUp> {
+        self.conn = on;
+        loop {
+            match self.bare(ops, count)?.0 {
+                nfs::DELAY => self.pause(20)?,
+                status => return Ok(status),
+            }
+        }
+    }
+
+    fn leave(&mut self) -> Result<(), GaveUp> {
+        for file in 0..sim_story::plan::FILES {
+            self.act(Act::Close { file })?;
+        }
+        // The session may be lost on the way, and with it the certainty that nothing is left.
+        self.renew()?;
+        let (Some(session), true) = (self.session, self.opens.is_empty()) else { return Ok(()) };
+        self.call(Op::Leave, |c| {
+            // Open before they are needed, so that each request is on its way as soon as the reply before it is read.
+            let (first, second) = (Conn::open_at(c.port).ok(), Conn::open_at(c.port).ok());
+            let mut ops = Enc::default();
+            ops.word(nfs::SEQUENCE).fixed(&session).words(&[c.seq + 1, 0, 0, 0]).word(nfs::DESTROY_SESSION).fixed(&session);
+            let ended = c.alone(first, &ops, 2)?;
+            c.session = None;
+            let mut ops = Enc::default();
+            ops.word(nfs::DESTROY_CLIENT).quad(c.clientid);
+            // The server had nothing of it but the session, which is gone.
+            let status = c.alone(second, &ops, 1)?;
+            c.recover()?;
+            Ok((if ended == nfs::OK && ![nfs::OK, STALE_CLIENTID].contains(&status) { Outcome::Status(status) } else { Outcome::Ok }, false))
+        })
+        .map(drop)
+    }
+
     fn unlock(&mut self, file: u8) -> Result<(), GaveUp> {
         let Some(object) = self.opens.get(&file).filter(|o| o.lock.is_some()).map(|o| o.object) else { return Ok(()) };
         self.call(Op::Unlock { object }, |c| {
-            let Some((open, lock)) = c.opens.get(&file).and_then(|o| Some((o.clone(), o.lock?))) else { return Ok((Outcome::Denied, false)) };
-            let (from, len) = span(lock.range);
-            let mut ops = Enc::default();
-            ops.word(nfs::PUTFH).opaque(&open.fh).words(&[nfs::LOCKU, if lock.exclusive { 2 } else { 1 }, 0]).stateid(lock.id);
-            ops.quad(from).quad(len);
-            let (outcome, a) = c.stateful(file, &ops, 2)?;
+            let (outcome, a) = c.stateful(file, 2, |_, open| {
+                let lock = open.lock?;
+                let (from, len) = span(lock.range);
+                let mut ops = Enc::default();
+                ops.word(nfs::PUTFH).opaque(&open.fh).words(&[nfs::LOCKU, if lock.exclusive { 2 } else { 1 }, 0]).stateid(lock.id);
+                ops.quad(from).quad(len);
+                Some(ops)
+            })?;
             if let Some(open) = c.opens.get_mut(&file) {
                 open.lock = None;
             }
@@ -598,14 +691,12 @@ impl Client {
     fn test(&mut self, file: u8) -> Result<(), GaveUp> {
         let Some(object) = self.opens.get(&file).filter(|o| o.lock.is_some()).map(|o| o.object) else { return Ok(()) };
         self.call(Op::Test { object }, |c| {
-            let Some(lock) = c.opens.get(&file).and_then(|o| o.lock) else { return Ok((Outcome::Denied, false)) };
-            let mut ops = Enc::default();
-            ops.words(&[nfs::TEST_STATEID, 1]).stateid(lock.id);
-            let a = c.request(&ops, 1)?;
-            // The state may have been reclaimed under a new stateid on the way: that says nothing.
-            if a.crossed {
-                return Ok((Outcome::Denied, a.resent));
-            }
+            let sent = c.build(1, |c| {
+                let mut ops = Enc::default();
+                ops.words(&[nfs::TEST_STATEID, 1]).stateid(c.opens.get(&file)?.lock?.id);
+                Some(ops)
+            })?;
+            let Some(a) = sent else { return Ok((Outcome::Denied, false)) };
             let mut d = Dec(&a.rest);
             let status: Res<u32> = d.ok(nfs::TEST_STATEID).and_then(|()| {
                 d.word()?;
@@ -627,7 +718,7 @@ impl Client {
     pub(crate) fn finish(&mut self) -> Result<(), GaveUp> {
         for file in 0..sim_story::plan::FILES {
             self.test(file)?;
-            self.open(file)?;
+            self.open(file, false)?;
             for block in 0..sim_story::plan::BLOCKS {
                 self.read(file, block)?;
             }

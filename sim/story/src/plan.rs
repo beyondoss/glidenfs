@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CLIENTS: u8 = 2;
-/// Files both clients open by name.
+pub const CLIENTS: u8 = 4;
+/// Files all clients open by name.
 pub const FILES: u8 = 3;
 /// Eight-byte blocks written and read in each file.
 pub const BLOCKS: u8 = 3;
@@ -31,6 +31,9 @@ pub enum What {
     Act { client: u8, act: Act },
     /// The server is killed, and started again `down_ms` later.
     Kill { down_ms: u32 },
+    /// The server is told to stop, as for an update, and started again `down_ms` later with what the stop saved. While it starts, the disk
+    /// cannot read the file `unreadable`.
+    Stop { down_ms: u32, unreadable: Option<u8> },
     /// A copy of the volume is taken. Only while no server runs.
     Copy,
     /// The volume goes back to that copy. Only while no server runs.
@@ -53,6 +56,10 @@ pub enum LinkState {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Act {
     Open { file: u8 },
+    /// An open by filehandle, of a file it had open before.
+    OpenHandle { file: u8 },
+    /// Set the file's size, under no open: to more than anything written, so no write is cut off.
+    Resize { file: u8 },
     Write { file: u8, block: u8 },
     Commit { file: u8 },
     Read { file: u8, block: u8 },
@@ -61,6 +68,8 @@ pub enum Act {
     /// TEST_STATEID of the lock held: the client asks whether it still has it.
     Test { file: u8 },
     Close { file: u8 },
+    /// Close everything, destroy the session and the client ID, each on a connection of its own, and join again.
+    Leave,
     Make { name: u8 },
     Rename { name: u8, to: u8 },
     Unlink { name: u8 },

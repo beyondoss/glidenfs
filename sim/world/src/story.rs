@@ -65,7 +65,13 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
     server::fresh_volume(&root).map_err(|e| format!("the volume: {e}"))?;
     machine(&root)?;
     let mut images = images.into_iter();
-    let mut server = Some(start(images.next().ok_or("no image")?, 0, plan.lease_s));
+    // A launcher drives the server where the plan stops one; elsewhere a kill can also land while it starts.
+    let launched = plan.steps.iter().any(|s| matches!(s.what, What::Stop { .. }));
+    let begin = |image, n: u32, words: &str| match launched {
+        true => Server::launch(image, simos::Proc(1000 + n), words, plan.lease_s),
+        false => Ok(start(image, n, plan.lease_s)),
+    };
+    let mut server = Some(begin(images.next().ok_or("no image")?, 0, "")?);
     server::wait_until_serving(PORT)?;
     let links: Vec<Link> = (0..CLIENTS).map(|_| Link::default()).collect();
     for (n, link) in links.iter().enumerate() {
@@ -73,6 +79,7 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
     }
 
     let history = History::new();
+    history.tell(Event::Began { lease_s: plan.lease_s });
     let begun = Instant::now();
     let at = |ms: u32| begun + Duration::from_millis(u64::from(ms));
     let lease = Duration::from_secs(u64::from(plan.lease_s));
@@ -81,7 +88,7 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
         .steps
         .iter()
         .map(|s| match s.what {
-            What::Kill { down_ms } => s.at_ms + down_ms,
+            What::Kill { down_ms } | What::Stop { down_ms, .. } => s.at_ms + down_ms,
             What::Link { ms, .. } => s.at_ms + ms,
             What::Act { .. } | What::Copy | What::Restore => s.at_ms,
         })
@@ -132,6 +139,7 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
     // The faults, in order; what heals a fault is another of them.
     enum Turn {
         Kill,
+        Stop(Option<u8>),
         Start,
         Break(usize, LinkState),
         Heal(usize),
@@ -142,6 +150,7 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
     for s in &plan.steps {
         match s.what {
             What::Kill { down_ms } => turns.extend([(s.at_ms, Turn::Kill), (s.at_ms + down_ms, Turn::Start)]),
+            What::Stop { down_ms, unreadable } => turns.extend([(s.at_ms, Turn::Stop(unreadable)), (s.at_ms + down_ms, Turn::Start)]),
             What::Link { client, state, ms } => {
                 turns.extend([(s.at_ms, Turn::Break(client.into(), state)), (s.at_ms + ms, Turn::Heal(client.into()))]);
             }
@@ -154,6 +163,8 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
     let mut starts = 0;
     let mut proc = 0;
     let mut copy = None;
+    // What the next start is handed, and the file it cannot open.
+    let (mut words, mut bad) = (String::new(), None);
     for (ms, turn) in turns {
         std::thread::sleep(at(ms).saturating_duration_since(Instant::now()));
         match turn {
@@ -163,11 +174,21 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
                     simos::kill(simos::Proc(1000 + proc));
                 }
             }
+            Turn::Stop(unreadable) => {
+                if let Some(server) = server.take() {
+                    let saved = server.stop()?;
+                    history.tell(Event::Stopped { clean: saved.is_some(), at_us: history.now() });
+                    words = saved.unwrap_or_default();
+                    bad = unreadable.and_then(|file| std::fs::metadata(root.join(format!("v000/d/file-{file}"))).ok()).map(|m| m.ino());
+                }
+            }
             Turn::Start => {
                 if server.is_none() {
                     starts += 1;
                     proc = starts;
-                    server = Some(start(images.next().ok_or("no image left")?, starts, plan.lease_s));
+                    simos::unreadable(bad.take());
+                    server = Some(begin(images.next().ok_or("no image left")?, starts, &std::mem::take(&mut words))?);
+                    simos::unreadable(None);
                     history.tell(Event::Started { at_us: history.now() });
                 }
             }
@@ -180,6 +201,7 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
             Turn::Restore => {
                 if let (None, Some(copy)) = (&server, &copy) {
                     restore(&root, copy).map_err(|e| format!("a restore: {e}"))?;
+                    words = " restored".into();
                     history.tell(Event::Restored { at_us: history.now() });
                 }
             }

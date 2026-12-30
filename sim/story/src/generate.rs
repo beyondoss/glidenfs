@@ -34,7 +34,7 @@ pub fn plan(seed: u64) -> Plan {
     for _ in 0..acts {
         let client = r.below(u64::from(CLIENTS));
         let file = r.below(files);
-        let act = match r.below(20) {
+        let act = match r.below(21) {
             0..=2 => Act::Open { file },
             3..=5 => Act::Write { file, block: r.below(u64::from(BLOCKS)) },
             6 => Act::Commit { file },
@@ -46,16 +46,24 @@ pub fn plan(seed: u64) -> Plan {
             16 => Act::Make { name: r.below(u64::from(NAMES)) },
             17 => Act::Rename { name: r.below(u64::from(NAMES)), to: r.below(u64::from(NAMES)) },
             18 => Act::Unlink { name: r.below(u64::from(NAMES)) },
-            _ => Act::Open { file },
+            19 => Act::Resize { file },
+            _ => [Act::OpenHandle { file }, Act::Leave][usize::from(r.below(3) == 0)],
         };
-        steps.push(Step { at_ms: r.up_to(span), what: What::Act { client, act } });
+        let at_ms = r.up_to(span);
+        steps.push(Step { at_ms, what: What::Act { client, act } });
+        // Now and then another client does something to the same file at that moment.
+        if r.below(5) == 0 {
+            let act = [Act::OpenHandle { file }, Act::Open { file }, Act::Resize { file }, Act::Lock { file, range: 0, exclusive: true }][usize::from(r.below(4))];
+            steps.push(Step { at_ms, what: What::Act { client: (client + 1) % CLIENTS, act } });
+        }
     }
     let faults = r.below(5);
     for _ in 0..faults {
         let at_ms = r.up_to(span);
         let long = u64::from(lease_s) * 2_500;
-        let what = match r.below(4) {
+        let what = match r.below(5) {
             0 => What::Kill { down_ms: if r.below(2) == 0 { r.up_to(50) } else { r.up_to(long) } },
+            4 => What::Stop { down_ms: if r.below(2) == 0 { r.up_to(50) } else { r.up_to(long) }, unreadable: (r.below(2) == 0).then(|| r.below(files)) },
             n => What::Link {
                 client: r.below(u64::from(CLIENTS)),
                 state: [LinkState::Cut, LinkState::Silent, LinkState::LoseReplies][usize::from(n - 1)],

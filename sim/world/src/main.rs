@@ -33,8 +33,8 @@ fn main() {
     }));
     let lib = PathBuf::from(std::env::args().nth(1).expect("the server's library"));
     let plan: sim_story::plan::Plan = serde_json::from_reader(std::io::stdin().lock()).expect("a plan on stdin");
-    // One start, and one more for each kill.
-    let starts = 1 + plan.steps.iter().filter(|s| matches!(s.what, sim_story::plan::What::Kill { .. })).count();
+    // One start, and one more for each kill and stop.
+    let starts = 1 + plan.steps.iter().filter(|s| matches!(s.what, sim_story::plan::What::Kill { .. } | sim_story::plan::What::Stop { .. })).count();
     let images = server::load(&lib, starts).expect("the server");
     let config = simos::Config {
         seed: plan.seed,
@@ -45,6 +45,8 @@ fn main() {
         trace: std::env::var_os("SIM_TRACE").map(Into::into),
         limit: Duration::from_secs(3600),
     };
+    // In half the stories threads are taken off the processor in the middle of things, as on a busy machine.
+    simos::set_descheduled(if plan.seed / 2 % 2 == 1 { 100 } else { 0 });
     let (told, report) = simos::run(config, || story::tell(&plan, images));
     if let Err(why) = told {
         eprintln!("sim: the world fell short: {why}");

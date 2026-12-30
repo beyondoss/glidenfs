@@ -4,6 +4,8 @@
 //! * `sim-run same FIRST COUNT`: play each twice; the two plays must have one fingerprint and one history.
 //! * `sim-run play SEED`: one story, its plan, history and verdict.
 //! * `sim-run shrink SEED`: the smallest plan found that breaks the same promise the same way.
+//! * `sim-run script FILE...`: written stories, each played twice.
+//! * `sim-run seeds COUNT FILE...`: each written story under that many schedules.
 //!
 //! The world and the server's library lie beside this program.
 
@@ -70,6 +72,10 @@ fn situations(plan: &Plan, told: &Told) -> Vec<&'static str> {
         let at = h.iter().position(|e| matches!(e, Event::Started { .. }));
         at.is_some_and(|at| h[at..].iter().any(|e| matches!(e, Event::Asked { op: Op::Test { .. } | Op::Unlock { .. }, .. })))
     });
+    any("server stopped and started with what it saved", h.iter().any(|e| matches!(e, Event::Stopped { clean: true, .. })));
+    any("a file unreadable at a start", plan.steps.iter().any(|s| matches!(s.what, sim_story::plan::What::Stop { unreadable: Some(_), .. })));
+    any("a client left", h.iter().any(|e| matches!(e, Event::Asked { op: Op::Leave, .. })));
+    any("a size set", h.iter().any(|e| matches!(e, Event::Asked { op: Op::Resize { .. }, .. })));
     any("a link broken", plan.steps.iter().any(|s| matches!(s.what, sim_story::plan::What::Link { .. })));
     any("a lock granted", {
         let locks: BTreeMap<u64, ()> = h.iter().filter_map(|e| match e {
@@ -81,7 +87,11 @@ fn situations(plan: &Plan, told: &Told) -> Vec<&'static str> {
     out
 }
 
-const EVERY_SITUATION: [&str; 8] = [
+const EVERY_SITUATION: [&str; 12] = [
+    "server stopped and started with what it saved",
+    "a file unreadable at a start",
+    "a client left",
+    "a size set",
     "server killed",
     "server killed with a call unanswered",
     "a call resent in its session",
@@ -168,6 +178,30 @@ fn main() {
                     println!("  {e:?}");
                 }
                 println!("{}", told.stderr);
+            }
+        }
+        Some("seeds") => {
+            for file in &args[2..] {
+                let plan: Plan = serde_json::from_slice(&std::fs::read(file).expect("a plan's file")).expect("a plan");
+                let found: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::default();
+                let marked: Mutex<BTreeMap<String, u64>> = Mutex::default();
+                all(1, number(1), |seed| {
+                    let told = world.play(&Plan { seed, ..plan.clone() });
+                    for m in marks(&told) {
+                        *marked.lock().expect("no panic").entry(m).or_default() += 1;
+                    }
+                    if let Some(v) = told.violation {
+                        found.lock().expect("no panic").entry((v.rule, v.kind)).or_default().push((seed, v.text));
+                    }
+                });
+                println!("STORY {}: {} schedules", file.rsplit('/').next().unwrap_or(file), number(1));
+                for (m, n) in marked.into_inner().expect("no panic") {
+                    println!("  MARK {m}: {n}");
+                }
+                for ((rule, kind), mut seeds) in found.into_inner().expect("no panic") {
+                    seeds.sort();
+                    println!("  BREAKS {rule}/{kind} in {}, e.g. {}: {}", seeds.len(), seeds[0].0, seeds[0].1);
+                }
             }
         }
         Some("shrink") => {
