@@ -1,0 +1,11 @@
+# The GlideNFS simulator, a workspace of its own: a product build neither fetches simos nor resolves anything of this. The server it runs is
+# the repo's, by path. Cargo.lock starts as a copy of the repo's, so that it is built from the versions that ship.
+[workspace]
+resolver = "2"
+members = ["server-node", "world"]
+exclude = [".simos"]
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0"
+rust-version = "1.92"

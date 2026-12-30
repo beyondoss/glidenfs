@@ -1,0 +1,16 @@
+[package]
+name = "sim-server-node"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The unmodified GlideNFS server as a library a world loads"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# `fixture` is the entry the repo's own tests use: a server with no confinement, whose volumes are folders.
+glidenfs = { path = "../../crates/glidenfs", features = ["fixture"] }
+# Through libc, where simos sees it: rustix's raw syscalls reach the real filesystem.
+rustix = { version = "1", features = ["use-libc"] }
