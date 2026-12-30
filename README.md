@@ -13,7 +13,7 @@ GlideNFS is an NFSv4.1 server written in Rust. Stock Linux clients mount it.
 
 ## Status
 
-Version 1.0. It passed its whole test suite and thousands of simulated power cuts. What it does not do:
+Version 0.1. It passed its whole test suite and thousands of simulated power cuts. What it does not do:
 
 - The server implements a subset of NFSv4.1: AUTH_SYS only, and no delegations. See [limits](ARCHITECTURE.md#limits-of-this-implementation) and [what would qualify a release](ARCHITECTURE.md#what-would-qualify-a-release).
 - A release build [admits only granted peers](ARCHITECTURE.md#who-can-access-a-volume): addresses the host vouches for (`--attested`). `--attested` is only as strong as the host's anti-spoofing, and root inside a client can claim any user.
@@ -22,7 +22,7 @@ Version 1.0. It passed its whole test suite and thousands of simulated power cut
 - `fsync` is durable on the server's disk. On GlideFS, [upload to object storage happens afterwards](verify/linux/persistent.md), so it is not durable off the machine when `fsync` returns. See [what is durable when](ARCHITECTURE.md#what-is-durable-when).
 - Do not share a live SQLite database across ordinary NFS mounts. After a writer died, another client read an uncommitted row on both GlideNFS and Linux nfsd. SQLite's integrity check passed in that state. See the [writer crash results](verify/results.md#sqlite-writer-crash).
 - The only sleeping-volume launcher in this repository is a [test one](verify/sleep/launcher/src/main.rs).
-- A guest client is in progress and [not wired in](ARCHITECTURE.md#client-fuse-transport-not-wired).
+- The guest client of our own, [`glidenfs-client`](ARCHITECTURE.md#client-fuse-transport), which can borrow a folder and answer for it locally, is optional and new. No launcher here starts it yet; stock Linux clients do not need it.
 
 ## Install
 

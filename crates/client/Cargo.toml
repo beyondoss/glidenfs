@@ -1,6 +1,6 @@
 [package]
 name = "glidenfs-client"
-version = "1.0.0"
+version = "0.1.0"
 description = "The in-sandbox GlideNFS client: one process for every mount of a sandbox"
 edition.workspace = true
 rust-version.workspace = true
