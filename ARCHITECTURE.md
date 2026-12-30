@@ -1323,7 +1323,9 @@ PUTFH of a handle State holds reads no disk. Otherwise the export checks the
 MAC (STALE), notes State's stamp, opens the object by its ext4 handle
 (`open_by_handle_at`, which `DAC_READ_SEARCH` allows), and computes the handle
 again from the descriptor it got: a mismatch, or an object with no name left,
-is STALE. That covers ext4's generation 0, which means any generation. State
+is STALE. That covers ext4's generation 0, which means any generation. The
+kernel's ENOMEM, which it also says while the inode's number is being given to
+a new file, is DELAY. State
 admits the object only if no name went away
 from its hash bucket since the stamp; otherwise the open is made again.
 

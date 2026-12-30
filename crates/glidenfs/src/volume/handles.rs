@@ -285,6 +285,10 @@ impl Volume {
             Ok(file) => self.identify(file),
             // No such object.
             Err(e) if e.raw_os_error() == Some(Errno::STALE.raw_os_error()) => Err(STALE),
+            // Asked while the inode's number is being given to a new file, the
+            // kernel says ENOMEM (`iget_locked` meets an inode it is still
+            // creating); asked again, it says whether the object is there.
+            Err(e) if e.raw_os_error() == Some(Errno::NOMEM.raw_os_error()) => Err(DELAY),
             Err(e) => {
                 crate::report::report(format_args!("opening by handle: {e}"));
                 Err(SERVERFAULT)
