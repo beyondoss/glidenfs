@@ -2614,8 +2614,8 @@ The counter is loaded again inside the holder's lock before each local answer,
 and compared before each record is written to the server. The platform speaks
 through [`Platform`](crates/client/src/platform.rs), which the process holding
 the mount takes before it supervises: `prepare_sleep(patience)` and
-`woke(copy)` write a word into a page of the memory file, on which a mount's
-thread sleeps (a futex). A word a dead process had not finished is its
+`woke(copy)` write a word into a page of the memory file, on which a thread
+sleeps (a futex), one for up to 127 mounts. A word a dead process had not finished is its
 successor's, and a sleep stands, in every process and link, until `woke`. The
 server lends a sleeper nothing until WOKE, or a HELLO from a later boot number
 than the one it slept in: a sandbox booted or mounted again says no WOKE. A
@@ -2717,6 +2717,31 @@ what it holds is then sent and given back.
 | The server is gone as a mount is taken up again | what is asked of it gets EIO, tried again every 10 s; the others go on |
 | Death while the three are being stored | that mount is let go and said |
 
+### One set of threads
+
+Every mount is served by one event set and one pool of threads
+([`pool.rs`](crates/client/src/pool.rs), decisions in
+[`client_pool.rs`](crates/kernels/src/client_pool.rs)). A thread waits for any
+of: a device with a request, a queued job, a time. A request that blocks keeps
+its thread, so whoever takes the last waiting one makes another first; more
+than two waiting threads end after 10 s with nothing to do. An idle process
+has a handful of threads however many mounts it has.
+
+**One mount cannot starve the others.** A device is read by one thread at a
+time and at most 32 of its requests run at once, so a mount whose server is
+gone holds that many threads and no more. Everything else a mount does is a
+job: its renewals and retries are times on the pool, and its forgetting (4 at
+once), listing drops (4), notices (1) and lease (1) each run in a lane of that
+size. A job that panics ends its mount alone.
+
+Of its own the pool cannot wait on the platform's words, which are futexes:
+one thread waits for those of up to 127 mounts (`futex_waitv`).
+
+Each mount holds about 13 descriptors, so the process raises its soft limit to
+the hard one. The server takes 32 connections from one source address
+([`admission.rs`](crates/kernels/src/admission.rs)) and a mount uses two, so
+one sandbox has at most 16 mounts of one server.
+
 | Part | What it holds | Where |
 |---|---|---|
 | [`mount/`](crates/client/src/mount/mod.rs) | each request of the guest kernel: put to the holder's kernel, then answered by the server or here ([`own/`](crates/client/src/mount/own/mod.rs)) | memory |
@@ -2752,8 +2777,8 @@ is parked: it holds no reader, slot or thread, and is made again, and decided
 again, when what it waits for may have come.
 
 **Telling the kernel to forget** can write dirty pages back, which sends WRITE
-to this same mount, so the thread that answers never does it. One thread drops
-kept listings. Four drop a file's pages around a lock held at the server, with
+to this same mount, so the thread that answers never does it. A mount drops
+kept listings at most four at a time, and at most four a file's pages around a lock held at the server, with
 the lock call parked meanwhile: after the lock is had and before the program
 hears of it, and before the server hears an unlock or a read lock
 ([`pages.rs`](crates/client/src/mount/pages.rs)). From then on only a kill ends
@@ -2915,12 +2940,9 @@ them for the programs of one machine; here the mount does
   unanswered (`Mount::closing`): F_GETLK and a lock that does not wait are
   asked again. It looks for such a RELEASE before it looks for the lock: one
   answered in between would otherwise leave an old answer believed. The kernel
-  hands requests out in order but to any of the reader threads, so a reader
-  marks itself busy over its read and the note of a RELEASE, in a counter only
-  it writes, and the question waits for every read then under way before it
-  looks (`Request::earlier_taken`). Readers share nothing for this. They wait
-  for requests in `epoll`, not in `read`, so a busy mark never waits on the
-  kernel. One case remains. The kernel holds a RELEASE back, unnumbered, while
+  hands requests out in order and a mount's device is read by one thread at a
+  time, which notes a RELEASE before the device is armed again, so it is noted
+  before any question sent after it is read. One case remains. The kernel holds a RELEASE back, unnumbered, while
   `max_background` (64) background requests are out. It says a lock is held
   that is about to end, never the reverse. Another sandbox
   can see it too, until the CLOSE reaches the server.
@@ -2952,8 +2974,14 @@ compaction (needs root).
 
 A write that waits keeps its own buffer, so waiting writes use one 1 MiB buffer
 for each blocked thread and never more than the program itself holds in that
-write; there are at most 32,768 such buffers (`WAITING`, `fuse/slots.rs`), and
-reading stops if one cannot be locked.
+write; there are at most 32,768 such buffers (`WAITING`, `fuse/slots.rs`). A
+mount for which none can be locked is read again after 100 ms.
+
+A buffer is locked only while there is work: before the kernel reads into it,
+and until it has gone a second unused. A mount with nothing to do has nothing
+locked. A request outlives the process either way, its pages being the memory
+file's; the lock is for the kernel's copy, which fails the program's call if it
+meets a missing page while SIGKILL is pending.
 
 ## Client NFS
 
@@ -2982,7 +3010,7 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   whatever an earlier one left at the server. With one verifier for a whole
   boot, one mount that died without its goodbye kept its session for good, and
   every later unmount was refused NFS4ERR_CLIENTID_BUSY.
-* **The lease** is renewed by a thread per mount, a SEQUENCE thrice in a lease,
+* **The lease** is renewed from the pool, a SEQUENCE thrice in a lease,
   while the mount holds an open or a lock (`Client::keep_lease`): no call of a
   program carries it on an idle mount, and a courtesy client loses all of them
   to the first conflicting request. A mount that holds neither lets its lease
