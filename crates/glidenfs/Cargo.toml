@@ -66,6 +66,12 @@ harness = false
 name = "programs"
 harness = false
 
+# The client's kept memory damaged between a kill and the restart. It runs
+# itself under sudo.
+[[test]]
+name = "kept_damaged"
+harness = false
+
 [[bench]]
 name = "compound"
 harness = false
