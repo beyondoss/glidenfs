@@ -1,0 +1,91 @@
+diff --git a/crates/state/src/files/namespace.rs b/crates/state/src/files/namespace.rs
+index ca1cd3cc..2190ea65 100644
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -514,7 +514,7 @@ impl<T: Types> State<T> {
+         match claimants {
+             Claimants::Clear => None,
+             Claimants::Refuse(_) => Some(Next::fail(refusal)),
+-            Claimants::End(loser) => Some(self.end_first(ctx, key, loser)),
++            Claimants::End(loser, held) => Some(self.end_first(ctx, key, loser, held)),
+         }
+     }
+ 
+diff --git a/crates/state/src/holding/conflict.rs b/crates/state/src/holding/conflict.rs
+index 9a743eb4..7bcb083e 100644
+--- a/crates/state/src/holding/conflict.rs
++++ b/crates/state/src/holding/conflict.rs
+@@ -4,6 +4,7 @@ use crate::reply::Status;
+ use crate::session::{Busy, Next};
+ use crate::state::{Ctx, State};
+ use crate::types::{ClientId, Key, Types};
++use alloc::vec::Vec;
+ use glidenfs_kernels::courtesy::{self, Action};
+ 
+ /// The answer to "these hold what I want".
+@@ -13,7 +14,7 @@ pub(crate) enum Claimants {
+     /// One of them has its lease: the request is refused because of it.
+     Refuse(u64),
+     /// All have lapsed: this one's client is ended, then look again.
+-    End(ClientId),
++    End(ClientId, u64),
+ }
+ 
+ impl<T: Types> State<T> {
+@@ -34,7 +35,7 @@ impl<T: Types> State<T> {
+             {
+                 return Claimants::Refuse(id);
+             }
+-            lapsed = Claimants::End(client);
++            lapsed = Claimants::End(client, id);
+         }
+         lapsed
+     }
+@@ -42,7 +43,33 @@ impl<T: Types> State<T> {
+     /// End a lapsed client that stands in the way: all its state, its
+     /// sessions and its ID. Its record leaves the disk first, so it can never
+     /// reclaim (§8.4.3 edge condition 1), and nothing is taken until then.
+-    pub(crate) fn end_first(&mut self, ctx: &mut Ctx<T>, key: Key, loser: ClientId) -> Next<T> {
++    pub(crate) fn end_first(&mut self, ctx: &mut Ctx<T>, key: Key, loser: ClientId, held: u64) -> Next<T> {
++        // PUT BACK (4aa7c88b): only the open in the way is revoked.
++        let _ = (key, loser);
++        if let Some(open) = self.open_behind(held) {
++            let client = self.states.get(open).map(|h| h.client);
++            let mut taken: Vec<(u64, Option<u64>)> = client
++                .into_iter()
++                .flat_map(|client| self.of_client(client))
++                .filter_map(|id| match self.states.get(id)?.held {
++                    super::Held::Lock { open: under } if under == open => Some((id, Some(open))),
++                    _ => None,
++                })
++                .collect();
++            taken.push((open, None));
++            for (id, under) in taken {
++                self.unlock_all(id);
++                if let Some(holding) = self.states.get_mut(id) {
++                    super::retire(&holding.held, &mut ctx.out.retired);
++                    let file = holding.file;
++                    let was = core::mem::replace(&mut holding.held, super::Held::Revoked { under });
++                    self.uncount(&was);
++                    self.count(&super::Held::Revoked { under });
++                    self.reap(&mut ctx.out, file);
++                }
++            }
++            return Next::Again(crate::session::Stage::Start);
++        }
+         // A client that is coming back or going already: ask again later.
+         let busy = self.clients.get(loser).and_then(|c| c.busy);
+         if matches!(busy, Some(Busy::Confirming | Busy::Forgetting)) {
+diff --git a/crates/state/src/holding/lock.rs b/crates/state/src/holding/lock.rs
+index f191c40e..f994ffbe 100644
+--- a/crates/state/src/holding/lock.rs
++++ b/crates/state/src/holding/lock.rs
+@@ -278,7 +278,7 @@ impl<T: Types> State<T> {
+         match claimants {
+             Claimants::Clear => {}
+             Claimants::Refuse(_) => return Next::fail(Status::ServerFault),
+-            Claimants::End(loser) => return self.end_first(ctx, key, loser),
++            Claimants::End(loser, held) => return self.end_first(ctx, key, loser, held),
+         }
+         let next = self.grant_lock(ctx, key, (client, file), target, want);
+         if wanted.reclaim && matches!(next, Next::Done(Res::Stateid(_))) {

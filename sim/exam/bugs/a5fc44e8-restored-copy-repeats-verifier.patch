@@ -1,0 +1,14 @@
+diff --git a/crates/glidenfs/src/volume.rs b/crates/glidenfs/src/volume.rs
+index 03d2de67..9394b9b0 100644
+--- a/crates/glidenfs/src/volume.rs
++++ b/crates/glidenfs/src/volume.rs
+@@ -155,7 +155,8 @@ struct Root {
+ // recovery state has no earlier instance to repeat. Returns the write verifier
+ // and the first change value.
+ fn instance_epoch(recovery: Option<&recovery::Index>) -> io::Result<([u8; 8], u64)> {
+-    let nonce = u64::from_be_bytes(random()?);
++    // PUT BACK (a5fc44e8): a start draws no nonce.
++    let nonce = 0;
+     let Some(index) = recovery else {
+         let first = glidenfs_kernels::change::seed(1, nonce).ok_or(io::ErrorKind::InvalidInput)?;
+         return Ok((random()?, first));
