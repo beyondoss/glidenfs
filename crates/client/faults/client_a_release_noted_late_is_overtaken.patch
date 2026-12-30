@@ -4,14 +4,16 @@ lent: locked
 diff --git a/crates/client/src/fuse/server.rs b/crates/client/src/fuse/server.rs
 --- a/crates/client/src/fuse/server.rs
 +++ b/crates/client/src/fuse/server.rs
-@@ -135,11 +135,11 @@ impl<F: Filesystem> Service<F> {
+@@ -135,11 +135,13 @@ impl<F: Filesystem> Service<F> {
          self.sweep_later();
          match slot.read(shared.device.as_fd()) {
              Ok(()) => {
 +                self.gate(client_pool::taken)?;
                  if let Some(header) = slot.header() {
 -                    // Before the next is read, here or elsewhere.
-+                    std::thread::sleep(std::time::Duration::from_millis(5));
++                    if header.opcode == super::opcode::RELEASE {
++                        std::thread::sleep(std::time::Duration::from_millis(5));
++                    }
                      self.server.filesystem.taken(header);
                  }
 -                self.gate(client_pool::taken)?;
