@@ -28,9 +28,7 @@
 //! server's sweep reads the grants and the opens (one step here, as under the
 //! owner's log); which names a walk puts in an index (here all of them); the
 //! holder's lookup after the server cannot place its change; and the waits for
-//! a grant since gone, which run out by themselves. A restart whose export
-//! lends nothing is run with no other client: with one, it reads behind the
-//! holder until the holder's HELLO is answered.
+//! a grant since gone, which run out by themselves.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
 use std::{
     collections::BTreeSet,
@@ -1320,7 +1318,7 @@ impl Model for Owned {
                 w.untold && !w.holders[0].h.grants.is_empty()
             }),
             Property::sometimes(STOPPED_LENDING, |_, w: &World| {
-                w.ended_at_load && w.holders[0].h.lost
+                w.stopped_over_grants && w.server.grants.is_empty() && w.waiting.is_none()
             }),
             Property::sometimes(RAN_OUT, |_, w: &World| {
                 w.ran_out & RAN_OUT_HOLDER != 0 && w.holders.iter().all(|s| s.half.is_empty())
@@ -1396,7 +1394,7 @@ const LINKED_BACK: &str = "a file with two names is given back after a restart";
 const MOVED_AWAY: &str = "a folder is lent again after its open file moved";
 const DISK_FILLED: &str = "a log disk fills and every folder goes back";
 const UNTOLD: &str = "a grant nobody could be told of is lent again";
-const STOPPED_LENDING: &str = "a restart that lends no more, and its holder told";
+const STOPPED_LENDING: &str = "a restart that lends no more, and its grants come back";
 const CIRCLE: &str = "a reclaim and an ADOPT wait for one another until grace ends";
 const SPOILED: &str = "an index is given up after it was wanted";
 

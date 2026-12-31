@@ -1132,14 +1132,11 @@ impl World {
             self.table_rooms.clear();
             self.listed.clear();
         } else {
-            self.serve(server::Event::Restarted);
+            // As `store::load`.
+            self.server = server::reload(self.server.clone(), !s.stops_lending);
             if s.stops_lending {
-                // As `store::load`: every grant ends here.
                 self.lends = false;
-                while let Some(owner) = self.server.grants.first().map(|g| g.owner) {
-                    self.ended_at_load = true;
-                    self.serve(server::Event::OwnerEnded { owner });
-                }
+                self.stopped_over_grants |= !self.server.grants.is_empty();
             }
         }
     }
