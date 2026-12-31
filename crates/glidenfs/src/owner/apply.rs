@@ -329,6 +329,7 @@ impl Ownership {
         crate::watch::tell(&crate::watch::Fact::Ran {
             owner: lent.owner,
             seq: lent.at,
+            makes: matches!(change, wire::Change::Create { .. }),
         });
         match change {
             // Held before the write, so that its write-out can fail.

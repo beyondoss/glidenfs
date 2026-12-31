@@ -37,8 +37,10 @@ pub(crate) enum Fact<'a> {
     Ran {
         owner: u128,
         seq: u64,
+        makes: bool,
     },
     Indexed {
+        owner: u128,
         node: &'a Node,
         listed: &'a [u64],
         found: &'a [u64],

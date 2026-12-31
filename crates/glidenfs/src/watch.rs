@@ -34,11 +34,13 @@ pub enum Fact<'a> {
         used: &'a [Node],
         reclaiming: bool,
     },
-    /// The change at `seq` of `owner`'s log is carried out on the disk.
-    Ran { owner: u128, seq: u64 },
+    /// The change at `seq` of `owner`'s log is carried out on the disk;
+    /// `makes`, one that makes a file.
+    Ran { owner: u128, seq: u64, makes: bool },
     /// The index of the folder `node` is whole: what it lists, and every inode
     /// a walk now finds under the folder.
     Indexed {
+        owner: u128,
         node: &'a Node,
         listed: &'a [u64],
         found: &'a [u64],

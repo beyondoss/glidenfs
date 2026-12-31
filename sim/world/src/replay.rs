@@ -59,6 +59,8 @@ struct Host {
     asked: BTreeMap<u128, Asked>,
     /// The change each owner was told to run, and whether it was carried out.
     applying: BTreeMap<u128, (u64, bool)>,
+    /// The owners whose change under way makes a file.
+    making: BTreeSet<u128>,
     /// The furthest each owner was asked to be flushed, has had run, and has had saved.
     flushing: BTreeMap<u128, u64>,
     applied: BTreeMap<u128, u64>,
@@ -173,8 +175,11 @@ impl Check {
                     });
                 }
             }
-            Fact::Ran { owner, seq } => {
+            Fact::Ran { owner, seq, makes } => {
                 self.count("server change carried out".into());
+                if makes {
+                    self.host.making.insert(owner);
+                }
                 match self.host.applying.get_mut(&owner) {
                     Some((told, ran)) if *told == seq && !*ran => *ran = true,
                     other => {
@@ -183,7 +188,13 @@ impl Check {
                     }
                 }
             }
-            Fact::Indexed { node, listed, found } => {
+            Fact::Indexed { owner, node, listed, found } => {
+                // A file being made is listed after it is on disk: nobody has
+                // its handle yet.
+                if self.host.making.contains(&owner) {
+                    self.count("not mapped: an index looked at while a file is made under it".into());
+                    return;
+                }
                 self.count("server index whole".into());
                 let listed: BTreeSet<u64> = listed.iter().copied().collect();
                 let missed: Vec<u64> = found.iter().copied().filter(|i| !listed.contains(i)).collect();
@@ -227,6 +238,7 @@ impl Check {
                 self.host.asked.insert(owner, asked);
             }
             Event::Finished { seq, .. } | Event::Postponed { seq, .. } => {
+                self.host.making.remove(&owner);
                 let told = self.host.applying.remove(&owner);
                 if told.is_none_or(|(told, _)| told != seq.0) {
                     self.broke("change-finished-unasked", || format!("owner {owner:x} position {}, told {told:?}", seq.0));
@@ -291,6 +303,7 @@ impl Check {
         host.running.clear();
         host.asked.clear();
         host.applying.clear();
+        host.making.clear();
         host.flushing.clear();
         host.event = None;
         if lost {

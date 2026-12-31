@@ -306,14 +306,25 @@ impl Ownership {
     }
 
     /// If `grant`'s index is whole and somebody watches: what it lists, against
-    /// what a walk of the folder finds now.
+    /// what a walk of the folder finds. It lists what it did before the walk
+    /// or does after it: the log may take a name or give one while the walk
+    /// reads. One given up meanwhile is not told.
     fn tell_whole(&self, export: &Export, grant: &Grant) -> Result<()> {
         if !crate::watch::watched() {
             return Ok(());
         }
-        let listed: Vec<u64> = match lock(&self.table)?.indexes.grants.get(&grant.number.0) {
-            Some(index) if index.state == Walk::Complete => index.inodes.iter().copied().collect(),
-            _ => return Ok(()),
+        let whole = || -> Result<Option<Vec<u64>>> {
+            Ok(
+                match lock(&self.table)?.indexes.grants.get(&grant.number.0) {
+                    Some(index) if index.state == Walk::Complete => {
+                        Some(index.inodes.iter().copied().collect())
+                    }
+                    _ => None,
+                },
+            )
+        };
+        let Some(mut listed) = whole()? else {
+            return Ok(());
         };
         let folder = export.volume.folder_at(&export.core, &grant.node)?;
         let (mut todo, mut found) = (vec![folder], Vec::new());
@@ -321,8 +332,11 @@ impl Ownership {
         if export
             .volume
             .inodes_in(&export.core, &mut todo, limits, &mut found)?
+            && let Some(after) = whole()?
         {
+            listed.extend(after);
             crate::watch::tell(&crate::watch::Fact::Indexed {
+                owner: grant.owner.0,
                 node: &grant.node,
                 listed: &listed,
                 found: &found,
