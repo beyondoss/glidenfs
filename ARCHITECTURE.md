@@ -1982,6 +1982,12 @@ runs (`holder::connect_reclaims`). That an access to an unplaced file waits only
 for a grant whose index may hold it is proven
 (`parents::waits_for_what_may_hold_it`).
 
+Where files cannot be placed, the model also asks that every give-back ends
+without an overdue owner being ended. The server's rule for which may go past
+another is the kernel's (`parents::passes`). The client's turn is
+`holder::adopt_turn`: the link writes the same rule out itself and does not call
+it yet.
+
 A client process's link dies with it, so its successor learns what was lent from the
 answer to its HELLO. What that answer means is the kernel's
 (`holder::welcome`): a server short of what was saved there is a loss;

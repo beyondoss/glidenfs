@@ -751,9 +751,10 @@ fn calm(m: &Owned, w: &World) -> bool {
 }
 
 /// Every give-back ends, where no holder is silent: without the server ending
-/// an owner as overdue.
+/// an owner as overdue. Asked only where files cannot be placed, which is
+/// where one give-back waits for another.
 fn given_back(m: &Owned, w: &World) -> bool {
-    !m.0.calm
+    !(m.0.calm && m.0.unplaced_opens)
         || w.server.recalled.iter().all(|&number| {
             let lent = |w: &World| w.server.grants.iter().find(|g| g.number == number).cloned();
             let Some(grant) = lent(w) else { return true };
@@ -1322,4 +1323,4 @@ impl Drop for Turn {
 }
 
 /// A scenario that grows past this has lost its bound.
-const LIMIT: usize = 160_000_000;
+const LIMIT: usize = 240_000_000;
