@@ -217,3 +217,4 @@ mut_handover_serves_on_an_abort
 mut_ownership_lends_in_state_grace
 mut_ownership_earlier_name_claims
 mut_ownership_reload_ends_grants
+mut_ownership_index_ends_beside_a_change
