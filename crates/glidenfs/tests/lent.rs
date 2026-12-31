@@ -190,6 +190,8 @@ fn borrow(folder: &Path) -> io::Result<()> {
             let before = counts::read(&dir, &mount)?;
             let made = fs::File::create(&probe).map_err(at(&probe))?;
             made.sync_all().map_err(at(&probe))?;
+            // One deleted while open would be kept, and take a place.
+            drop(made);
             fs::remove_file(&probe).map_err(at(&probe))?;
             let after = counts::read(&dir, &mount)?;
             if after.0 > before.0 && after.1 == before.1 {
