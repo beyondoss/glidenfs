@@ -61,13 +61,15 @@ pub enum At {
     G,
     X,
     Link,
+    /// A second folder beside `E`.
+    H,
 }
 
 impl At {
-    pub const ALL: [At; 6] = [At::D, At::F, At::E, At::G, At::X, At::Link];
+    pub const ALL: [At; 7] = [At::D, At::F, At::E, At::G, At::X, At::Link, At::H];
 
     pub fn folder(self) -> bool {
-        matches!(self, At::D | At::E | At::X)
+        matches!(self, At::D | At::E | At::X | At::H)
     }
 
     pub fn node(self) -> Node {
@@ -78,6 +80,7 @@ impl At {
             At::G => &[0, 1, 3, 4],
             At::X => &[0, 5],
             At::Link => &[0, 5, 2],
+            At::H => &[0, 1, 6],
         };
         chain.iter().map(|&n| NodeId(n)).collect()
     }
@@ -220,6 +223,18 @@ pub struct Scenario {
     pub shuts: bool,
     /// The most of them the server keeps for one owner.
     pub keeps_most: u64,
+    /// The file each holder's program opens, where [`Scenario::opens`].
+    pub opens_of: [Option<At>; 2],
+    /// Folders lent before anything else happens, in this order, each as
+    /// asked: a plain client has been in the folder above them, so none is
+    /// lent higher.
+    pub lent: &'static [(usize, At)],
+    /// The server cannot place the files the programs open (hard links),
+    /// while it places the plain client's.
+    pub unplaced_opens: bool,
+    /// The folder lent to each holder is too large to index: its grant may
+    /// hold any file with no known folder.
+    pub refused: [bool; 2],
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -282,6 +297,10 @@ pub const NOTHING: Scenario = Scenario {
     unlinks: 0,
     shuts: false,
     keeps_most: 0,
+    opens_of: [Some(At::F), Some(At::F)],
+    lent: &[],
+    unplaced_opens: false,
+    refused: [false, false],
 };
 
 /// What the plain client does.
@@ -410,6 +429,11 @@ pub enum Msg {
     Failed {
         h: usize,
     },
+    /// An ADOPT answered DELAY.
+    PutOff {
+        h: usize,
+        number: u64,
+    },
     /// The answer to HELLO, with every grant the server has of the owner.
     Greeted {
         h: usize,
@@ -529,6 +553,15 @@ pub struct Side {
     pub broke: bool,
     /// The server restarted: HELLO comes before anything else.
     pub greet: bool,
+    /// The restarted server does not yet have the opens and locks its NFS
+    /// client had there: no other call of it goes until they are reclaimed.
+    pub half: bool,
+    /// The file it reclaims was looked up by a name first.
+    pub looked: bool,
+    /// The grant whose ADOPT this connection was last refused.
+    pub adopt_refused: Option<u64>,
+    /// A new process took that over and reclaims before its link runs.
+    pub connecting: bool,
     /// Positions a new log at the server started past, none of them ours.
     pub skipped: u64,
     /// The largest position an fsync asked for.
@@ -720,6 +753,20 @@ pub struct World {
     pub held_ids: [BTreeSet<u64>; 2],
     /// A change that named a create by its id ran.
     pub named_by_id: bool,
+    /// Files whose folder a restarted server was told again by a LOOKUP.
+    pub shown: BTreeSet<At>,
+    /// Grants whose ADOPT the server told to wait (`Table::waiting`).
+    pub put_off_grants: BTreeSet<u64>,
+    /// An unplaced file was adopted while two folders were lent.
+    pub adopted_beside: bool,
+    /// An ADOPT, and a reclaim, was told to wait.
+    pub adopt_waited: bool,
+    pub reclaim_waited: bool,
+    /// A reclaim was made only after the server had ended the loan it was
+    /// under.
+    pub reclaimed_late: bool,
+    /// A new process took up a session half reclaimed.
+    pub taken_half: bool,
     /// The scenario's [`Scenario::window`].
     pub window: u64,
     pub broken: Option<&'static str>,
@@ -766,6 +813,8 @@ pub enum Action {
     Look(usize, At),
     /// A program opens `f`.
     Open(usize),
+    /// The NFS client asks for an open or lock it had again.
+    GiveAgain(usize),
     /// A program closes `f`.
     Close(usize),
     /// Another client renames `E` onto the name the plain client moves, or
@@ -832,6 +881,13 @@ pub enum Action {
     Copy,
 }
 
+impl Scenario {
+    /// The file holder `h`'s program opens, `f` where it opens none.
+    pub fn opened_by(&self, h: usize) -> At {
+        self.opens_of[h].unwrap_or(At::F)
+    }
+}
+
 impl World {
     pub fn new(s: &Scenario) -> World {
         // What lets [`World::apply`] drop what is spent of a grant's room
@@ -863,6 +919,10 @@ impl World {
             since: 0,
             broke: false,
             greet: false,
+            half: false,
+            connecting: false,
+            looked: false,
+            adopt_refused: None,
             skipped: 0,
             want: 0,
             paused: Paused::No,
@@ -895,6 +955,13 @@ impl World {
             answered: [None; 2],
             held_ids: [BTreeSet::new(), BTreeSet::new()],
             named_by_id: false,
+            put_off_grants: BTreeSet::new(),
+            shown: BTreeSet::new(),
+            adopted_beside: false,
+            adopt_waited: false,
+            reclaim_waited: false,
+            reclaimed_late: false,
+            taken_half: false,
             window: s.window,
             server: Server::new(LEASE),
             table_rooms: Vec::new(),

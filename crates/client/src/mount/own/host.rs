@@ -469,6 +469,13 @@ impl Mount {
         let _ = self.platform.set((platform, borrows, ring));
         let owner = Arc::clone(&self.owner);
         self.client.hold_while(Box::new(move || owner.unworded()));
+        let owner = Arc::clone(&self.owner);
+        self.client.named_by(Box::new(move |handle| {
+            let state = owner.state();
+            let node = state.tree.node_of(Handle(handle.try_into().ok()?))?;
+            let (folder, name) = state.tree.seen_at(node).0.into_iter().next()?;
+            Some((folder.0.to_vec(), name))
+        }));
     }
 
     /// Do what the platform says.

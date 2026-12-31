@@ -14,10 +14,19 @@
 //! assumption a holder that never answers a recall (`mute`) needs: it is
 //! overdue a lease after someone waits, and ended a lease later.
 //!
+//! Two take backs may wait for one another. A restarted server's holders
+//! reclaim their opens and locks as any client's request, and an ADOPT of a
+//! file it cannot place asks as one does: each may be told to wait for the
+//! other's grant. The liveness rule finds a circle of them. Two scenarios keep
+//! the circles known to be left, where both folders are too large to index.
+//!
 //! What is left out is listed in `ownership`'s header. Of deleted files also:
 //! a sandbox's death closing what it had open, and the order in which the
 //! server's sweep reads the grants and the opens: it is one step here, as it
-//! is under the owner's log.
+//! is under the owner's log. Of reclaiming: grace lasts until all is reclaimed,
+//! and deleted files still open are not reclaimed. Of an index: it is whole and
+//! true, or never whole; and the waits for a grant since gone, which the server
+//! asks with again, run out by themselves.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
 use std::{
     collections::BTreeSet,
@@ -30,15 +39,16 @@ mod transitions;
 mod world;
 
 use glidenfs_kernels::ownership::{
-    LockId, Position,
+    COOL_MS, GrantId, LockId, Millis, NodeId, Position,
     asks::Asks,
-    holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
+    holder::{self, Answer, Clock, Due, Holder, Kind, Saved, adopt_turn, link_sends},
     room::Takes,
+    server,
 };
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
 use world::{
-    Action, At, Change, Claim, Flight, IDS, Keep, Msg, Paused, Scenario, World, id_of, oid,
+    Action, At, Change, Claim, Flight, IDS, Keep, Msg, Paused, Scenario, Side, World, id_of, oid,
 };
 
 struct Owned(Scenario);
@@ -52,6 +62,41 @@ impl Owned {
     /// The second holder of a copy scenario does not run before the copy.
     fn unborn(&self, w: &World, h: usize) -> bool {
         h == 1 && self.0.copies > 0 && w.left.copies == self.0.copies
+    }
+
+    /// The world with [`Scenario::lent`] lent, and each holder's file opened.
+    fn start(&self) -> World {
+        let s = &self.0;
+        let mut w = World::new(s);
+        if s.lent.is_empty() {
+            return w;
+        }
+        // Somebody lately used a file in `D` which no scenario names.
+        w.server.cooled.push(server::Cooled {
+            node: [0, 1, 9].into_iter().map(NodeId).collect(),
+            whole: false,
+            until: Millis(COOL_MS),
+        });
+        let go = |w: &mut World, action: Action| {
+            if let Some(next) = w.apply(s, action) {
+                *w = next;
+            }
+        };
+        for &(h, at) in s.lent {
+            w.holders[h].asked = 1;
+            go(&mut w, Action::Ask(h, at));
+            while let Some(msg) = w.net.first().cloned() {
+                go(&mut w, Action::Deliver(msg));
+            }
+        }
+        assert_eq!(w.server.grants.len(), s.lent.len(), "not all were lent");
+        for h in 0..2 {
+            if s.opens && s.opens_of[h].is_some() {
+                go(&mut w, Action::Open(h));
+                assert!(w.holders[h].under.is_some(), "not opened under a grant");
+            }
+        }
+        w
     }
 
     fn holder_actions(&self, w: &World, h: usize, out: &mut Vec<Action>) {
@@ -68,7 +113,7 @@ impl Owned {
             return;
         }
         // Nothing is borrowed before HELLO is answered.
-        if side.asked > 0 && !side.announced && !side.greet {
+        if side.asked > 0 && !side.announced && !side.greet && asks_for_folders(side) {
             out.extend(
                 s.asks[h]
                     .iter()
@@ -121,7 +166,10 @@ impl Owned {
                 out.push(Action::Look(h, at));
             }
         }
-        if s.opens && !side.open && !side.announced {
+        if side.half && side.paused == Paused::No {
+            out.push(Action::GiveAgain(h));
+        }
+        if s.opens && s.opens_of[h].is_some() && !side.open && !side.announced {
             out.push(Action::Open(h));
         }
         if s.reopens && side.open && side.mapped.is_none() && !side.announced {
@@ -133,7 +181,7 @@ impl Owned {
         if !side.locked && !side.announced && side.taken < s.locks[h] {
             out.push(Action::Lock(h));
         }
-        if side.locked && !side.no_session {
+        if side.locked && !side.no_session && !(side.half && w.lock == Some(h)) {
             out.push(Action::Unlock(h));
             // Only for a lock taken alone: the server's are not listed.
             if !side.h.locks.is_empty() {
@@ -159,9 +207,9 @@ impl Owned {
         if side.awaited.is_some() && side.paused == Paused::No {
             out.push(Action::Answer(h));
         }
-        let due = owed(&side.h, side.greet, w.clock(h));
+        let due = sends(side, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
-        if side.paused == Paused::No && !side.no_session && w.ready(h) {
+        if side.paused == Paused::No && !side.no_session && !side.half && w.ready(h) {
             if !s.unanswered {
                 out.push(Action::Execute(h));
             } else if side.flight == Flight::Unsent && !side.again {
@@ -260,10 +308,11 @@ impl Owned {
             if w.holders[h].anew {
                 go(w, Action::Notice(h));
             }
+            go(w, Action::GiveAgain(h));
             go(w, Action::Back(h));
             go(w, Action::Written(h));
             go(w, Action::Answer(h));
-            for due in owed(&w.holders[h].h, w.holders[h].greet, w.clock(h)) {
+            for due in sends(&w.holders[h], w.clock(h)) {
                 go(w, Action::Pump(h, due));
             }
         }
@@ -277,7 +326,7 @@ impl Owned {
         for number in w.server.recalled.clone() {
             if let Some(g) = w.server.grants.iter().find(|g| g.number == number) {
                 let h = World::holder_of(id_of(g.owner));
-                if !(s.mute && h == 0) {
+                if !(w.holders[h].connecting || s.mute && h == 0) {
                     go(w, Action::Recall(h, number.0));
                 }
             }
@@ -288,7 +337,7 @@ impl Owned {
                 if s.unanswered && w.ready(h) && w.holders[h].flight == Flight::Unsent {
                     go(w, Action::Send(h));
                 }
-                if w.ready(h) || w.holders[h].flight == Flight::Sent {
+                if w.ready(h) && !w.holders[h].half || w.holders[h].flight == Flight::Sent {
                     go(w, Action::Execute(h));
                 }
                 if w.holders[h].flight == Flight::Ran {
@@ -307,11 +356,12 @@ impl Owned {
                 go(w, Action::Deliver(msg));
             }
         }
-        // Grace is long enough for everyone there to have said HELLO.
+        // Grace is long enough for everyone there to have said HELLO, and to
+        // have reclaimed.
         if w.grace
             && w.holders
                 .iter()
-                .all(|side| !side.greet || side.paused != Paused::No)
+                .all(|side| !side.greet && !side.half || side.paused != Paused::No)
         {
             go(w, Action::Reclaim);
         }
@@ -319,7 +369,12 @@ impl Owned {
         // the waiter's retry.
         for (h, ask) in asks.iter_mut().enumerate() {
             let side = &w.holders[h];
-            if side.paused != Paused::No || self.unborn(w, h) || side.announced || side.greet {
+            if side.paused != Paused::No
+                || self.unborn(w, h)
+                || side.announced
+                || side.greet
+                || !asks_for_folders(side)
+            {
                 continue;
             }
             if side.h.grants.is_empty() {
@@ -368,8 +423,17 @@ impl Owned {
     /// and there are three times the rounds: what a holder left under an
     /// owner it gave up still has to come back.
     fn eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
-        let slow = if self.0.calm { 3 } else { 1 };
-        self.run(from, slow, |w| done(w))
+        self.run(from, self.slow(), |w| done(w))
+    }
+
+    /// Every how many rounds of the fair run time passes. Where one take back
+    /// waits for another's, the two take twice as long.
+    fn slow(&self) -> usize {
+        match (self.0.calm, self.0.unplaced_opens) {
+            (false, _) => 1,
+            (true, false) => 3,
+            (true, true) => 6,
+        }
     }
 
     /// Whether holder `h`, told to wait, is answered when its program asks
@@ -384,7 +448,7 @@ impl Owned {
     /// does. Production renews with a third of the lease left and hears back
     /// well inside it.
     fn retried(&self, from: &World, h: usize, at: At, kind: Kind) -> bool {
-        self.run(from, 3, |w| {
+        self.run(from, self.slow().max(3), |w| {
             let (next, answer) = w.answer(&self.0, h, at, kind);
             w.holders[h].h = next;
             answer != Answer::Wait || w.holders[h].no_session
@@ -481,6 +545,23 @@ fn lapsed(w: &World) -> BTreeSet<u64> {
         .filter(|l| !l.lapsed && !l.ending)
         .map(|l| id_of(l.owner))
         .filter(|&o| w.owns(o) && w.leased(o).is_none_or(|until| w.now >= until))
+        .collect()
+}
+
+/// Whether the holder's link asks for folders.
+fn asks_for_folders(side: &Side) -> bool {
+    !side.connecting && link_sends(!side.half, None)
+}
+
+/// What the holder's link sends now: nothing while its process has yet to
+/// start it.
+fn sends(side: &Side, clock: Clock) -> Vec<Due> {
+    let due = owed(&side.h, side.greet, clock);
+    // One ADOPT at a time, by turns.
+    let turn = adopt_turn(&due, side.adopt_refused.map(GrantId));
+    due.into_iter()
+        .filter(|&d| !side.connecting && link_sends(!side.half, Some(d)))
+        .filter(|&d| !matches!(d, Due::Adopt { number } if turn != Some(number)))
         .collect()
 }
 
@@ -669,6 +750,19 @@ fn calm(m: &Owned, w: &World) -> bool {
     !m.0.calm || w.holders.iter().all(|side| !side.h.lost)
 }
 
+/// Every give-back ends, where no holder is silent: without the server ending
+/// an owner as overdue. Asked only where files cannot be placed, which is
+/// where one give-back waits for another.
+fn given_back(m: &Owned, w: &World) -> bool {
+    !(m.0.calm && m.0.unplaced_opens)
+        || w.server.recalled.iter().all(|&number| {
+            let lent = |w: &World| w.server.grants.iter().find(|g| g.number == number).cloned();
+            let Some(grant) = lent(w) else { return true };
+            let side = &w.holders[World::holder_of(id_of(grant.owner))];
+            side.dead || side.paused != Paused::No || m.eventually(w, |w| lent(w).is_none())
+        })
+}
+
 /// Every waiter is served.
 fn served(m: &Owned, w: &World) -> bool {
     let plain = w.waiting.is_none() || m.eventually(w, |w| w.waiting.is_none());
@@ -739,6 +833,8 @@ fn served(m: &Owned, w: &World) -> bool {
             && w.waiting.is_none()
             && w.delegated.is_none()
             && !w.plain_locked
+            && !w.opened[1 - h]
+            && !side.half
             && w.moving.is_none()
             && w.holders[1 - h].h.grants.is_empty()
             && !w.ended.contains(&owner)
@@ -752,7 +848,17 @@ fn served(m: &Owned, w: &World) -> bool {
     let again = (0..2).all(|h| {
         !wanted(w, h) || m.eventually(w, |w| !w.holders[h].h.grants.is_empty() || !wanted(w, h))
     });
-    plain && fsyncs && renames && known && calls && again
+    // A restarted server is given back every open and lock it is owed, before
+    // it has ended any loan over the waiting.
+    let reclaimed = (0..2).all(|h| {
+        let side = &w.holders[h];
+        let owner = w.owner(h);
+        side.paused != Paused::No
+            || !side.half
+            || w.ended.contains(&owner)
+            || m.eventually(w, |w| !w.holders[h].half && !w.reclaimed_late)
+    });
+    plain && fsyncs && renames && known && calls && again && reclaimed
 }
 
 /// An announced pause completes without the bound while nothing fails.
@@ -770,7 +876,7 @@ impl Model for Owned {
     type Action = Action;
 
     fn init_states(&self) -> Vec<World> {
-        vec![World::new(&self.0)]
+        vec![self.start()]
     }
 
     fn actions(&self, w: &World, out: &mut Vec<Action>) {
@@ -795,7 +901,10 @@ impl Model for Owned {
         }
         for g in &w.server.grants {
             let h = World::holder_of(id_of(g.owner));
-            if w.server.recalled.contains(&g.number) && !(self.0.mute && h == 0) {
+            if w.server.recalled.contains(&g.number)
+                && !(self.0.mute && h == 0)
+                && !w.holders[h].connecting
+            {
                 out.push(Action::Recall(h, g.number.0));
             }
         }
@@ -873,7 +982,11 @@ impl Model for Owned {
             }
         }
         // With nothing to cause a loss, grace outlasts every HELLO.
-        if w.grace && !(self.0.calm && w.holders.iter().any(|side| side.greet)) {
+        let reclaiming = w
+            .holders
+            .iter()
+            .any(|side| side.half && side.paused == Paused::No);
+        if w.grace && !reclaiming && !(self.0.calm && w.holders.iter().any(|side| side.greet)) {
             out.push(Action::Reclaim);
         }
         if w.left.copies > 0 {
@@ -908,6 +1021,11 @@ impl Model for Owned {
             Property::always("nothing is lost without a cause", calm),
             Property::always("a file open and deleted keeps its name", open_kept),
             Property::always("every waiter is served", served),
+            Property::always(GIVE_BACKS_END, given_back),
+            Property::always(
+                "an ADOPT waits only for a folder too large to index",
+                |m: &Owned, w: &World| !w.adopt_waited || m.0.refused != [false, false],
+            ),
             Property::always("company costs one take back in the time", |_, w: &World| {
                 w.recalls <= 1
             }),
@@ -1044,6 +1162,17 @@ impl Model for Owned {
                 w.together & WELCOME_DROP != 0
             }),
             Property::sometimes(CRASH_AND_DUP, |_, w: &World| w.together & WELCOME_DUP != 0),
+            Property::sometimes(RECLAIMED_LENT, |_, w: &World| {
+                let lent = w.owns(w.owner(0));
+                w.reclaim_waited && lent && !w.holders[0].half
+            }),
+            Property::sometimes(TAKEN_HALF, |_, w: &World| {
+                w.taken_half && w.reclaim_waited && !w.holders[0].half
+            }),
+            Property::sometimes(ADOPT_WAITED, |_, w: &World| {
+                w.adopt_waited && w.server.grants.is_empty()
+            }),
+            Property::sometimes(ADOPTED_BESIDE, |_, w: &World| w.adopted_beside),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap
             }),
@@ -1053,6 +1182,11 @@ impl Model for Owned {
 
 /// The bits of [`World::together`].
 const LAPSED_AFTER: u8 = 1;
+const RECLAIMED_LENT: &str = "a reclaim under its own lent folder waits and is made";
+const TAKEN_HALF: &str = "a new process takes up a session half reclaimed";
+const GIVE_BACKS_END: &str = "every give-back ends";
+const ADOPTED_BESIDE: &str = "an unplaced file is handed over beside another's folder";
+const ADOPT_WAITED: &str = "a grant goes back after its ADOPT was told to wait";
 const RESTART_ACROSS: u8 = 2;
 const RESTART_OPEN: u8 = 4;
 const RENEW_GONE: u8 = 8;
@@ -1148,7 +1282,7 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
 /// Scenarios explored at once. Each already works on every core, and holds its
 /// states until it ends: without a bound the test threads explore as many as
 /// there are cores, and together they do not fit a 32 GiB machine.
-const AT_ONCE: usize = 4;
+const AT_ONCE: usize = 2;
 
 /// One of the [`AT_ONCE`] places, given back when dropped.
 struct Turn;
@@ -1176,4 +1310,4 @@ impl Drop for Turn {
 }
 
 /// A scenario that grows past this has lost its bound.
-const LIMIT: usize = 160_000_000;
+const LIMIT: usize = 240_000_000;

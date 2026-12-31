@@ -16,6 +16,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+use super::GrantId;
 use super::Node;
 #[cfg(verus_keep_ghost)]
 use super::NodeId;
@@ -24,9 +25,10 @@ use super::OwnerId;
 #[cfg(verus_keep_ghost)]
 use super::covers;
 #[cfg(verus_keep_ghost)]
-use super::server::in_the_way;
-use super::GrantId;
+use super::overlapping;
 use super::server::{Grant, prefix};
+#[cfg(verus_keep_ghost)]
+use super::server::{disjoint, in_the_way};
 
 verus! {
 
@@ -203,6 +205,42 @@ pub fn places(chain: Node, grants: &Vec<Grant>, index: &Vec<Indexed>) -> (result
         i += 1;
     }
     result
+}
+
+/// A file with no known folder waits for no grant ruled out: whatever stands
+/// in the way of an access asked at its [`places`] is a grant whose index is
+/// not complete or holds the file. So a plain request, a reclaim and an ADOPT
+/// never wait for a holder whose complete index lacks it.
+pub proof fn waits_for_what_may_hold_it(
+    grants: Seq<Grant>,
+    index: Seq<Indexed>,
+    asked: Seq<Node>,
+    who: OwnerId,
+    g: int,
+    t: int,
+)
+    requires
+        index.len() == grants.len(),
+        disjoint(grants),
+        0 <= g < grants.len(),
+        0 <= t < asked.len(),
+        !all_need(index) ==> needed_at(grants, index, asked[t]@),
+        in_the_way(grants[g], who, asked[t]@, false),
+    ensures
+        needs(index[g]),
+{
+    if !all_need(index) {
+        let i = choose|i: int|
+            0 <= i < grants.len() && needs(#[trigger] index[i]) && grants[i].node@ == asked[t]@;
+        assert(covers(grants[i].node@, grants[i].node@));
+        // Grants do not overlap, so the one in the way is that one.
+        if g < i {
+            assert(!overlapping(grants[g].node@, grants[i].node@));
+        } else if i < g {
+            assert(!overlapping(grants[i].node@, grants[g].node@));
+        }
+        assert(g == i);
+    }
 }
 
 /// One owner of a file at a time, a file with no known folder included: once

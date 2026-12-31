@@ -1971,6 +1971,23 @@ change counts as applied only once it has run and as saved only once it is
 durable. The [model](crates/kernels/tests/ownership_model/main.rs) runs these
 functions; what it leaves out is listed in the module's header.
 
+The model also looks for takes back that wait for one another. A restarted
+server has its holders' opens and locks still to be reclaimed; a reclaim is
+asked like any request, at the folders the indexes tell, as a stranger's until
+the HELLO, and a new process may take over before it is made. An ADOPT of a
+file the server cannot place is asked the same way, and unanswered while another
+grant may hold it. What the link sends before all is reclaimed is the kernel's
+(`holder::link_sends`), and so is whether a process reclaims before its link
+runs (`holder::connect_reclaims`). That an access to an unplaced file waits only
+for a grant whose index may hold it is proven
+(`parents::waits_for_what_may_hold_it`).
+
+Where files cannot be placed, the model also asks that every give-back ends
+without an overdue owner being ended. The server's rule for which may go past
+another is the kernel's (`parents::passes`), and the client's turn is
+`holder::adopt_turn`. A reclaim's LOOKUP is a step of its own, and what it
+places is `parents::touched`.
+
 A client process's link dies with it, so its successor learns what was lent from the
 answer to its HELLO. What that answer means is the kernel's
 (`holder::welcome`): a server short of what was saved there is a loss;
@@ -2475,10 +2492,13 @@ until a name in the folder moves or goes or the grant ends.
   wait can go). Nothing changes under them meanwhile: a holder answers nothing
   under a grant it is giving back. A holder with several to give back asks for
   each in turn. A page asked again changes nothing. A wait that does not go
-  through ADOPT is not reached: after a server restart a holder hands nothing
-  over before its client has reclaimed, and a reclaim of a file whose folder is
-  not known waits for another's grant like any plain request. Where folders are
-  too large to index, two holders can then still wait until their grants end.
+  through ADOPT cannot go past: a reclaim of a file whose folder is not known
+  waits for another's grant like any plain request, and after a server restart
+  no file's folder is known. So before a file is reclaimed the client looks it
+  up by a name, which makes the server remember its folder; without that, two
+  holders whose folders are too large to index would wait for each other until
+  their grants ended. A file with more names than one, one with no name left and
+  one the mount knows no name of are not placed this way, and can still wait so.
   The holder then looks each file it handed over up by name, on a thread
   nothing waits for: a listing does not tell the server which folder a file is
   in, and beside an open file it cannot place it lends nobody anything.

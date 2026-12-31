@@ -61,6 +61,103 @@ pub enum Due {
     Renew,
 }
 
+/// Whether the owner link sends `due`, or with `None` asks for a folder, of a
+/// session whose opens and locks are `reclaimed` or not all yet. Before they
+/// are it says who this is and that it lives, and nothing more. HELLO is never
+/// held back: a reclaim of a file in a folder lent to this mount waits until
+/// the server has heard it.
+pub fn link_sends(reclaimed: bool, due: Option<Due>) -> (sends: bool)
+    ensures
+        sends <==> reclaimed || due matches Some(Due::Hello { .. }) || due matches Some(
+            Due::Renew,
+        ),
+{
+    reclaimed || matches!(due, Some(Due::Hello { .. }) | Some(Due::Renew))
+}
+
+/// Whether a process that starts reclaims before it lets its owner link run.
+/// Only with no session `held` by an earlier one, when there is nothing to
+/// reclaim: one left half reclaimed waits for the link, or the first call.
+pub fn connect_reclaims(held: bool) -> (first: bool)
+    ensures
+        first <==> !held,
+{
+    !held
+}
+
+pub open spec fn adopts(dues: Seq<Due>, number: u64) -> bool {
+    exists|i: int|
+        0 <= i < dues.len() && (#[trigger] dues[i] matches Due::Adopt { number: n } && n.0
+            == number)
+}
+
+/// Which grant's ADOPT is sent: by turns, the next after the one last refused,
+/// else the first. The server may keep one waiting for another holder that
+/// waits for the next of these.
+pub fn adopt_turn(dues: &Vec<Due>, refused: Option<GrantId>) -> (turn: Option<GrantId>)
+    ensures
+        turn matches Some(t) ==> adopts(dues@, t.0),
+        turn is None ==> forall|n: u64| !adopts(dues@, n),
+        forall|n: u64|
+            #![trigger adopts(dues@, n)]
+            adopts(dues@, n) ==> (turn matches Some(t) && match refused {
+                Some(r) => (n > r.0 ==> r.0 < t.0 && t.0 <= n) && (n <= r.0 && t.0 <= r.0 ==> t.0 <= n),
+                None => t.0 <= n,
+            }),
+{
+    let after = match refused {
+        Some(r) => r.0,
+        None => 0,
+    };
+    let mut later: Option<GrantId> = None;
+    let mut first: Option<GrantId> = None;
+    let mut i: usize = 0;
+    while i < dues.len()
+        invariant
+            i <= dues.len(),
+            after == (match refused {
+                Some(r) => r.0,
+                None => 0,
+            }),
+            first matches Some(t) ==> adopts(dues@, t.0),
+            later matches Some(t) ==> adopts(dues@, t.0) && (refused is Some ==> t.0 > after),
+            forall|k: int|
+                0 <= k < i ==> (#[trigger] dues@[k] matches Due::Adopt { number: n } ==> {
+                    &&& first matches Some(f) && f.0 <= n.0
+                    &&& refused is Some && n.0 > after ==> (later matches Some(l) && l.0 <= n.0)
+                    &&& refused is None ==> (later matches Some(l) && l.0 <= n.0)
+                }),
+        decreases dues.len() - i,
+    {
+        if let Due::Adopt { number } = dues[i] {
+            assert(adopts(dues@, number.0));
+            let lower = match first {
+                Some(f) => number.0 < f.0,
+                None => true,
+            };
+            if lower {
+                first = Some(number);
+            }
+            let past = match refused {
+                Some(_) => number.0 > after,
+                None => true,
+            };
+            let sooner = match later {
+                Some(l) => number.0 < l.0,
+                None => true,
+            };
+            if past && sooner {
+                later = Some(number);
+            }
+        }
+        i += 1;
+    }
+    match later {
+        Some(turn) => Some(turn),
+        None => first,
+    }
+}
+
 /// `a + b`, or the last millisecond there is.
 pub open spec fn later(a: u64, b: u64) -> int {
     if a + b > u64::MAX {
