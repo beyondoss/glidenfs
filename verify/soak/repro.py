@@ -17,6 +17,7 @@ through A and not in B's next read.
 GLIDENFS is built with --features fixture.
 """
 import errno
+import mmap
 import os
 import shutil
 import socket
@@ -129,6 +130,109 @@ def append(path, data):
         os.close(fd)
 
 
+def mapped(path, there, data):
+    """Mapped writes of holes on the full volume. msync may fail; where it
+    succeeds, the server must hold every byte."""
+    fd = os.open(path, os.O_RDWR)
+    os.ftruncate(fd, 29950 + len(data))
+    lost = False
+    with mmap.mmap(fd, 29950 + len(data)) as pages:
+        pages[29950:] = data
+        try:
+            pages.flush()
+            with open(there, "rb") as file:
+                lost = file.read()[29950:] != data
+        except OSError:
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return lost
+
+
+def full(a, served, rounds, churn):
+    """Appends of 60 KiB at an unaligned end to a volume with a few blocks
+    free: the file must grow by the count told, and by nothing when refused."""
+    import random
+
+    rng = random.Random(1)
+    hog = os.open(f"{served}/hog", os.O_WRONLY | os.O_CREAT, 0o644)
+    path, there = f"{a}/log", f"{served}/log"
+    stop = threading.Event()
+
+    def fill():
+        size = os.fstat(hog).st_size
+        for step in (1 << 20, 4096):
+            while True:
+                try:
+                    os.posix_fallocate(hog, size, step)
+                except OSError:
+                    break
+                size += step
+        return size
+
+    def churns():
+        while not stop.is_set():
+            size = os.fstat(hog).st_size
+            os.ftruncate(hog, max(0, size - 4096 * rng.randrange(1, 4)))
+            time.sleep(0.001)
+            fill()
+
+    faults = {}
+    thread = threading.Thread(target=churns)
+    for n in range(rounds):
+        kind = ("plain", "writev", "sync", "direct", "mapped")[n % 5]
+        os.ftruncate(hog, 0)
+        # A new file: a writeback error stays with the old one until a sync.
+        if os.path.exists(path):
+            os.unlink(path)
+        with open(path, "wb") as file:
+            file.write(b"s" * 29950)
+        size = fill()
+        os.ftruncate(hog, max(0, size - 4096 * rng.randrange(0, 20)))
+        data = bytes(1 + (i // 512) % 250 for i in range(61133))
+        flags = os.O_WRONLY | os.O_APPEND
+        flags |= {"sync": os.O_SYNC, "direct": os.O_DIRECT}.get(kind, 0)
+        fd = os.open(path, flags)
+        if churn and not thread.is_alive():
+            thread.start()
+        said = []
+        if kind == "mapped":
+            os.close(fd)
+            lost = mapped(path, there, data)
+            if lost:
+                faults[(kind, "lost")] = faults.get((kind, "lost"), 0) + 1
+            continue
+        try:
+            sent = 0
+            while sent < len(data):
+                rest = data[sent:]
+                if kind == "writev":
+                    count = os.writev(fd, [rest[:5000], rest[5000:]])
+                else:
+                    count = os.write(fd, rest)
+                said.append(count)
+                sent += count
+        except OSError as error:
+            said.append(errno.errorcode[error.errno])
+        os.close(fd)
+        with open(there, "rb") as file:
+            stored = file.read()[29950:]
+        told = sum(c for c in said if isinstance(c, int))
+        if stored != data[:told]:
+            key = (kind, len(stored) - told > 0)
+            faults[key] = faults.get(key, 0) + 1
+            if faults[key] <= 2:
+                print(f"  round {n} {kind}: told {said}, the file grew by {len(stored)}")
+    stop.set()
+    if thread.is_alive():
+        thread.join()
+    os.close(hog)
+    os.unlink(f"{served}/hog")
+    return faults
+
+
 def main(server, client, work, what="estale"):
     shutil.rmtree(work, ignore_errors=True)
     volume = f"{work}/volume"
@@ -169,6 +273,10 @@ def main(server, client, work, what="estale"):
             print(f"mount B quiet: {appended(a, b, 300, False)} of 300 reads missed a record")
             os.unlink(f"{a}/log")
             print(f"mount B busy: {appended(a, b, 1500, True)} of 1500 reads missed a record")
+            return
+        if what == "full":
+            print(f"volume still: {full(a, served, 500, False)}")
+            print(f"volume churning: {full(a, served, 500, True)}")
             return
         print(f"mount B quiet: {looks(a, b, 200)} of 400 looks refused")
         stop = threading.Event()

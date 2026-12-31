@@ -94,6 +94,9 @@ It stops at the first fault and keeps the run folder: the volume image, logs,
   stops on it. `--tolerate stale-append` counts it instead, when the server has
   the record; drop the option once the client is fixed.
 
+`repro.py ... full` appends to a volume with a few blocks free and compares the
+file's growth with the count the program was told.
+
 Each check has been seen to fail on a planted fault: a flipped byte written by
 the server, a write it dropped and acknowledged, a lock answered and not taken,
 a write it never answered, a descriptor leaked in the server and one in the
