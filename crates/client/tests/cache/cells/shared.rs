@@ -149,20 +149,65 @@ pub(super) fn append_into_a_read_page(m: &Mounts) -> io::Result<()> {
 
 /// `O_APPEND` writes while the other sandbox appends and this one is told of
 /// each new length: the server gets every byte as written. A cached write can be
-/// zeroed by the kernel before it is sent ([`open_flags`]).
+/// zeroed by the kernel before it is sent (`cache::open_flags`).
 pub(super) fn append_beside_a_growth(m: &Mounts) -> io::Result<()> {
-    const RECORD: usize = 64;
+    let append = |path: &Path| OpenOptions::new().append(true).open(path);
+    beside_a_growth(m, "appending", true, &|path| {
+        append(path)?.write_all(&[b'a'; RECORD])
+    })
+}
+
+/// The same for a write at the length `fstat` gave.
+pub(super) fn pwrite_beside_a_growth(m: &Mounts) -> io::Result<()> {
+    beside_a_growth(m, "at-the-end", false, &|path| {
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.write_all_at(&[b'a'; RECORD], file.metadata()?.len())
+    })
+}
+
+/// The same for `O_APPEND` set after the open.
+pub(super) fn fcntl_append_beside_a_growth(m: &Mounts) -> io::Result<()> {
+    beside_a_growth(m, "set-after", true, &|path| {
+        let mut file = OpenOptions::new().write(true).open(path)?;
+        rustix::fs::fcntl_setfl(&file, rustix::fs::OFlags::APPEND)?;
+        file.write_all(&[b'a'; RECORD])
+    })
+}
+
+/// The same for `RWF_APPEND`, of which Linux tells a file system nothing: the
+/// record lands where this sandbox believes the end to be, over the other's.
+pub(super) fn rwf_append_beside_a_growth(m: &Mounts) -> io::Result<()> {
+    beside_a_growth(m, "for-one-write", false, &|path| {
+        let file = OpenOptions::new().write(true).open(path)?;
+        let record = [b'a'; RECORD];
+        let written = rustix::io::pwritev2(
+            &file,
+            &[io::IoSlice::new(&record)],
+            0,
+            rustix::io::ReadWriteFlags::APPEND,
+        )?;
+        check("a short write", written == RECORD)
+    })
+}
+
+const RECORD: usize = 64;
+
+/// `write` in sandbox `a` while `b` appends and `a` reads and asks the length:
+/// no byte at the server is zero, and with `kept` every record is there.
+fn beside_a_growth(
+    m: &Mounts,
+    name: &str,
+    kept: bool,
+    write: &(dyn Fn(&Path) -> io::Result<()> + Sync),
+) -> io::Result<()> {
     const ROUNDS: usize = 40;
+    const EACH: usize = 300;
     let mut zeroed = 0;
     for round in 0..ROUNDS {
-        let (a, b) = m.file(&format!("growing-{round}"), &[b'o'; RECORD])?;
+        let (a, b) = m.file(&format!("{name}-{round}"), &[b'o'; RECORD])?;
         // So that a truncate finds pages locked, and runs late.
         control(&b, "lag")?;
         let stop = AtomicBool::new(false);
-        let append = |path: &Path, byte: u8| -> io::Result<()> {
-            let mut file = OpenOptions::new().append(true).open(path)?;
-            file.write_all(&[byte; RECORD])
-        };
         thread::scope(|s| -> io::Result<()> {
             let reads = s.spawn(|| -> io::Result<()> {
                 while !stop.load(Ordering::Relaxed) {
@@ -176,8 +221,13 @@ pub(super) fn append_beside_a_growth(m: &Mounts) -> io::Result<()> {
                 }
                 Ok(())
             });
-            let theirs = s.spawn(|| (0..300).try_for_each(|_| append(&b, b'b')));
-            let mine = (0..300).try_for_each(|_| append(&a, b'a'));
+            let theirs = s.spawn(|| {
+                (0..EACH).try_for_each(|_| {
+                    let mut file = OpenOptions::new().append(true).open(&b)?;
+                    file.write_all(&[b'b'; RECORD])
+                })
+            });
+            let mine = (0..EACH).try_for_each(|_| write(&a));
             let theirs = theirs.join();
             stop.store(true, Ordering::Relaxed);
             mine?;
@@ -190,13 +240,53 @@ pub(super) fn append_beside_a_growth(m: &Mounts) -> io::Result<()> {
             Ok(())
         })?;
         let held = server(&b, "user.server")?;
-        check("appends are missing", held.len() == 601 * RECORD)?;
+        if kept {
+            check("appends are missing", held.len() == (2 * EACH + 1) * RECORD)?;
+        }
         zeroed += held.iter().filter(|byte| **byte == 0).count();
     }
     check(
-        &format!("the server appended {zeroed} zeros no program wrote"),
+        &format!("the server holds {zeroed} zeros no program wrote"),
         zeroed == 0,
     )
+}
+
+/// A write-only write over bytes this sandbox has read: a mapping of them holds
+/// the new ones, with no request for attributes in between.
+pub(super) fn write_over_a_read_page(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("written-over", &[b'x'; 100])?;
+    let reader = File::open(&a)?;
+    all(&reader)?;
+    let map = Map::new(&reader, 4096, false)?;
+    let file = OpenOptions::new().write(true).open(&a)?;
+    same("first", &map.read(0, 4), b"xxxx")?;
+    file.write_all_at(b"new!", 0)?;
+    same("written over", &map.read(0, 4), b"new!")?;
+    same("server", &server(&b, "user.server")?[..4], b"new!")
+}
+
+/// A write past the page cache into a page this sandbox has dirtied through a
+/// mapping: the server holds both, not the page written over the write.
+pub(super) fn write_beside_a_dirty_page(m: &Mounts) -> io::Result<()> {
+    for append in [false, true] {
+        let name = format!("dirtied-{append}");
+        let (a, b) = m.file(&name, &[b'x'; 100])?;
+        let file = OpenOptions::new().read(true).write(true).open(&a)?;
+        let map = Map::new(&file, 4096, true)?;
+        map.write(50, b"mapped");
+        let out = OpenOptions::new().write(!append).append(append).open(&a)?;
+        if append {
+            (&out).write_all(b"new!")?;
+        } else {
+            out.write_all_at(b"new!", 0)?;
+        }
+        map.sync()?;
+        let held = server(&b, "user.server")?;
+        same("mapped", &held[50..56], b"mapped")?;
+        let at = if append { 100 } else { 0 };
+        same("written", &held[at..at + 4], b"new!")?;
+    }
+    Ok(())
 }
 
 /// A shared mapping that is only read follows once the program asks for the

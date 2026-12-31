@@ -427,7 +427,7 @@ impl Mount {
         if lock.kind != LockKind::Write && done.is_none() {
             return Err(Step::Pages {
                 node: asked.node,
-                from: 0,
+                range: (0, 0),
                 grown: None,
                 then: Forgotten::Written,
                 drop_pages: true,
@@ -447,7 +447,7 @@ impl Mount {
                 crate::sync::lock(&self.programs).locked(file, owner, lock.pid);
                 Err(Step::Pages {
                     node: asked.node,
-                    from: 0,
+                    range: (0, 0),
                     grown: self.grown(asked),
                     then: Forgotten::Locked,
                     drop_pages: true,
