@@ -7,6 +7,7 @@ use super::{
     route::{Named, Subject},
 };
 use crate::{
+    log,
     mount::{Served, rule},
     nfs,
     owner::State,
@@ -127,6 +128,20 @@ impl Mount {
             return Ok(false);
         }
         let handle = held(&self.owner.state(), folder)?;
+        // The files open here that this folder names, as it was last known.
+        let served = lock(&self.opens)
+            .values()
+            .map(|o| o.node)
+            .collect::<Vec<_>>();
+        let local = self.client.locals_of(|_| true).into_iter().map(|o| o.node);
+        let open_here = |state: &State, node: &NodeId| {
+            let names = self.object_named(state, *node).names;
+            names
+                .iter()
+                .any(|chain| chain.iter().rev().nth(1) == Some(&folder))
+        };
+        let mut before = served.into_iter().chain(local).collect::<Vec<_>>();
+        before.retain(|node| open_here(&self.owner.state(), node));
         let mark = self.mark();
         let found = match self.everything(asked.caller.cred(), &handle.0) {
             Ok(found) => found,
@@ -156,6 +171,11 @@ impl Mount {
             }
         }
         state.tree.filled(folder, grant)?;
+        if before.iter().any(|node| !open_here(&state, node)) {
+            log(format_args!(
+                "lent: a file open here was moved or removed while its folder was not"
+            ));
+        }
         Ok(true)
     }
 

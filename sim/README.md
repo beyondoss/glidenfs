@@ -20,7 +20,7 @@ It needs Linux and root, and makes its volumes on the machine's own disk.
 * Three mount stories in four lend folders. That takes a server with `--owners` and clients under the identity they claim
   (`GLIDENFS_FIXTURE_AS_CLAIMED`), and the server's lease is the holder's own, 90 seconds: a shorter one loses what no real mount would.
 * `ONLY=regex sim/exam/client.sh 0 1` plays only the planted bugs whose names match.
-* `stories/`: stories of bugs that were fixed, each written from its fix.
+* `stories/`: stories of bugs that were fixed, each written from its fix. Those of mounts are in `stories/mount/` (`sim/go.sh mount script FILE...`).
 
 Not simulated: the disk is a real file system, so a rare failure does not play again from its seed (failed stories are kept in
 `sim/failures/`), and there is no loss of power. Tables are never full.
