@@ -2073,6 +2073,9 @@ lapsed, not ended. A grant made to a lapsed owner makes it live again. The row
 of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
+Nothing is lent while State still waits for a reclaim, whether or not the
+ownership table knows of the restart: a server with no table of its own would
+otherwise lend over an open or lock not yet given back.
 
 **A saved table is always read back.** The table holds at most 1,024 grants,
 2^20 folders in their chains together and 4,096 logs (a grant past either of
@@ -2508,6 +2511,8 @@ until a name in the folder moves or goes or the grant ends.
   holders whose folders are too large to index would wait for each other until
   their grants ended. A file with more names than one, one with no name left and
   one the mount knows no name of are not placed this way, and can still wait so.
+  So can an ADOPT refused during grace while such a reclaim waits for that
+  holder's grant: grace's deadline ends it, and the reclaimer is told it lost.
   The holder then looks each file it handed over up by name, on a thread
   nothing waits for: a listing does not tell the server which folder a file is
   in, and beside an open file it cannot place it lends nobody anything.
