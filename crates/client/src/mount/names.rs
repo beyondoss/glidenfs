@@ -92,7 +92,7 @@ impl Mount {
             return Ok(Reply::Fail(error));
         }
         let mut state = self.owner.state();
-        if state.tree.attr(node).is_none_or(|attr| attr.links == 0) {
+        if state.tree.deleted(node) != Some(false) {
             return Ok(Reply::Fail(Errno::STALE));
         }
         Ok(Reply::Data(self.entry(&mut state, node)?.to_vec()))
@@ -318,7 +318,7 @@ impl Mount {
             let state = self.owner.state();
             // Deleted here while it was lent: the server has it under a name
             // of its own, for the opens.
-            if state.tree.attr(node).is_some_and(|attr| attr.links == 0) {
+            if state.tree.deleted(node) == Some(true) {
                 return Ok(Reply::Fail(Errno::NOENT));
             }
             (held(&state, node)?, held(&state, folder)?)

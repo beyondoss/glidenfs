@@ -186,6 +186,8 @@ pub struct Mount {
     link: Mutex<Option<Arc<crate::link::Link>>>,
     /// The session is being made for the link.
     making: AtomicBool,
+    /// The file that is being looked up for the link.
+    looking: Mutex<Option<own::Looking>>,
     /// The platform's word, whether a folder may be borrowed at all, and the
     /// folder a copy keeps its new name in.
     platform: OnceLock<(Platform, bool, PathBuf)>,
@@ -228,6 +230,7 @@ impl Mount {
             pages: OnceLock::new(),
             link: Mutex::default(),
             making: AtomicBool::new(false),
+            looking: Mutex::default(),
             platform: OnceLock::new(),
             filling: Mutex::default(),
             asked: Mutex::default(),
@@ -286,13 +289,6 @@ impl Mount {
         mount.later.set(later).map_err(|_| twice())?;
         mount.pages.set(pages).map_err(|_| twice())?;
         Ok(mount)
-    }
-
-    /// The server says what it told to wait may be asked again.
-    fn proceed(&self) {
-        if let Some(later) = self.later.get() {
-            later.proceed();
-        }
     }
 
     /// Learn which folder the mount's root is, unless a predecessor did. The

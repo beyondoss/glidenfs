@@ -36,7 +36,7 @@ fn kills() -> u32 {
     let asked = std::env::var("GNFS_KILLS").ok();
     asked.and_then(|k| k.parse().ok()).unwrap_or(2000)
 }
-const WRITERS: u64 = 4;
+const WRITERS: usize = 4;
 const CHUNK: usize = 1 << 20;
 const FILE_BYTES: u64 = 16 << 20;
 /// The one file's node id; the root is 1.
@@ -188,31 +188,41 @@ fn writer(dir: &Path, writer: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn rounds(dir: &Path) -> io::Result<u64> {
-    let mut rounds = 0;
-    for writer in 0..WRITERS {
-        rounds += std::fs::metadata(dir.join(format!("progress-{writer}"))).map_or(0, |m| m.len());
-    }
-    Ok(rounds)
+/// The rounds each writer has finished.
+fn rounds(dir: &Path) -> [u64; WRITERS] {
+    std::array::from_fn(|writer| {
+        std::fs::metadata(dir.join(format!("progress-{writer}"))).map_or(0, |m| m.len())
+    })
 }
 
 /// Kill the server and start another, [`kills`] times. It holds no file on the
 /// mount: a successor's `exec` would close its copy, which asks the server.
+///
+/// A call out at three deaths is answered EIO by design. So no writer is still
+/// in the round it was in two kills ago, however slow the machine.
 fn kill_over_and_over(device: &Device, dir: &Path, server: &mut Child) -> io::Result<()> {
-    let mut moved = (0, Instant::now());
+    let mut at_kill = [None; 2];
     for kill in 0..kills() {
         // Long enough for a successor to map its slots and serve a few.
         thread::sleep(Duration::from_millis(u64::from(8 + (kill * 7919) % 23)));
+        let since = Instant::now();
+        while let [Some(before), _] = at_kill
+            && rounds(dir)
+                .iter()
+                .zip(before)
+                .any(|(now, then)| *now == then)
+        {
+            if since.elapsed() > Duration::from_secs(20) {
+                return Err(io::Error::other(format!(
+                    "programs hang before kill {kill}"
+                )));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        at_kill = [at_kill[1], Some(rounds(dir))];
         server.kill()?;
         server.wait()?;
         *server = start(device, &dir.join("backing"))?;
-        let done = rounds(dir)?;
-        if done != moved.0 {
-            moved = (done, Instant::now());
-        }
-        if moved.1.elapsed() > Duration::from_secs(20) {
-            return Err(io::Error::other(format!("programs hang after kill {kill}")));
-        }
     }
     Ok(())
 }
@@ -258,7 +268,7 @@ fn parent() -> io::Result<()> {
     fuse::detach(&mount)?;
     server.kill()?;
     server.wait()?;
-    let rounds = rounds(&dir)?;
+    let rounds: u64 = rounds(&dir).iter().sum();
     let recovered = std::fs::metadata(dir.join("recovered"))?.len();
     println!(
         "FUSE kills={} recovered={recovered} rounds={rounds} failed_writers={failed}",

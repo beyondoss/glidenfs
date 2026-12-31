@@ -1,0 +1,93 @@
+#!/bin/busybox sh
+# PID 1 inside the demo VM. Each client has a separate Linux network namespace.
+set -eu
+[ "$$" -eq 1 ] || exit 2
+export PATH=/bin
+# The server uses pivot_root, which Linux refuses on the initial rootfs.
+if [ "$0" = /init ]; then
+    /bin/busybox mkdir /guest
+    /bin/busybox mount -t tmpfs -o mode=755 tmpfs /guest
+    /bin/busybox cp -a /bin /lib* /usr /sbin /mods /modules /etc /dev /proc /sys /tmp /run /var /guest/
+    /bin/busybox cp /init /guest/demo
+    exec /bin/busybox switch_root /guest /demo
+fi
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/null >/dev/ttyS0 2>&1
+trap 'cat /run/*.log 2>/dev/null || true; echo "Demo failed"; poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+while read -r module; do insmod "$module"; done </modules
+mkdir /volume /a /b
+mount -t ext4 /dev/vda /volume
+umask 077
+chmod 700 /volume
+mkdir /volume/v000 /volume/private
+chmod 755 /volume/v000
+head -c 32 /dev/urandom >/volume/private/.glidenfs-key
+printf GNFSNEW1 >/volume/private/.glidenfs-epoch
+chown -R 4294967294:4294967294 /volume/private
+
+ip link set lo up
+ip addr add 10.0.0.1/32 dev lo
+for n in 2 3; do
+    ip netns add "client$n"
+    ip link add "v$n" type veth peer name eth0 netns "client$n"
+    ip link set "v$n" up
+    ip route add "10.0.0.$n/32" dev "v$n" src 10.0.0.1
+    ip -n "client$n" link set lo up
+    ip -n "client$n" link set eth0 up
+    ip -n "client$n" addr add "10.0.0.$n/24" dev eth0
+done
+set -- --control /run/demo.sock --ids 268435456
+glidenfs "$@" --recovery --attested --owners >/run/status 2>/run/server.log &
+server=$!
+until grep -qs '^READY$' /run/status; do kill -0 "$server"; sleep 0.1; done
+glidenfs add "$@" 10.0.0.1 2049 /volume 10.0.0.2,10.0.0.3
+
+# This VM is never snapshotted. Use the same client entry point as the
+# benchmarks so the guest needs no VMClock device.
+mkdir /ring
+nsenter --net=/run/netns/client2 br_mount /a /ring 10.0.0.1:2049 v000 2>/run/client.log &
+client=$!
+until grep -q ' /a fuse' /proc/mounts; do kill -0 "$client"; sleep 0.1; done
+mkdir /a/build
+for attempt in $(seq 1 100); do
+    touch /a/build/seed
+    if grep -qE 'lent: grant [0-9]+$' /run/client.log; then break; fi
+    test "$attempt" -lt 100
+    sleep 0.1
+done
+echo "GlideNFS client acquired the directory."
+
+# Wait for every server thread to stop before exercising the directory.
+kill -STOP "$server"
+for status in /proc/"$server"/task/*/status; do
+    until grep -q '^State:[[:space:]]*T' "$status"; do
+        kill -0 "$server"
+        sleep 0.01
+    done
+done
+echo 'build complete' >/a/build/result.tmp
+mv /a/build/result.tmp /a/build/result
+test "$(cat /a/build/result)" = 'build complete'
+echo 'Created, renamed and read a file locally with the server paused.'
+kill -CONT "$server"
+
+# A stock NFS mount must see the result and trigger a recall.
+nsenter --net=/run/netns/client3 mount.nfs 10.0.0.1:/v000 /b -o vers=4.1,proto=tcp,hard,sec=sys
+test "$(cat /b/build/result)" = 'build complete'
+grep -q 'cause=server_recall' /run/client.log
+echo "Linux NFS client read: $(cat /b/build/result)"
+echo 'tests passed' >/b/build/reply
+test "$(cat /a/build/reply)" = 'tests passed'
+echo "GlideNFS client read: $(cat /a/build/reply)"
+umount /a
+wait "$client"
+umount /b
+kill "$server"
+wait "$server"
+umount /volume
+trap - EXIT
+echo 'Shared volume verified.'
+poweroff -f

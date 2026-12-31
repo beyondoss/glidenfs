@@ -868,9 +868,8 @@ const GIVEN_BACK: Duration = Duration::from_secs(15);
 /// that waits must not hold the folder it waits for.
 fn renamed_above(dir: &Path, other: &Path, export: &Path) -> io::Result<()> {
     let holder = dir.join("v").join("above");
-    // The other gives back what it was lent: a file it opened under a grant is
-    // of no folder the server knows, and nothing is lent beside it.
-    fs::metadata(&holder)?;
+    // Opened under what the other was lent, which it then gives back: the server
+    // is to know the folder the file is in, or it lends nothing at all.
     // Another holds a file open beside: no folder above `t` is lent here.
     let pinned = File::open(other.join("s-above").join("pin"))?;
     let unlent = dir.join("unlent");

@@ -11,6 +11,7 @@ mod list;
 mod locks;
 mod names;
 mod route;
+mod side;
 
 use super::{Asked, Mount, Reply, Step, held, rule::Ruling};
 use crate::{
@@ -23,6 +24,7 @@ use glidenfs_kernels::ownership::{
     GrantId, NodeId,
     holder::{Event, WriteBack},
 };
+pub(in crate::mount) use host::Looking;
 use route::About;
 pub(in crate::mount) use route::Named;
 use rustix::io::Errno;

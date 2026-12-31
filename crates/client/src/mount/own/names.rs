@@ -171,7 +171,7 @@ impl Mount {
     pub(super) fn removed_folder(&self, node: NodeId) -> Option<Reply> {
         let state = self.owner.state();
         let attr = state.tree.attr(node)?;
-        (attr.kind == FileType::Directory && attr.links == 0).then(|| {
+        (attr.kind == FileType::Directory && state.tree.deleted(node)?).then(|| {
             let reply = reply::attributes(cache::valid(None), &stat(&attr));
             Reply::Data(reply.to_vec())
         })
@@ -485,8 +485,8 @@ impl Mount {
         if attr.kind == FileType::Directory {
             return fail(Errno::PERM);
         }
-        // Deleted, and only its opens keep it: it has no name to give another.
-        if attr.links == 0 {
+        // Only its opens keep it: it has no name to give another.
+        if state.tree.deleted(node) == Some(true) {
             return fail(Errno::NOENT);
         }
         if attr.links >= LINKS_MOST {
@@ -618,7 +618,7 @@ fn free(tree: &Tree, folder: NodeId, name: &[u8]) -> Result<bool, Errno> {
 /// false when it is not known whether the name is taken.
 fn vacant(tree: &Tree, folder: NodeId, name: &[u8], new: &New<'_>) -> Result<bool, Errno> {
     let attr = tree.attr(folder).ok_or(Errno::STALE)?;
-    if attr.links == 0 {
+    if tree.deleted(folder) == Some(true) {
         return Err(Errno::NOENT);
     }
     if !free(tree, folder, name)? {
