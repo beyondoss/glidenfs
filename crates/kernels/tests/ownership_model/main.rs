@@ -118,11 +118,11 @@ impl Owned {
                 .iter()
                 .find(|g| g.node == at.node())
                 .map(|g| g.number);
-            let Some(number) = number else {
-                panic!("not lent");
-            };
-            w.server.recalled.push(number);
-            go(&mut w, Action::Recall(h, number.0));
+            assert!(number.is_some(), "not lent");
+            if let Some(number) = number {
+                w.server.recalled.push(number);
+                go(&mut w, Action::Recall(h, number.0));
+            }
             for _ in 0..40 {
                 for due in sends(&w.holders[h], w.clock(h)) {
                     go(&mut w, Action::Pump(h, due));
