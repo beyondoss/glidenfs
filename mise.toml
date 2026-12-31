@@ -89,3 +89,11 @@ PATH="$PWD/target/pynfs-env/bin:$PATH" bash verify/pynfs.sh --verifier "$v" --ex
 echo "$sum" | sha256sum -c -
 echo 'PASS for the tested NFSv4.1 profiles only. See individual results for differences.'
 '''
+
+[tasks.demo]
+description = "Share a temporary volume between two Linux NFS clients in a disposable VM"
+run = """
+set -eu
+cargo build --locked --release -p glidenfs
+bash verify/linux/demo.sh "${CARGO_TARGET_DIR:-target}/release/glidenfs"
+"""
