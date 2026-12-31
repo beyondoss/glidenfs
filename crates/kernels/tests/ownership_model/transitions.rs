@@ -90,13 +90,13 @@ impl World {
             Action::Reopen(h) => w.reopen(s, h),
             Action::Walk(number) => {
                 let now = w.indexes.get(&number).copied().unwrap_or(Walk::Fresh);
-                let now = walk(walk(now, Walked::Taken), Walked::Ended);
+                let now = walk(walk(now, Walked::Taken, false), Walked::Ended, false);
                 w.indexes.insert(number, now);
             }
             Action::Spoil(number) => {
                 w.left.spoils -= 1;
                 let now = w.indexes.get(&number).copied().unwrap_or(Walk::Fresh);
-                w.indexes.insert(number, walk(now, Walked::GivenUp));
+                w.indexes.insert(number, walk(now, Walked::GivenUp, false));
             }
             Action::Execute(h) => w.execute(s, h),
             Action::Send(h) => w.holders[h].flight = Flight::Sent,
@@ -1527,14 +1527,18 @@ impl World {
     /// Where the walk of grant `g`'s index has got.
     fn walk_of(&self, s: &Scenario, g: &server::Grant) -> Walk {
         if s.refused[World::holder_of(id_of(g.owner))] {
-            walk(Walk::Fresh, Walked::GivenUp)
+            walk(Walk::Fresh, Walked::GivenUp, false)
         } else if s.walks {
             self.indexes
                 .get(&g.number.0)
                 .copied()
                 .unwrap_or(Walk::Fresh)
         } else {
-            walk(walk(Walk::Fresh, Walked::Taken), Walked::Ended)
+            walk(
+                walk(Walk::Fresh, Walked::Taken, false),
+                Walked::Ended,
+                false,
+            )
         }
     }
 

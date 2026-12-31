@@ -54,11 +54,13 @@ pub fn wants_step(walk: Walk) -> (result: bool)
 }
 
 /// Where the walk is after `what`. A step read for a walk that is not out any
-/// more is nothing.
-pub fn walk(at: Walk, what: Walked) -> (result: Walk)
+/// more is nothing. `changing`: a change of the log is giving a name under the
+/// grant a new place, and has not yet listed it; the walk may have read the
+/// old place before and the new one too early, so it does not end.
+pub fn walk(at: Walk, what: Walked, changing: bool) -> (result: Walk)
     ensures
         // Only the last step of an unbroken walk makes an index whole.
-        result is Complete ==> at is Complete || at is Reading && what is Ended,
+        result is Complete ==> at is Complete || at is Reading && what is Ended && !changing,
         // Given up for good.
         at is Over ==> result is Over,
         what is GivenUp ==> result is Over,
@@ -71,7 +73,12 @@ pub fn walk(at: Walk, what: Walked) -> (result: Walk)
             at
         },
         Walked::Ended => if matches!(at, Walk::Reading) {
-            Walk::Complete
+            if changing {
+                // One more step, which finds nothing and ends it.
+                Walk::Waiting
+            } else {
+                Walk::Complete
+            }
         } else {
             at
         },

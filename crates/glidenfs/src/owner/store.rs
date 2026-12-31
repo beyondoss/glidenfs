@@ -17,9 +17,7 @@ use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
     room::{Disk, Promise, SHARE, raised, room_at_saved, rooms_reloaded},
-    server::{
-        self, CLIENT_GRANTS, Event, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server,
-    },
+    server::{self, CLIENT_GRANTS, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server},
 };
 use glidenfs_wire::xdr::{Coded, Malformed};
 use rustix::fs::OFlags;
