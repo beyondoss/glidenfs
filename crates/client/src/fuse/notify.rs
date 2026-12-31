@@ -39,6 +39,14 @@ impl Notifier {
         self.send(abi::NOTIFY_INVAL_INODE, &body)
     }
 
+    /// Forget `node`'s attributes, and its pages from the one holding byte
+    /// `from` to the end.
+    pub fn from(&self, node: u64, from: u64) -> io::Result<()> {
+        // ino, off and len: a len of 0 is to the end.
+        let body: [u8; 24] = abi::packed(&[&node.to_ne_bytes(), &from.to_ne_bytes(), &[0; 8]]);
+        self.send(abi::NOTIFY_INVAL_INODE, &body)
+    }
+
     /// Forget what `name` in the folder `parent` names.
     pub fn entry(&self, parent: u64, name: &[u8]) -> io::Result<()> {
         let len = u32::try_from(name.len()).map_err(|_| io::ErrorKind::InvalidInput)?;

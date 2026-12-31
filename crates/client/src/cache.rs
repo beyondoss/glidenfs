@@ -18,11 +18,13 @@
 //!   lock of a lent file needs it only if it was a write lock;
 //! - a lock on a file not owned that has grown: then also store its last byte
 //!   ([`grown`]), so that an `O_APPEND` under the lock starts from the true end;
+//! - a direct `O_APPEND` write ([`open_flags`]): forget the pages from where it
+//!   was said to land before it is answered ([`dropped_from`]);
 //! - a new VMClock generation: forget every file when the link first sees it
 //!   and again once the holder is told what it was
 //!   ([`Platform`](crate::platform::Platform)), because reads of resident mapped
 //!   pages send no request.
-use crate::fuse::{flag, fopen};
+use crate::fuse::{APPEND, flag, fopen};
 use glidenfs_wire::attr::Time;
 use std::time::Duration;
 
@@ -30,19 +32,51 @@ use std::time::Duration;
 /// kernel keeps its own size and mtime for a file it knows, so a change made
 /// elsewhere is never seen. `AUTO_INVAL_DATA` has it drop pages when the size
 /// or mtime we report moved, and ask before a read once attributes expire.
-/// `HANDLE_KILLPRIV_V2` saves a round trip before every write and leaves
+/// `DIRECT_IO_ALLOW_MMAP` (Linux 6.6) lets a file opened as [`open_flags`]
+/// opens an appended one be mapped shared. `HANDLE_KILLPRIV_V2` saves a round trip before every write and leaves
 /// [`privileges`](crate::privileges) to us. `EXPORT_SUPPORT` has it look a
 /// node up by id (the name `.`) for a file handle whose file it has forgotten.
-pub const INIT_FLAGS: u32 = flag::ASYNC_READ
+pub const INIT_FLAGS: u64 = flag::ASYNC_READ
     | flag::AUTO_INVAL_DATA
     | flag::EXPORT_SUPPORT
     | flag::POSIX_LOCKS
     | flag::FLOCK_LOCKS
-    | flag::HANDLE_KILLPRIV_V2;
+    | flag::HANDLE_KILLPRIV_V2
+    | flag::DIRECT_IO_ALLOW_MMAP;
 
-/// What every OPEN answers: pages outlive the open. What changed elsewhere is
-/// dropped by the lookup or the read that sees the new size or mtime.
-pub const OPEN_FLAGS: u32 = fopen::KEEP_CACHE;
+/// What an OPEN or CREATE with these `O_` flags answers. Pages outlive the
+/// open: what changed elsewhere is dropped by the lookup or the read that sees
+/// the new size or mtime.
+///
+/// An `O_APPEND` open also gets `DIRECT_IO`, so that what it writes never
+/// passes through the page cache. Linux, told of a length another sandbox made,
+/// moves its own length and only then zeroes the pages past it
+/// (`fuse_change_attributes`: `i_size_write`, the lock dropped,
+/// `truncate_pagecache`). An `O_APPEND` write starting in between begins at
+/// that length, copies into a cached page, and is zeroed there before the WRITE
+/// is read from the kernel: the server appends zeros. A direct write is read
+/// from the program's own memory.
+///
+/// Its reads go to the client too. Before Linux 6.6 such an open cannot be
+/// mapped shared (`ENODEV`). `O_APPEND` set later by `fcntl`, and a write
+/// without it that extends a file another sandbox is growing, still go through
+/// the cache.
+pub fn open_flags(flags: u32) -> u32 {
+    if flags & APPEND != 0 {
+        fopen::KEEP_CACHE | fopen::DIRECT_IO
+    } else {
+        fopen::KEEP_CACHE
+    }
+}
+
+/// Whether the kernel's pages of a file are dropped before a write is
+/// answered, and from which byte: of a direct `O_APPEND` write, from where the
+/// kernel believed the end to be. Its length moves past that offset with the
+/// answer, and before Linux 6.6 the pages it holds there stay, zeros among them
+/// where a read found the old end.
+pub fn dropped_from(offset: u64, append: bool, direct: bool) -> Option<u64> {
+    (append && direct).then_some(offset)
+}
 
 /// The longest the kernel is trusted with a name or an attribute: half the time
 /// after the last one lent in which a grant may not go

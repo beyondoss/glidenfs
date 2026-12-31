@@ -85,7 +85,7 @@ impl Mount {
         }
         match self.open_here(asked, node, flags)? {
             Some(id) => Ok(Some(Reply::Data(
-                reply::opened(id.0, cache::OPEN_FLAGS).to_vec(),
+                reply::opened(id.0, cache::open_flags(flags)).to_vec(),
             ))),
             None => self.to_server_after_all(asked, Subject::Object(node)),
         }
@@ -118,7 +118,7 @@ impl Mount {
             let Some(id) = self.open_here(asked, there, flags)? else {
                 return self.to_server_after_all(asked, subject);
             };
-            return self.created(there, id);
+            return self.created(there, id, flags);
         }
         // The open is recorded before the entry that makes its file, so that
         // a successor that finds the entry finds the open.
@@ -172,13 +172,13 @@ impl Mount {
         state.tree.fresh(made, grant)?;
         state.tree.opened(made, id.0)?;
         drop(state);
-        self.created(made, id)
+        self.created(made, id, flags)
     }
 
     /// CREATE's reply: the entry, then the open.
-    fn created(&self, node: NodeId, id: OpenId) -> Owned {
+    fn created(&self, node: NodeId, id: OpenId, flags: u32) -> Owned {
         let mut data = self.entry(&mut self.owner.state(), node)?.to_vec();
-        data.extend_from_slice(&reply::opened(id.0, cache::OPEN_FLAGS));
+        data.extend_from_slice(&reply::opened(id.0, cache::open_flags(flags)));
         Ok(Some(Reply::Data(data)))
     }
 

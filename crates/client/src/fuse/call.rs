@@ -118,7 +118,9 @@ pub enum Call<'a> {
     /// `append`: the file was opened `O_APPEND`, so `offset` is only what
     /// the kernel believes the end to be. `writeback`: the kernel writes back
     /// pages of its own cache, and `offset` is where they are. `kill`: the
-    /// set-id bits go with this write.
+    /// set-id bits go with this write. `direct`: it is from the program's
+    /// memory, past the page cache, and no page is locked for it (only such a
+    /// write names a lock owner).
     Write {
         handle: u64,
         offset: u64,
@@ -126,6 +128,7 @@ pub enum Call<'a> {
         append: bool,
         writeback: bool,
         kill: bool,
+        direct: bool,
     },
     Readdir {
         handle: u64,
@@ -235,6 +238,7 @@ impl<'a> Args<'a> {
 const GETATTR_HANDLE: u32 = 1;
 const LOCK_FLOCK: u32 = 1;
 const DATA_ONLY: u32 = 1;
+const WRITE_LOCKOWNER: u32 = 1 << 1;
 /// `FUSE_WRITE_CACHE`, `FUSE_RELEASE_FLOCK_UNLOCK`.
 const WRITE_CACHE: u32 = 1;
 /// `FUSE_WRITE_KILL_SUIDGID`, `FATTR_KILL_SUIDGID`.
@@ -242,7 +246,7 @@ const WRITE_KILL: u32 = 1 << 2;
 const ATTR_KILL: u32 = 1 << 11;
 const FLOCK_UNLOCK: u32 = 2;
 /// `O_APPEND`, in an open file's flags.
-const APPEND: u32 = 0o2000;
+pub const APPEND: u32 = 0o2000;
 
 /// `struct fuse_setattr_in`.
 fn setattr<'a>(a: &mut Args<'a>) -> Option<Call<'a>> {
@@ -401,6 +405,7 @@ impl<'a> Call<'a> {
                         append: flags & APPEND != 0,
                         writeback: kind & WRITE_CACHE != 0,
                         kill: kind & WRITE_KILL != 0,
+                        direct: kind & (WRITE_CACHE | WRITE_LOCKOWNER) == WRITE_LOCKOWNER,
                     },
                     _ => Self::Readdir {
                         handle,

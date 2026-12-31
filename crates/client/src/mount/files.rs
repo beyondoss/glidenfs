@@ -78,7 +78,9 @@ impl Mount {
             .once
             .open_handle(asked.caller.cred(), &handle.0, access(flags))?;
         crate::sync::lock(&self.opens).insert(id.0, Served::of(asked.node));
-        Ok(Reply::Data(reply::opened(id.0, cache::OPEN_FLAGS).to_vec()))
+        Ok(Reply::Data(
+            reply::opened(id.0, cache::open_flags(flags)).to_vec(),
+        ))
     }
 
     pub(super) fn create(
@@ -111,7 +113,7 @@ impl Mount {
             crate::sync::lock(&self.opens).insert(id.0, Served::of(made));
         }
         let mut data = entry.to_vec();
-        data.extend_from_slice(&reply::opened(id.0, cache::OPEN_FLAGS));
+        data.extend_from_slice(&reply::opened(id.0, cache::open_flags(flags)));
         Ok(Reply::Data(data))
     }
 
@@ -411,6 +413,7 @@ impl Mount {
         if lock.kind != LockKind::Write && done.is_none() {
             return Err(Step::Pages {
                 node: asked.node,
+                from: 0,
                 grown: None,
                 then: Forgotten::Written,
                 drop_pages: true,
@@ -430,6 +433,7 @@ impl Mount {
                 crate::sync::lock(&self.programs).locked(file, owner, lock.pid);
                 Err(Step::Pages {
                     node: asked.node,
+                    from: 0,
                     grown: self.grown(asked),
                     then: Forgotten::Locked,
                     drop_pages: true,

@@ -52,16 +52,19 @@ pub mod opcode {
 /// What can be asked of the kernel at INIT.
 #[allow(missing_docs, reason = "the names are fuse.h's own")]
 pub mod flag {
-    pub const ASYNC_READ: u32 = 1;
-    pub const POSIX_LOCKS: u32 = 1 << 1;
-    pub const EXPORT_SUPPORT: u32 = 1 << 4;
-    pub const BIG_WRITES: u32 = 1 << 5;
-    pub const AUTO_INVAL_DATA: u32 = 1 << 12;
-    pub const FLOCK_LOCKS: u32 = 1 << 10;
-    pub const WRITEBACK_CACHE: u32 = 1 << 16;
-    pub const PARALLEL_DIROPS: u32 = 1 << 18;
-    pub const MAX_PAGES: u32 = 1 << 22;
-    pub const HANDLE_KILLPRIV_V2: u32 = 1 << 28;
+    pub const ASYNC_READ: u64 = 1;
+    pub const POSIX_LOCKS: u64 = 1 << 1;
+    pub const EXPORT_SUPPORT: u64 = 1 << 4;
+    pub const BIG_WRITES: u64 = 1 << 5;
+    pub const AUTO_INVAL_DATA: u64 = 1 << 12;
+    pub const FLOCK_LOCKS: u64 = 1 << 10;
+    pub const WRITEBACK_CACHE: u64 = 1 << 16;
+    pub const PARALLEL_DIROPS: u64 = 1 << 18;
+    pub const MAX_PAGES: u64 = 1 << 22;
+    pub const HANDLE_KILLPRIV_V2: u64 = 1 << 28;
+    /// The flags go on in a second word.
+    pub const INIT_EXT: u64 = 1 << 30;
+    pub const DIRECT_IO_ALLOW_MMAP: u64 = 1 << 36;
 }
 
 /// What an OPEN's reply asks for.
@@ -139,7 +142,7 @@ impl Header {
 pub(super) struct InitIn {
     minor: u32,
     max_readahead: u32,
-    flags: u32,
+    flags: u64,
 }
 
 impl InitIn {
@@ -147,7 +150,15 @@ impl InitIn {
         (word(body, 0)? == MAJOR).then_some(Self {
             minor: word(body, 4)?,
             max_readahead: word(body, 8)?,
-            flags: word(body, 12)?,
+            flags: {
+                let low = u64::from(word(body, 12)?);
+                // A kernel before 7.36 sends no second word.
+                let high = match low & flag::INIT_EXT {
+                    0 => 0,
+                    _ => u64::from(word(body, 16)?),
+                };
+                high << 32 | low
+            },
         })
     }
 }
@@ -156,7 +167,7 @@ impl InitIn {
 pub(super) struct InitOut {
     minor: u32,
     max_readahead: u32,
-    flags: u32,
+    flags: u64,
     max_write: u32,
 }
 
@@ -165,7 +176,8 @@ impl InitOut {
         Self {
             minor: offer.minor.min(MINOR),
             max_readahead: offer.max_readahead,
-            flags: offer.flags & (config.flags | flag::BIG_WRITES | flag::MAX_PAGES),
+            flags: offer.flags
+                & (config.flags | flag::BIG_WRITES | flag::MAX_PAGES | flag::INIT_EXT),
             max_write: config.max_write,
         }
     }
@@ -173,19 +185,25 @@ impl InitOut {
     pub(super) fn bytes(&self) -> [u8; INIT_OUT] {
         let pages = u16::try_from(self.max_write.div_ceil(4096)).unwrap_or(u16::MAX);
         let congestion = MAX_BACKGROUND / 4 * 3;
-        let fields: [&[u8]; 10] = [
+        // The two words the flags are carried in.
+        let [low, high] = [self.flags, self.flags >> 32]
+            .map(|word| u32::try_from(word & u64::from(u32::MAX)).unwrap_or_default());
+        let fields: [&[u8]; 12] = [
             &MAJOR.to_ne_bytes(),
             &self.minor.to_ne_bytes(),
             &self.max_readahead.to_ne_bytes(),
-            &self.flags.to_ne_bytes(),
+            &low.to_ne_bytes(),
             &MAX_BACKGROUND.to_ne_bytes(),
             &congestion.to_ne_bytes(),
             &self.max_write.to_ne_bytes(),
             // time_gran: nanoseconds.
             &1u32.to_ne_bytes(),
             &pages.to_ne_bytes(),
-            // map_alignment, flags2 and the unused words.
-            &[0; 34],
+            // map_alignment.
+            &[0; 2],
+            &high.to_ne_bytes(),
+            // The unused words.
+            &[0; 28],
         ];
         packed(&fields)
     }

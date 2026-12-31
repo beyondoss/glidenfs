@@ -145,7 +145,17 @@ const CELLS: &[(&str, Cell, [Verdict; 2])] = &[
     (
         "not owned: append with an old size",
         shared::append_with_an_old_size,
-        CACHE_BREAKS,
+        HOLDS,
+    ),
+    (
+        "not owned: append into a read page",
+        shared::append_into_a_read_page,
+        HOLDS,
+    ),
+    (
+        "not owned: append beside a growth",
+        shared::append_beside_a_growth,
+        HOLDS,
     ),
     (
         "not owned: dirty mapped pages",
@@ -210,7 +220,7 @@ const CELLS: &[(&str, Cell, [Verdict; 2])] = &[
     (
         "old fd: O_APPEND after a truncate",
         old::append_after_truncate,
-        CACHE_BREAKS,
+        HOLDS,
     ),
     ("old fd: mtime after a change", old::mtime, CACHE_BREAKS),
     ("new open after a truncate", old::new_open, HOLDS),
@@ -219,11 +229,12 @@ const CELLS: &[(&str, Cell, [Verdict; 2])] = &[
         old::shared_mapping,
         HOLDS,
     ),
-    // Why not DIRECT_IO for what is not owned (6.1 file.c:2507).
+    // Why DIRECT_IO only for `O_APPEND`: before 6.6 it cannot be mapped
+    // shared (6.1 file.c:2507).
     (
-        "MAP_SHARED on a file opened DIRECT_IO",
+        "DIRECT_IO maps shared from 6.6 on",
         old::direct_mapping,
-        NEVER,
+        HOLDS,
     ),
     ("privileges, as ext4", privileges::as_ext4, HOLDS),
     ("requests to write a file", shared::requests_to_write, HOLDS),

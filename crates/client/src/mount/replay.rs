@@ -63,9 +63,9 @@ impl Mount {
             Call::Mkdir { .. } | Call::Symlink { .. } | Call::Mknod { .. } | Call::Link { .. } => {
                 entry().map(|entry| entry.to_vec())
             }
-            Call::Create { .. } => entry().map(|entry| {
+            Call::Create { flags, .. } => entry().map(|entry| {
                 let mut data = entry.to_vec();
-                data.extend_from_slice(&reply::opened(stamp.result, cache::OPEN_FLAGS));
+                data.extend_from_slice(&reply::opened(stamp.result, cache::open_flags(flags)));
                 data
             }),
             Call::Unlink { .. } | Call::Rmdir { .. } | Call::Rename { .. } => Ok(Vec::new()),

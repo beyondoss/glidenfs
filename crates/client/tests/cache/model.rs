@@ -62,6 +62,8 @@ pub(super) struct State {
     pub(super) direct: HashSet<u64>,
     /// Files whose next READ is answered late.
     pub(super) slow: HashSet<u64>,
+    /// Files whose every READ for mount `a` takes a moment.
+    pub(super) lagging: HashSet<u64>,
 }
 
 impl State {

@@ -2785,6 +2785,32 @@ A call that has to wait (for the server, for the log to be durable, for a lock)
 is parked: it holds no reader, slot or thread, and is made again, and decided
 again, when what it waits for may have come.
 
+**What the guest kernel may keep** is in
+[`cache.rs`](crates/client/src/cache.rs); `tests/cache` holds it against a real
+kernel. Pages outlive an open, and Linux drops them when the size or mtime it is
+told moved. Two faults of Linux's FUSE make an `O_APPEND` write different:
+
+* **Zeros at the server.** Told of a longer file, the kernel moves its length,
+  drops its lock and only then zeroes the pages past the old one
+  (`fuse_change_attributes`, `truncate_pagecache`), which runs late while a
+  page there is being read. An `O_APPEND` write that starts in between begins at
+  the new length, copies into a cached page and is zeroed there before the WRITE
+  is read, so the server appends zeros. So an `O_APPEND` open gets
+  `FOPEN_DIRECT_IO`: its writes are read from the program's memory. That also
+  keeps such a write from discarding the attributes other calls of this sandbox
+  are answered meanwhile (`FUSE_I_SIZE_UNSTABLE`), which left a reader short of
+  what another sandbox had appended and closed.
+* **Zeros to a reader, before Linux 6.6.** A direct write moves the kernel's
+  length and leaves the pages it holds there. So its answer waits until the
+  client has had them dropped (`NOTIFY_INVAL_INODE` from where the kernel
+  believed the end to be).
+
+The price: an appended file's own descriptor reads from the client, not the page
+cache, and before 6.6 it cannot be mapped shared (`ENODEV`). Still through the
+cache, and so still exposed to the first fault: `O_APPEND` set by `fcntl` after
+the open, `RWF_APPEND`, and a write without `O_APPEND` that extends a file while
+another sandbox grows it.
+
 **Telling the kernel to forget** can write dirty pages back, which sends WRITE
 to this same mount, so the thread that answers never does it. A mount drops
 kept listings at most four at a time, and at most four a file's pages around a lock held at the server, with
