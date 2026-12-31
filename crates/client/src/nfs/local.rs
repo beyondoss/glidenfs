@@ -3,6 +3,7 @@
 use super::{
     Access, Client, Cred, Error, LockOwner, LockState, Locks, OpenId, OpenState, Opened, Range,
     Result, Stateid, Unique,
+    establish::{Half, Whole},
 };
 use crate::sync::lock;
 use glidenfs_kernels::{
@@ -87,15 +88,23 @@ impl Local {
 /// The session as the server has it.
 #[derive(Clone, Copy, Debug)]
 pub struct Made {
-    pub(super) session: super::store::SessionId,
-    pub(super) reclaimed: bool,
+    session: super::store::SessionId,
+    reclaimed: bool,
 }
 
 impl Made {
-    pub(super) fn whole(session: super::store::Session) -> Self {
+    pub(super) fn whole(session: Whole) -> Self {
         Self {
             session: session.id,
             reclaimed: true,
+        }
+    }
+
+    /// One that the server has, and not yet all the opens and locks.
+    pub(super) fn half(session: Half) -> Self {
+        Self {
+            session: session.id,
+            reclaimed: false,
         }
     }
 

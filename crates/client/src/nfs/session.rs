@@ -10,8 +10,9 @@ use super::{
     conn::{Call, Lost, Reply},
     counted,
     decide::{self, Next, Seen, Step},
+    establish::Half,
     rpc::Cred,
-    store::{Kept, KeptRef, Session, SessionId, Unique},
+    store::{Kept, KeptRef, SessionId, Unique},
 };
 use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
@@ -405,12 +406,13 @@ impl Client {
     pub(super) fn start(
         &self,
         slot: Lease,
-        session: Session,
+        session: impl Into<Half>,
         ops: Ops,
         cred: &Cred,
         class: Class,
         keep: Option<Unique>,
     ) -> Result<Pending> {
+        let session = session.into();
         let ticket = Ticket {
             session: session.id,
             slot: slot.index,

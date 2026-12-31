@@ -20,7 +20,10 @@ use glidenfs_wire::{
     status::{BAD_SESSION, COMPLETE_ALREADY, DELAY, OK, STALE_CLIENT},
     xdr::{Input, Output, Status},
 };
-use std::time::{Duration, Instant};
+use std::{
+    ops::Deref,
+    time::{Duration, Instant},
+};
 
 /// EXCHGID4_FLAG_CONFIRMED_R (§18.35.3): the server still knows the client.
 const CONFIRMED: u32 = 0x8000_0000;
@@ -32,6 +35,45 @@ const UNWORDED: Duration = Duration::from_secs(10);
 const UNREAD: Duration = Duration::from_secs(1);
 /// The longest reply kept for a retry.
 const CACHED: u32 = 2048;
+
+/// A session every open and lock is given to: what a program's requests go on.
+/// Only this file makes one, or a [`Half`].
+#[derive(Clone, Copy)]
+pub(super) struct Whole(Session);
+
+/// A session that may still be short of opens and locks: what reclaiming them
+/// is sent on. A whole one serves too. Nothing is sent on a bare [`Session`].
+#[derive(Clone, Copy)]
+pub(super) struct Half(Session);
+
+impl Whole {
+    /// `session`, if nothing is left to reclaim under it.
+    pub(super) fn of(session: Session) -> Option<Self> {
+        (session.reclaim == Reclaim::Done).then_some(Self(session))
+    }
+}
+
+impl From<Whole> for Half {
+    fn from(whole: Whole) -> Self {
+        Self(whole.0)
+    }
+}
+
+impl Deref for Whole {
+    type Target = Session;
+
+    fn deref(&self) -> &Session {
+        &self.0
+    }
+}
+
+impl Deref for Half {
+    type Target = Session;
+
+    fn deref(&self) -> &Session {
+        &self.0
+    }
+}
 
 /// Whether the server that was being told of this client is no longer there:
 /// the client or the session it gave means nothing to the one that answers.
@@ -93,7 +135,7 @@ fn bare<T>(
 impl Client {
     /// The session a call is made under. While the platform's word is out
     /// there is none to use: it may be another machine's.
-    pub(super) fn session(&self) -> Result<Session> {
+    pub(super) fn session(&self) -> Result<Whole> {
         if !self.worded() {
             return Err(Error::Unreachable(None));
         }
@@ -119,22 +161,26 @@ impl Client {
     }
 
     /// The session kept, made anew if it is not this client's to use.
-    pub(super) fn current(&self) -> Result<Session> {
+    pub(super) fn current(&self) -> Result<Whole> {
         let mut session = lock(&self.session);
-        if session.is_some_and(|s| s.reclaim != Reclaim::Done) {
-            self.establish(&mut session)?;
+        self.finish_half(&mut session)?;
+        session.and_then(Whole::of).ok_or(Error::Unreachable(None))
+    }
+
+    /// Finish the session held, if it is not whole.
+    fn finish_half(&self, session: &mut Option<Session>) -> Result<()> {
+        if session.is_some_and(|s| Whole::of(s).is_none()) {
+            self.establish(session)?;
         }
-        session.ok_or(Error::Unreachable(None))
+        Ok(())
     }
 
     /// Have a whole session, or the one before it, which the server then says
     /// is gone: a try that failed half way leaves neither to go on from.
     pub(super) fn go_on(&self) -> Result<()> {
         let mut session = lock(&self.session);
-        if session.is_some_and(|s| s.reclaim != Reclaim::Done) {
-            self.establish(&mut session)?;
-        }
-        *lock(&self.made) = session.map(Made::whole);
+        self.finish_half(&mut session)?;
+        *lock(&self.made) = session.and_then(Whole::of).map(Made::whole);
         Ok(())
     }
 
@@ -231,13 +277,10 @@ impl Client {
         // Said before anything is reclaimed: the server may first ask back a
         // folder lent to this mount, and only its link, which names this
         // session, can say that the folder and the open are the same mount's.
-        *lock(&self.made) = Some(Made {
-            session: id,
-            reclaimed: false,
-        });
+        *lock(&self.made) = Some(Made::half(Half(made)));
         if made.reclaim == Reclaim::Opens {
             for open in self.store.opens() {
-                self.reclaim(made, open)?;
+                self.reclaim(Half(made), open)?;
             }
             made.reclaim = Reclaim::Complete;
             self.store.set_session(made)?;
@@ -245,16 +288,16 @@ impl Client {
         if made.reclaim == Reclaim::Complete {
             // The next call goes on from here if this one fails.
             *session = Some(made);
-            self.complete_reclaim(made)?;
+            self.complete_reclaim(Half(made))?;
             made.reclaim = Reclaim::Done;
             self.store.set_session(made)?;
         }
         *session = Some(made);
-        *lock(&self.made) = Some(Made::whole(made));
+        *lock(&self.made) = Whole::of(made).map(Made::whole);
         Ok(())
     }
 
-    fn complete_reclaim(&self, session: Session) -> Result<()> {
+    fn complete_reclaim(&self, session: Half) -> Result<()> {
         let answer = self.on_new_session(session, &Cred::default(), Class::Once, || {
             let mut ops = Ops::default();
             ops.op(OpCode::ReclaimComplete).word(0);
@@ -335,15 +378,16 @@ impl Client {
         gone(done, STALE_CLIENT)
     }
 
-    /// A call on a session still being established: it may not ask for
-    /// another, so the server losing this one fails it.
+    /// A call that may not ask for another session, so the server losing this
+    /// one fails it: what a session still being established needs.
     pub(super) fn on_new_session(
         &self,
-        session: Session,
+        session: impl Into<Half>,
         cred: &Cred,
         class: Class,
         build: impl Fn() -> Result<Ops>,
     ) -> Result<Answer> {
+        let session = session.into();
         let mut backoff = Backoff::new(self.patience);
         loop {
             let ops = build()?;
@@ -366,7 +410,7 @@ impl Client {
 
     /// Give one open and its locks to the new server instance. What it will
     /// not take back is marked lost, loudly.
-    fn reclaim(&self, session: Session, mut open: Opened) -> Result<()> {
+    fn reclaim(&self, session: Half, mut open: Opened) -> Result<()> {
         match open.state {
             // The server never had it, or has it no more already.
             OpenState::Lost | OpenState::Reopen | OpenState::Local { .. } => return Ok(()),
