@@ -2491,11 +2491,12 @@ until a name in the folder moves or goes or the grant ends.
   ([`passes`](crates/kernels/src/ownership/parents.rs), Verus: one of any that
   wait can go). Nothing changes under them meanwhile: a holder answers nothing
   under a grant it is giving back. A holder with several to give back asks for
-  each in turn. A reclaim goes past no grant: after a crash of the server,
-  which places no open file, two links with opens still to reclaim give nothing
-  back, and with both folders too large to index their reclaims wait for one
-  another until an overdue owner is ended. The model keeps that as a known
-  fault. A page asked again changes nothing.
+  each in turn. A page asked again changes nothing. A wait that does not go
+  through ADOPT is not reached: after a server restart a holder hands nothing
+  over before its client has reclaimed, and a reclaim of a file whose folder is
+  not known waits for another's grant like any plain request. Where folders are
+  too large to index, two holders can then still wait until their grants end. The model
+  keeps that as a known fault.
   The holder then looks each file it handed over up by name, on a thread
   nothing waits for: a listing does not tell the server which folder a file is
   in, and beside an open file it cannot place it lends nobody anything.

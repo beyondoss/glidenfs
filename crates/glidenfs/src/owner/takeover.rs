@@ -37,7 +37,7 @@ use glidenfs_kernels::{
 };
 use glidenfs_state::ClientId;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io,
     sync::{
