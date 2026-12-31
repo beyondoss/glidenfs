@@ -416,27 +416,40 @@ fn mapped_while_taken_back(dir: &Path, holder: &Path, other: &Path) -> io::Resul
     Ok(())
 }
 
+/// How many files stand beside the one `unplaced` holds open.
+const SIBLINGS: usize = 8;
+
+/// What `unplaced` works on, made behind the server's back so that it knows no
+/// folder for any of them. Before there is a mount: one that was lent the
+/// folder above would say, rightly, that it is not there.
+pub(super) fn unplaced_made(export: &Path) -> io::Result<()> {
+    let folder = export.join("unplaced");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("held"), b"")?;
+    for i in 0..SIBLINGS {
+        fs::write(folder.join(format!("sibling{i}")), b"")?;
+    }
+    Ok(())
+}
+
 /// A change the server cannot place, the folder's listing incomplete: a file
 /// the server was never asked for by name, opened here, written under a grant
 /// after one that ended and took a forgotten name of the folder with it. It
 /// reaches the server; the log is not given up.
 fn unplaced(holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
-    // Behind the server's back, so that it knows no folder for any of them.
-    fs::create_dir(export)?;
-    fs::write(export.join("held"), b"")?;
-    let others: Vec<String> = (0..8).map(|i| format!("sibling{i}")).collect();
-    for name in &others {
-        fs::write(export.join(name), b"")?;
-    }
+    let others: Vec<String> = (0..SIBLINGS).map(|i| format!("sibling{i}")).collect();
     borrow(holder)?;
-    let held = OpenOptions::new().write(true).open(holder.join("held"))?;
+    let held = OpenOptions::new()
+        .write(true)
+        .open(holder.join("held"))
+        .map_err(super::at(&holder.join("held")))?;
     for name in &others {
-        fs::metadata(holder.join(name))?;
+        fs::metadata(holder.join(name)).map_err(super::at(&holder.join(name)))?;
     }
     fs::write("/proc/sys/vm/drop_caches", "3")?;
     thread::sleep(Duration::from_secs(1));
     // Names alone: the server is asked for none of them.
-    let listed = fs::read_dir(other)?.count();
+    let listed = fs::read_dir(other).map_err(super::at(other))?.count();
     check(|| format!("{listed} listed"), listed == others.len() + 1)?;
     // Until a write is answered with the server stopped: it is then in the
     // log. A write alone asks for the folder and lists nothing.
