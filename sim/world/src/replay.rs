@@ -235,6 +235,9 @@ impl Check {
                     grace,
                     running: self.host.running.values().cloned().collect(),
                 };
+                if asked.running.iter().any(|(_, moves)| *moves) {
+                    self.count("server grant lists, while a folder moves".into());
+                }
                 self.host.asked.insert(owner, asked);
             }
             Event::Finished { seq, .. } | Event::Postponed { seq, .. } => {
@@ -256,6 +259,10 @@ impl Check {
     }
 
     fn stepped(&mut self, table: &Server, reply: &Reply) {
+        let again = matches!(*reply, Reply::Position { .. } | Reply::Failed { .. });
+        if again && self.host.event.as_ref().is_some_and(|(kind, _)| kind == "Change") {
+            self.count("server change not the next".into());
+        }
         let host = &mut self.host;
         if let Some((kind, owner)) = host.event.take() {
             match *reply {
