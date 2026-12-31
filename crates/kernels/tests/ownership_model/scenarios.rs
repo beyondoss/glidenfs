@@ -434,13 +434,15 @@ fn deaths() {
 }
 
 /// The same file, when the holders have only seen one of its names: neither
-/// may answer for it.
+/// may answer for it. A file of two names is placed by neither, so asking for
+/// it keeps no folder in use: the plain client also reads `X`, as on its way
+/// to the name, without which the first holder is lent the root.
 #[test]
 fn unseen_name() {
     let scenario = Scenario {
         asks: [&[At::D], &[At::X]],
         files: [&[At::F], &[At::Link]],
-        plain: &[Use::Read(At::Link)],
+        plain: &[Use::Read(At::X), Use::Read(At::Link)],
         linked: true,
         unseen: true,
         asked: 2,
