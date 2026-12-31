@@ -52,6 +52,7 @@ use vstd::prelude::*;
 pub mod asks;
 pub mod expiry;
 pub mod holder;
+pub mod index;
 pub mod parents;
 pub mod redo;
 pub mod room;

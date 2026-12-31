@@ -9,7 +9,9 @@ use crate::owner::{Ownership, applied::Made, parents::Changed, touched::Written}
 use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
 use disk::entry::Staged;
 use glidenfs_kernels::ownership::{
-    GrantId, Node, OwnerId, is_covered,
+    GrantId, Node, OwnerId,
+    index::last_name,
+    is_covered,
     parents::{Reach, reach},
     redo::{Did, Found, found},
 };
@@ -262,11 +264,11 @@ impl Volume {
             Err(e) => return Err(e.into()),
         }
         if let Some((object, links, inode)) = taken {
-            if links == 1 {
+            let last = last_name(false, false, links);
+            if last {
                 lent.owners.index_remove(lent.grant, inode)?;
             }
             let dir = self.identify(dir)?.id;
-            let last = links == 1;
             lent.moved.push(Moved::Name { dir, object, last });
         }
         Ok(())
@@ -425,7 +427,7 @@ impl Volume {
         if let Some((object, links, inode)) = taken {
             Self::unnamed(lent, object, Changed::Name(inode), *folder);
             // A kept file still has its hidden name.
-            let last = keep.is_none() && (directory || links == 1);
+            let last = last_name(keep.is_some(), directory, links);
             if last {
                 lent.owners.index_remove(lent.grant, inode)?;
             }
