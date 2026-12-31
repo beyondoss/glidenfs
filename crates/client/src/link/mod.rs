@@ -90,9 +90,16 @@ pub enum Placed {
 
 /// What the link asks of the worker round it.
 pub trait Host: Send + Sync {
-    /// The NFS session the calls are made under, once there is one.
+    /// The NFS session the calls are made under, once there is one. Neither
+    /// this nor [`Host::session_gone`] waits for the server.
     fn session(&self) -> Option<SessionId>;
-    /// The server no longer knows session `old`: make another.
+    /// Whether the opens and locks at the server are given to that session.
+    /// Before, it hears who this is and nothing of the log: a change may take
+    /// the last name of a file that is still to be reclaimed.
+    fn reclaimed(&self) -> bool {
+        true
+    }
+    /// The server no longer knows session `old`: have another made.
     fn session_gone(&self, old: SessionId);
     /// This machine is a copy of the one the calls were made from: before the
     /// next, be another client of the server.

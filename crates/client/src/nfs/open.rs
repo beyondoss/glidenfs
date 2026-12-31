@@ -156,6 +156,12 @@ pub(super) fn stateid(x: &mut glidenfs_wire::xdr::Input<'_>) -> Result<Stateid> 
 
 /// The results of [`open_ops`].
 pub(super) fn opened(results: &mut Results<'_>) -> Result<(Stateid, Node)> {
+    Ok((given(results)?, described(results)?))
+}
+
+/// The stateid of an OPEN; what [`describe`](super::files::describe) asked for
+/// follows.
+fn given(results: &mut Results<'_>) -> Result<Stateid> {
     let x = results.on(OpCode::Open)?;
     let stateid = stateid(x)?;
     skip_change(x)?;
@@ -171,7 +177,7 @@ pub(super) fn opened(results: &mut Results<'_>) -> Result<(Stateid, Node)> {
         }
         _ => return Err(Error::Protocol("a delegation")),
     }
-    Ok((stateid, described(results)?))
+    Ok(stateid)
 }
 
 /// PUTFH, CLOSE.
@@ -558,7 +564,10 @@ impl Request<'_> {
         let answer = self.once(cred, || {
             open_ops(client.session()?.client, id, access, how, claim)
         });
-        let result = answer.and_then(|answer| opened(&mut answer.results()));
+        let result = answer.and_then(|answer| {
+            let mut results = answer.results();
+            Ok((given(&mut results)?, self.described(cred, &mut results)?))
+        });
         let (stateid, node) = match result {
             Ok(done) => done,
             Err(e) => {

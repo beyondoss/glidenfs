@@ -39,7 +39,7 @@ pub use glidenfs_wire::{
     owner::{SetAttr, SetTime},
 };
 pub(crate) use local::Of;
-pub use local::{HolderLocks, Local};
+pub use local::{HolderLocks, Local, Made};
 pub(crate) use locks::ALL;
 pub use open::{Access, How};
 pub use request::Request;
@@ -225,6 +225,8 @@ pub struct Client {
     slots: Arc<session::Slots>,
     /// Held while the session is established again.
     session: Mutex<Option<Session>>,
+    /// What the server has of it, said without waiting for that.
+    made: Mutex<Option<Made>>,
     /// What an earlier process left for its successor.
     resumed: Mutex<request::Resumed>,
     /// SEQUENCE said some state is revoked, and it has not been looked at.
@@ -257,6 +259,7 @@ impl Client {
             store: Arc::clone(&store),
             slots: Arc::new(session::Slots::new(held.map_or(config.slots, |s| s.slots))),
             session: Mutex::new(held),
+            made: Mutex::new(held.filter(|s| s.reclaim == Reclaim::Done).map(Made::whole)),
             resumed: Mutex::default(),
             revoked: AtomicBool::new(false),
             owners: Mutex::new(open::Owners::of(&store.opens())),
@@ -265,12 +268,15 @@ impl Client {
         };
         // Before anything takes a slot.
         client.set_aside(&config.unanswered)?;
-        if held.is_none_or(|s| s.reclaim != Reclaim::Done) {
+        if held.is_none() {
             let mut session = lock(&client.session);
             client.establish(&mut session)?;
         }
+        // One an earlier process left half reclaimed waits for the link, or
+        // the first call: a reclaim may need the link to say HELLO first.
+        let whole = held.is_none_or(|s| s.reclaim == Reclaim::Done);
         // An orphan left open is reclaimed or dropped with the next session.
-        if !unworded {
+        if !unworded && whole {
             if client.session()?.limits.is_none() {
                 client.patiently(|| client.read_limits())?;
             }

@@ -66,9 +66,13 @@ fn restore(at: &Path, copy: &Files) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn start(image: Image, start: u32, lease_s: u32) -> Server {
+/// `lends`: whether it lends folders to clients that ask.
+pub(crate) fn start(image: Image, start: u32, lease_s: u32, lends: bool) -> Server {
     let port = PORT.to_string();
-    let args = ["--recovery", "127.0.0.1", &port, "volume", "127.0.0.1"];
+    let mut args = vec!["--recovery", "127.0.0.1", &port, "volume", "127.0.0.1"];
+    if lends {
+        args.insert(1, "--owners");
+    }
     Server::start(image, simos::Proc(1000 + start), &args, lease_s)
 }
 
@@ -81,7 +85,7 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
     let launched = plan.steps.iter().any(|s| matches!(s.what, What::Stop { .. }));
     let begin = |image, n: u32, words: &str| match launched {
         true => Server::launch(image, simos::Proc(1000 + n), words, plan.lease_s),
-        false => Ok(start(image, n, plan.lease_s)),
+        false => Ok(start(image, n, plan.lease_s, false)),
     };
     let mut server = Some(begin(images.next().ok_or("no image")?, 0, "")?);
     server::wait_until_serving(PORT)?;

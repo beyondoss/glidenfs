@@ -5,7 +5,7 @@ use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFla
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +34,8 @@ pub(crate) const ROOT: u64 = 1;
 const PATIENCE: Duration = Duration::from_secs(600);
 /// No answer came: no error number.
 pub(crate) const NEVER: i32 = i32::MIN;
+/// The machine went down, and who asked with it: no error number either.
+pub(crate) const DIED: i32 = i32::MIN + 1;
 
 /// The bytes of an answer, or its error number.
 pub(crate) type Answer = Result<Vec<u8>, i32>;
@@ -41,7 +43,8 @@ pub(crate) type Answer = Result<Vec<u8>, i32>;
 pub(crate) struct Kernel {
     device: OwnedFd,
     next: AtomicU64,
-    waiting: Mutex<HashMap<u64, Sender<Answer>>>,
+    /// None: the machine is down.
+    waiting: Mutex<Option<HashMap<u64, Sender<Answer>>>>,
 }
 
 /// An open file.
@@ -71,7 +74,7 @@ impl Kernel {
         rustix::net::listen(&listener, 1)?;
         rustix::net::connect(&client, &address)?;
         let device = rustix::net::accept_with(&listener, SocketFlags::CLOEXEC)?;
-        let kernel = Arc::new(Self { device, next: AtomicU64::new(2), waiting: Mutex::default() });
+        let kernel = Arc::new(Self { device, next: AtomicU64::new(2), waiting: Mutex::new(Some(HashMap::new())) });
         let hearing = Arc::clone(&kernel);
         std::thread::spawn(move || hearing.hear());
         Ok((kernel, client))
@@ -80,7 +83,11 @@ impl Kernel {
     fn hear(&self) {
         let mut message = vec![0; (1 << 20) + 4096];
         loop {
-            let (n, _) = rustix::net::recv(&self.device, message.as_mut_slice(), RecvFlags::empty()).expect("the device");
+            let n = match rustix::net::recv(&self.device, message.as_mut_slice(), RecvFlags::empty()) {
+                Ok((n, _)) => n,
+                Err(_) if self.is_down() => return,
+                Err(e) => panic!("the device: {e}"),
+            };
             if n == 0 {
                 return;
             }
@@ -92,7 +99,7 @@ impl Kernel {
                 continue;
             }
             // One that was answered before its process died may be answered again.
-            if let Some(waiting) = self.waiting.lock().expect("no panic").remove(&unique) {
+            if let Some(waiting) = self.waiting.lock().expect("no panic").as_mut().and_then(|w| w.remove(&unique)) {
                 drop(waiting.send(if error == 0 { Ok(message[16..n].to_vec()) } else { Err(-error) }));
             }
         }
@@ -100,14 +107,26 @@ impl Kernel {
 
     /// How many requests the client has not answered.
     pub(crate) fn unanswered(&self) -> usize {
-        self.waiting.lock().expect("no panic").len()
+        self.waiting.lock().expect("no panic").as_ref().map_or(0, HashMap::len)
+    }
+
+    /// The machine goes down: nobody hears an answer any more.
+    pub(crate) fn go_down(&self) {
+        self.waiting.lock().expect("no panic").take();
+    }
+
+    pub(crate) fn is_down(&self) -> bool {
+        self.waiting.lock().expect("no panic").is_none()
     }
 
     /// Send a request. Its answer comes whenever it does.
     pub(crate) fn send(&self, opcode: u32, node: u64, body: &[&[u8]]) -> Receiver<Answer> {
         let unique = self.next.fetch_add(2, Ordering::Relaxed);
         let (tell, told) = channel();
-        self.waiting.lock().expect("no panic").insert(unique, tell);
+        match self.waiting.lock().expect("no panic").as_mut() {
+            Some(waiting) => drop(waiting.insert(unique, tell)),
+            None => return told,
+        }
         let len = 40 + body.iter().map(|b| b.len()).sum::<usize>();
         let mut message = Vec::with_capacity(len);
         message.extend((len as u32).to_ne_bytes());
@@ -117,12 +136,16 @@ impl Kernel {
         // Root, whose process cannot be looked at.
         message.extend([0; 16]);
         body.iter().for_each(|b| message.extend(*b));
-        rustix::net::send(&self.device, &message, SendFlags::NOSIGNAL).expect("the device");
+        let sent = rustix::net::send(&self.device, &message, SendFlags::NOSIGNAL);
+        assert!(sent.is_ok() || self.is_down(), "the device: {sent:?}");
         told
     }
 
     fn ask(&self, opcode: u32, node: u64, body: &[&[u8]]) -> Answer {
-        self.send(opcode, node, body).recv_timeout(PATIENCE).unwrap_or(Err(NEVER))
+        self.send(opcode, node, body).recv_timeout(PATIENCE).unwrap_or_else(|e| match e {
+            RecvTimeoutError::Timeout => Err(NEVER),
+            RecvTimeoutError::Disconnected => Err(DIED),
+        })
     }
 
     pub(crate) fn lookup(&self, folder: u64, name: &str) -> Result<u64, i32> {
@@ -140,8 +163,11 @@ impl Kernel {
     /// `flags`: `O_APPEND`, `O_EXCL`.
     pub(crate) fn create(&self, folder: u64, name: &str, flags: i32) -> Result<Handle, i32> {
         let flags = flags | libc::O_RDWR | libc::O_CREAT;
-        self.ask(CREATE, folder, &[&words(&[flags as u32, 0o100_600, 0, 0]), name.as_bytes(), &[0]])
-            .map(|a| Handle { node: long(&a, 0), handle: long(&a, 128), flags: flags & libc::O_APPEND | libc::O_RDWR })
+        self.ask(CREATE, folder, &[&words(&[flags as u32, 0o100_600, 0, 0]), name.as_bytes(), &[0]]).map(|a| Handle {
+            node: long(&a, 0),
+            handle: long(&a, 128),
+            flags: flags & libc::O_APPEND | libc::O_RDWR,
+        })
     }
 
     pub(crate) fn open(&self, node: u64, flags: i32) -> Result<Handle, i32> {

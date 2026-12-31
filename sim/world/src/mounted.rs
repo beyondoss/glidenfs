@@ -1,7 +1,7 @@
 //! Carry out a plan of programs on mounts: the server, two machines with the real client and a link each, and what fails.
 
 use crate::history::History;
-use crate::kernel::{Handle, Kernel, NEVER, ROOT};
+use crate::kernel::{DIED, Handle, Kernel, NEVER, ROOT};
 use crate::server;
 use crate::story::{PORT, machine, start};
 use sim_link::Link;
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 type LayOut = unsafe extern "C" fn(i32) -> i32;
@@ -35,9 +35,27 @@ struct Machine {
     kernel: Arc<Kernel>,
     device: OwnedFd,
     memory: i32,
-    locks: Arc<Locks>,
+    up: Arc<Up>,
+    boots: u32,
     starts: u32,
     runs: bool,
+}
+
+/// What a program finds on its machine, new at every boot.
+#[derive(Clone)]
+struct Booted {
+    kernel: Arc<Kernel>,
+    locks: Arc<Locks>,
+}
+
+struct Up(Mutex<Booted>, Condvar);
+
+impl Up {
+    /// The machine, once it is up.
+    fn wait(&self) -> Booted {
+        let booted = self.0.lock().expect("no panic");
+        self.1.wait_while(booted, |b| b.kernel.is_down()).expect("no panic").clone()
+    }
 }
 
 /// What Linux holds while it asks: a folder's lock, shared to look a name up in it and alone to change it, and a file's to write it.
@@ -50,13 +68,30 @@ struct Locks {
 impl Machine {
     fn new(number: u8, image: &Image) -> Result<Self, String> {
         std::fs::create_dir(format!("machine-{number}")).map_err(|e| e.to_string())?;
-        let (kernel, device) = Kernel::new(&format!("fuse-{number}.sock")).map_err(|e| format!("the device: {e}"))?;
+        let (kernel, device, memory) = Self::boot(number, 1, image)?;
+        let up = Arc::new(Up(Mutex::new(Booted { kernel: Arc::clone(&kernel), locks: Arc::default() }), Condvar::new()));
+        Ok(Self { number, kernel, device, memory, up, boots: 1, starts: 0, runs: false })
+    }
+
+    /// A kernel, a mount laid out in memory, and a name for the boot.
+    fn boot(number: u8, boot: u32, image: &Image) -> Result<(Arc<Kernel>, OwnedFd, i32), String> {
+        std::fs::write(format!("machine-{number}/boot"), format!("machine {number} boot {boot}\n")).map_err(|e| e.to_string())?;
+        let (kernel, device) = Kernel::new(&format!("fuse-{number}-{boot}.sock")).map_err(|e| format!("the device: {e}"))?;
         // SAFETY: the device is open.
         let memory = unsafe { image.0(device.as_raw_fd()) };
         if memory < 0 {
             return Err("no mount".into());
         }
-        Ok(Self { number, kernel, device, memory, locks: Arc::default(), starts: 0, runs: false })
+        Ok((kernel, device, memory))
+    }
+
+    fn boot_again(&mut self, image: Image) -> Result<(), String> {
+        self.boots += 1;
+        (self.kernel, self.device, self.memory) = Self::boot(self.number, self.boots, &image)?;
+        self.serve(image);
+        *self.up.0.lock().expect("no panic") = Booted { kernel: Arc::clone(&self.kernel), locks: Arc::default() };
+        self.up.1.notify_all();
+        Ok(())
     }
 
     /// The process that serves the mount now.
@@ -76,13 +111,19 @@ impl Machine {
     }
 }
 
-/// The program's story is over: a call was never answered.
-struct Hung;
+/// Why a program goes no further.
+enum End {
+    /// A call was never answered: its story is over.
+    Hung,
+    /// Its machine went down: another begins once it is up.
+    Died,
+}
 
 struct Program {
     number: u8,
     kernel: Arc<Kernel>,
     locks: Arc<Locks>,
+    up: Arc<Up>,
     history: History,
     fds: [Option<(Handle, u64)>; FDS as usize],
     /// Whether it may hold a lock: it then waits for none.
@@ -99,14 +140,12 @@ fn named(name: u8) -> String {
 
 impl Program {
     fn new(number: u8, machine: &Machine, history: &History) -> Self {
-        Self {
-            number,
-            kernel: Arc::clone(&machine.kernel),
-            locks: Arc::clone(&machine.locks),
-            history: history.clone(),
-            fds: [None; FDS as usize],
-            holds: false,
-        }
+        Self::on(number, Arc::clone(&machine.up), history)
+    }
+
+    fn on(number: u8, up: Arc<Up>, history: &History) -> Self {
+        let Booted { kernel, locks } = up.wait();
+        Self { number, kernel, locks, up, history: history.clone(), fds: [None; FDS as usize], holds: false }
     }
 
     /// Ask, and write down the question, and the answer when it comes.
@@ -115,7 +154,7 @@ impl Program {
         op: impl FnOnce(u64) -> Op,
         ask: impl FnOnce(&Kernel, u64) -> Result<T, i32>,
         told: impl FnOnce(&T) -> Outcome,
-    ) -> Result<(u64, Result<T, i32>), Hung> {
+    ) -> Result<(u64, Result<T, i32>), End> {
         let (program, id) = (self.number, self.history.id());
         self.history.tell(Event::Asked { program, id, at_us: self.history.now(), op: op(id) });
         let answer = ask(&self.kernel, id);
@@ -124,8 +163,9 @@ impl Program {
             Ok(a) => told(a),
             Err(NEVER) => {
                 self.history.tell(Event::Unanswered { program, id, at_us });
-                return Err(Hung);
+                return Err(End::Hung);
             }
+            Err(DIED) => return Err(End::Died),
             Err(e) => Outcome::Errno(*e),
         };
         self.history.tell(Event::Answered { program, id, at_us, outcome });
@@ -133,36 +173,37 @@ impl Program {
     }
 
     /// The node of a folder, which is there from before the story to its end.
-    fn folder(&self, n: usize) -> Result<u64, Hung> {
+    fn folder(&self, n: usize) -> Result<u64, End> {
         // Once more after EIO: a call that was out at three deaths of the client is not made again.
         let ask = || self.kernel.lookup(ROOT, &format!("d{n}"));
         match ask().or_else(|e| if e == 5 { ask() } else { Err(e) }) {
             Ok(node) => Ok(node),
             Err(NEVER) => {
                 self.history.tell(Event::Unanswered { program: self.number, id: 0, at_us: self.history.now() });
-                Err(Hung)
+                Err(End::Hung)
             }
+            Err(DIED) => Err(End::Died),
             Err(e) => panic!("the folder d{n} is there, and its lookup says {e}"),
         }
     }
 
-    fn lookup(&self, at: u64, name: u8) -> Result<Option<u64>, Hung> {
+    fn lookup(&self, at: u64, name: u8) -> Result<Option<u64>, End> {
         let (_, found) = self.call(|_| Op::Lookup { name }, |k, _| k.lookup(at, &named(name)), |n| Outcome::Node(*n))?;
         Ok(found.ok())
     }
 
-    fn open_node(&self, node: u64, append: bool) -> Result<Option<(Handle, u64)>, Hung> {
+    fn open_node(&self, node: u64, append: bool) -> Result<Option<(Handle, u64)>, End> {
         let flags = if append { libc::O_APPEND } else { 0 };
         let (id, made) = self.call(|_| Op::Open { node, append }, |k, _| k.open(node, flags), |_| Outcome::Ok)?;
         Ok(made.ok().map(|h| (h, id)))
     }
 
-    fn close(&self, (handle, open): (Handle, u64)) -> Result<(), Hung> {
+    fn close(&self, (handle, open): (Handle, u64)) -> Result<(), End> {
         self.call(|_| Op::Flush { open }, |k, _| k.flush(handle, u64::from(self.number) + 1), |()| Outcome::Ok)?;
         self.call(|_| Op::Close { open }, |k, _| k.release(handle), |()| Outcome::Ok).map(drop)
     }
 
-    fn read(&self, (handle, open): (Handle, u64), block: u8) -> Result<(), Hung> {
+    fn read(&self, (handle, open): (Handle, u64), block: u8) -> Result<(), End> {
         let told = |bytes: &Vec<u8>| match bytes[..] {
             [] => Outcome::End,
             _ => Outcome::Value(u64::from_ne_bytes(bytes[..].try_into().expect("a block or the end"))),
@@ -170,7 +211,7 @@ impl Program {
         self.call(|_| Op::Read { open, block }, |k, _| k.read(handle, u64::from(block) * 8, 8), told).map(drop)
     }
 
-    fn size(&self, node: u64, by: Option<(Handle, u64)>) -> Result<Option<u64>, Hung> {
+    fn size(&self, node: u64, by: Option<(Handle, u64)>) -> Result<Option<u64>, End> {
         let told = |&(len, links): &(u64, u32)| {
             assert_eq!(len % 8, 0, "a length of {len} bytes, of files written by eight");
             Outcome::Size { blocks: len / 8, links }
@@ -179,7 +220,7 @@ impl Program {
         Ok(seen.ok().map(|s| s.0 / 8))
     }
 
-    fn list(&self, n: u8) -> Result<(), Hung> {
+    fn list(&self, n: u8) -> Result<(), End> {
         let at = self.folder(usize::from(n))?;
         let told = |names: &Vec<String>| Outcome::Names((0..NAMES).filter(|m| names.contains(&named(*m))).fold(0, |b, m| b | 1 << m));
         self.call(|_| Op::List { folder: n }, |k, _| k.list(at), told).map(drop)
@@ -190,7 +231,7 @@ impl Program {
     }
 
     /// False: there was nothing to act on.
-    fn act(&mut self, act: Act) -> Result<bool, Hung> {
+    fn act(&mut self, act: Act) -> Result<bool, End> {
         let at = |fd: u8| self.fds[usize::from(fd)];
         let locks = Arc::clone(&self.locks);
         let alone = |n: usize| locks.folders[n].write().expect("no panic");
@@ -307,19 +348,27 @@ impl Program {
         Ok(true)
     }
 
-    fn perform(mut self, acts: Vec<(Instant, Act)>) -> Result<(), Hung> {
+    fn perform(mut self, acts: Vec<(Instant, Act)>) -> Result<(), End> {
         for (at, act) in acts {
             std::thread::sleep(at.saturating_duration_since(Instant::now()));
-            if !self.act(act)? {
-                let act = format!("{act:?}").split(' ').next().unwrap_or_default().to_string();
-                self.history.tell(Event::Skipped { program: self.number, act });
+            match self.act(act) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let act = format!("{act:?}").split(' ').next().unwrap_or_default().to_string();
+                    self.history.tell(Event::Skipped { program: self.number, act });
+                }
+                Err(End::Died) => self = Self::on(self.number, Arc::clone(&self.up), &self.history),
+                Err(End::Hung) => return Err(End::Hung),
             }
         }
-        self.fds.iter().flatten().try_for_each(|open| self.close(*open))
+        match self.fds.iter().flatten().try_for_each(|open| self.close(*open)) {
+            Err(End::Hung) => Err(End::Hung),
+            _ => Ok(()),
+        }
     }
 
     /// Look at everything there is.
-    fn look(&self) -> Result<(), Hung> {
+    fn look(&self) -> Result<(), End> {
         for name in 0..FOLDERS * NAMES {
             let parent = self.folder(folder(name))?;
             let Some(node) = self.lookup(parent, name)? else { continue };
@@ -341,6 +390,8 @@ fn bytes(from: u8, to: u8) -> (u64, u64) {
 enum Turn {
     KillClient(usize),
     StartClient(usize),
+    GoDown(usize),
+    Boot(usize),
     KillServer,
     StartServer,
     Break(usize, LinkState),
@@ -355,6 +406,7 @@ fn turns(plan: &Plan<What>) -> Vec<(u32, Turn)> {
             What::KillClient { machine, down_ms } => {
                 turns.extend([(at, Turn::KillClient(machine.into())), (at + down_ms, Turn::StartClient(machine.into()))])
             }
+            What::Reboot { machine, down_ms } => turns.extend([(at, Turn::GoDown(machine.into())), (at + down_ms, Turn::Boot(machine.into()))]),
             What::KillServer { down_ms } => turns.extend([(at, Turn::KillServer), (at + down_ms, Turn::StartServer)]),
             What::Link { machine, state, ms } => turns.extend([(at, Turn::Break(machine.into(), state)), (at + ms, Turn::Heal(machine.into()))]),
             What::Act { .. } => {}
@@ -372,8 +424,10 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
     simos::machine_file("/proc/sys/vm/stat_refresh", String::new());
     simos::machine_file("/proc/meminfo", "WritebackTmp:          0 kB\n".to_string());
     let (mut servers, mut clients) = (servers.into_iter(), clients.into_iter());
+    // One story in four on a server that does not lend, as it is without `--owners`.
+    let lends = plan.seed % 4 != 0;
     let mut server_starts = 0;
-    let mut server = Some(start(servers.next().ok_or("no image")?, 0, plan.lease_s));
+    let mut server = Some(start(servers.next().ok_or("no image")?, 0, plan.lease_s, lends));
     server::wait_until_serving(PORT)?;
     let links: Vec<Link> = (0..MACHINES).map(|_| Link::default()).collect();
     let mut machines = Vec::new();
@@ -417,9 +471,25 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                 }
             }
             Turn::StartClient(n) => {
-                if !machines[n].runs {
+                if !machines[n].runs && !machines[n].kernel.is_down() {
                     history.tell(Event::ClientStarted { machine: n as u8, at_us });
                     machines[n].serve(clients.next().ok_or("no image left")?);
+                }
+            }
+            Turn::GoDown(n) => {
+                let machine = &mut machines[n];
+                if !machine.kernel.is_down() {
+                    if std::mem::take(&mut machine.runs) {
+                        simos::kill(machine.proc());
+                    }
+                    history.tell(Event::WentDown { machine: n as u8, at_us });
+                    machine.kernel.go_down();
+                }
+            }
+            Turn::Boot(n) => {
+                if machines[n].kernel.is_down() {
+                    history.tell(Event::Booted { machine: n as u8, at_us });
+                    machines[n].boot_again(clients.next().ok_or("no image left")?)?;
                 }
             }
             Turn::KillServer => {
@@ -432,7 +502,7 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                 if server.is_none() {
                     server_starts += 1;
                     history.tell(Event::ServerStarted { at_us });
-                    server = Some(start(servers.next().ok_or("no image left")?, server_starts, plan.lease_s));
+                    server = Some(start(servers.next().ok_or("no image left")?, server_starts, plan.lease_s, lends));
                 }
             }
             Turn::Break(n, state) => {
@@ -468,7 +538,7 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
 pub(crate) fn play(server: &Path, client: &Path, plan: Plan<What>) -> ! {
     let deaths = |dies: fn(&What) -> bool| plan.steps.iter().filter(|s| dies(&s.what)).count();
     let servers = server::load(server, 1 + deaths(|w| matches!(w, What::KillServer { .. }))).expect("the server");
-    let clients = usize::from(MACHINES) + deaths(|w| matches!(w, What::KillClient { .. }));
+    let clients = usize::from(MACHINES) + deaths(|w| matches!(w, What::KillClient { .. } | What::Reboot { .. }));
     let clients: Vec<_> = (0..clients).map(|n| load(client, n).expect("the client")).collect();
     let config = crate::schedule(plan.seed);
     let (told, report) = simos::run(config, move || tell(&plan, servers, clients));

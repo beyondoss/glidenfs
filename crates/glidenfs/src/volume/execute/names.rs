@@ -91,6 +91,12 @@ impl Volume {
 
     pub(super) fn link(&self, who: &AsCaller<'_>, object: &File, at: &At<Server>) -> Outcome {
         let flushable = disk::server::flushable(&AsServer::server(), &at.pin)?;
+        let metadata = Self::metadata(object)?;
+        // Its one name may be the hidden one a deleted file is kept under for
+        // an owner's opens: it has no name, and is given none.
+        if metadata.nlink() == 1 && self.is_kept(metadata.ino())? {
+            return Err(STALE.into());
+        }
         if let Err(e) = disk::caller::link(who, object, &at.pin, &at.name) {
             // The source is held, so ENOENT means its last name is gone: the
             // object no longer exists (RFC 8881 §15.1.2.7).

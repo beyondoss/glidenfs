@@ -1,6 +1,6 @@
 //! One local disk, and what it answers: the whole of what programs were promised.
 
-use super::{FOLDERS, MACHINES, NAMES, Op, Outcome};
+use super::{FOLDERS, NAMES, Op, Outcome};
 use std::collections::BTreeMap;
 
 const ALL: usize = (FOLDERS * NAMES) as usize;
@@ -31,9 +31,9 @@ fn bits(from: u8, to: u8) -> u8 {
 }
 
 impl Disk {
-    /// `file` is `node` on `program`'s machine from now on, and nothing else is.
-    fn named(&mut self, program: u8, node: u64, file: File) -> bool {
-        let known = *self.nodes.entry((program % MACHINES, node)).or_insert(file);
+    /// `file` is `node` on `machine` from now on, and nothing else is.
+    fn named(&mut self, machine: u8, node: u64, file: File) -> bool {
+        let known = *self.nodes.entry((machine, node)).or_insert(file);
         known == file
     }
 
@@ -58,7 +58,7 @@ impl Disk {
     }
 
     /// `op` done, whoever was told what. False: it could not be.
-    pub fn done(&mut self, program: u8, id: u64, op: Op) -> bool {
+    pub fn done(&mut self, machine: u8, program: u8, id: u64, op: Op) -> bool {
         match op {
             // The file is there, if it is new, and nobody has it open by this.
             Op::Create { name, exclusive, .. } => {
@@ -69,7 +69,7 @@ impl Disk {
                 }
                 !(there && exclusive)
             }
-            _ => self.answers(program, id, op, Outcome::Ok),
+            _ => self.answers(machine, program, id, op, Outcome::Ok),
         }
     }
 
@@ -80,9 +80,9 @@ impl Disk {
     }
 
     /// Whether the disk could have answered `op` so now; if it could, `op` is done. `id` names an open it makes.
-    pub fn answers(&mut self, program: u8, id: u64, op: Op, outcome: Outcome) -> bool {
+    pub fn answers(&mut self, machine: u8, program: u8, id: u64, op: Op, outcome: Outcome) -> bool {
         // A file without a name is there only for who has it open.
-        let gone = |disk: &Self, node: u64| match disk.nodes.get(&(program % MACHINES, node)) {
+        let gone = |disk: &Self, node: u64| match disk.nodes.get(&(machine, node)) {
             Some(file) => disk.files[usize::from(*file)].links == 0,
             None => false,
         };
@@ -92,9 +92,9 @@ impl Disk {
                 Outcome::Errno(libc_errno::ESTALE | libc_errno::ENOENT),
             ) => gone(self, node),
             (Op::Lookup { name }, Outcome::Errno(libc_errno::ENOENT)) => self.names[usize::from(name)].is_none(),
-            (Op::Lookup { name }, Outcome::Node(node)) => self.names[usize::from(name)].is_some_and(|file| self.named(program, node, file)),
+            (Op::Lookup { name }, Outcome::Node(node)) => self.names[usize::from(name)].is_some_and(|file| self.named(machine, node, file)),
             (Op::Open { node, append }, Outcome::Ok) => {
-                let Some(file) = self.nodes.get(&(program % MACHINES, node)) else { return false };
+                let Some(file) = self.nodes.get(&(machine, node)) else { return false };
                 self.opens.insert(id, (*file, append));
                 true
             }
@@ -111,7 +111,7 @@ impl Disk {
                     }
                 };
                 self.opens.insert(id, (file, append));
-                self.named(program, node, file)
+                self.named(machine, node, file)
             }
             (Op::Close { open }, Outcome::Ok) => self.opens.remove(&open).is_some(),
             (Op::Flush { open }, Outcome::Ok) => {
@@ -137,7 +137,7 @@ impl Disk {
             (Op::Size { open, node }, Outcome::Size { blocks, links }) => {
                 let file = match open {
                     Some(open) => self.opens.get(&open).map(|o| o.0),
-                    None => self.nodes.get(&(program % MACHINES, node)).copied(),
+                    None => self.nodes.get(&(machine, node)).copied(),
                 };
                 file.is_some_and(|f| {
                     let data = &self.files[usize::from(f)];
@@ -176,6 +176,10 @@ impl Disk {
                 }
                 true
             }
+            (Op::Gone, Outcome::Ok) => {
+                self.locks.retain(|(_, of), _| *of != program);
+                true
+            }
             (Op::Unlink { name } | Op::Rename { name, .. }, Outcome::Errno(libc_errno::ENOENT)) => self.names[usize::from(name)].is_none(),
             (Op::Unlink { name }, Outcome::Ok) => {
                 let there = self.names[usize::from(name)].is_some();
@@ -194,7 +198,7 @@ impl Disk {
             }
             (Op::Link { name, .. }, Outcome::Errno(libc_errno::EEXIST)) => self.names[usize::from(name)].is_some(),
             (Op::Link { node, name }, Outcome::Ok) => {
-                let Some(&file) = self.nodes.get(&(program % MACHINES, node)) else { return false };
+                let Some(&file) = self.nodes.get(&(machine, node)) else { return false };
                 if self.names[usize::from(name)].is_some() || self.files[usize::from(file)].links == 0 {
                     return false;
                 }

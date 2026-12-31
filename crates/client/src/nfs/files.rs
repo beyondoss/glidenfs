@@ -1,12 +1,13 @@
 //! Names, attributes and folders. A node is named by its filehandle, which
 //! stays good across a server restart.
 use super::{
-    Client, Cred, Limits, Request, Result, SetAttr, attr,
+    Client, Cred, Error, Limits, Request, Result, SetAttr, attr,
     compound::{Ops, Results},
 };
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
     attr::{Attr, FileType},
+    status::{DELAY, GRACE},
     xdr::{Input, Output},
 };
 use std::time::Duration;
@@ -254,6 +255,30 @@ impl Client {
 }
 
 impl Request<'_> {
+    /// What [`describe`] asked for after a change that ran. The attributes may
+    /// have been put off: they are then waited for here, holding no lent
+    /// folder, for the change is not made again.
+    pub(super) fn described(&self, cred: &Cred, results: &mut Results<'_>) -> Result<Node> {
+        let handle = results.ok(OpCode::Getfh)?.opaque(128)?.to_vec();
+        let attr = self.attributes(cred, &handle, results)?;
+        Ok(Node { handle, attr })
+    }
+
+    /// The same of GETATTR alone.
+    fn attributes(&self, cred: &Cred, handle: &[u8], results: &mut Results<'_>) -> Result<Attr> {
+        match results.ok(OpCode::Getattr) {
+            Ok(x) => return attr::read(x),
+            Err(Error::Status { status, .. }) if [DELAY, GRACE].contains(&status) => {}
+            Err(e) => return Err(e),
+        }
+        let answer = self.following().once(cred, || {
+            let mut ops = Ops::on(handle, OpCode::Getattr)?;
+            attr::wanted(&mut ops.bytes);
+            Ok(ops)
+        })?;
+        attr::read(answer.results().on(OpCode::Getattr)?)
+    }
+
     /// Make `name` in `folder`.
     pub fn make(
         &mut self,
@@ -284,7 +309,7 @@ impl Request<'_> {
         let x = results.on(OpCode::Create)?;
         skip_change(x)?;
         attr::read_bitmap(x)?;
-        described(&mut results)
+        self.described(cred, &mut results)
     }
 
     /// Set attributes. A size is set as `open` when the file is open.
@@ -306,7 +331,7 @@ impl Request<'_> {
         })?;
         let mut results = answer.results();
         attr::read_bitmap(results.on(OpCode::Setattr)?)?;
-        attr::read(results.ok(OpCode::Getattr)?)
+        self.attributes(cred, handle, &mut results)
     }
 
     /// Move `old` of `from` to `new` of `to`, over what had that name.
@@ -348,7 +373,7 @@ impl Request<'_> {
         results.on(OpCode::Savefh)?;
         skip_change(results.on(OpCode::Link)?)?;
         results.ok(OpCode::Restorefh)?;
-        described(&mut results)
+        self.described(cred, &mut results)
     }
 
     /// Remove `name` of `folder`: a file or an empty directory.

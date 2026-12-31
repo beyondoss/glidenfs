@@ -3,7 +3,7 @@
 //!   the answers but those a server or client that dies excuses, below (linearizability, Herlihy and Wing 1990; the search is Wing and Gong's, remembering where it has been as Lowe's does).
 
 use super::disk::{Disk, libc_errno::ESTALE};
-use super::{Event, MACHINES, NAMES, Op, Outcome};
+use super::{Event, MACHINES, NAMES, Op, Outcome, PROGRAMS};
 use crate::check::{Violation, broke};
 use std::collections::HashSet;
 
@@ -21,7 +21,10 @@ struct Call {
     program: u8,
     id: u64,
     op: Op,
-    outcome: Outcome,
+    /// None: who asked died with its machine.
+    outcome: Option<Outcome>,
+    /// The machine, a new one at every boot: its numbers for files begin again.
+    machine: u8,
     asked: usize,
     answered: usize,
     /// The server was killed by the time it was answered; and the client had it down, or did not know it had been, for some of the time the call was out.
@@ -45,24 +48,26 @@ impl Call {
             let mut after = disk.clone();
             done(&mut after).then_some(after)
         };
-        let failed = self.outcome == Outcome::Errno(EIO);
+        let either = || [with(&|_| true), with(&|d| d.done(self.machine, self.program, self.id, self.op))].into_iter().flatten().collect();
+        let Some(outcome) = self.outcome else { return either() };
+        let failed = outcome == Outcome::Errno(EIO);
         // What may not be done twice, and was out as who had it died, may have been done or not (ARCHITECTURE.md, "Client NFS").
         let repeats =
             matches!(self.op, Op::Lookup { .. } | Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } | Op::Size { .. } | Op::List { .. });
         let append = matches!(self.op, Op::Write { open, .. } if disk.appends(open));
         if failed && (self.in_kill && (!repeats || append) || self.in_client_kill && append || self.given_up) {
-            return [with(&|_| true), with(&|d| d.done(self.program, self.id, self.op))].into_iter().flatten().collect();
+            return either();
         }
         // A file that had no name does not survive the server, but through a clean stop. Closing it lets go of nothing.
-        let failed = failed || self.outcome == Outcome::Errno(ESTALE) && matches!(self.op, Op::Size { .. });
+        let failed = failed || outcome == Outcome::Errno(ESTALE) && matches!(self.op, Op::Size { .. });
         if failed && self.after_kill && self.op.open().is_some_and(|open| disk.unnamed(open)) {
             let lets_go = matches!(self.op, Op::Close { .. } | Op::Flush { .. });
-            return with(&|d| !lets_go || d.done(self.program, self.id, self.op)).into_iter().collect();
+            return with(&|d| !lets_go || d.done(self.machine, self.program, self.id, self.op)).into_iter().collect();
         }
-        if let (Op::List { folder }, Outcome::Names(seen)) = (self.op, self.outcome) {
+        if let (Op::List { folder }, Outcome::Names(seen)) = (self.op, outcome) {
             return with(&|d| (d.list(folder) ^ seen) & !self.unsure == 0).into_iter().collect();
         }
-        with(&|d| d.answers(self.program, self.id, self.op, self.outcome)).into_iter().collect()
+        with(&|d| d.answers(self.machine, self.program, self.id, self.op, outcome)).into_iter().collect()
     }
 }
 
@@ -75,6 +80,9 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
     let mut waiting: [Option<(u64, Op, usize, bool)>; CALLERS] = [None; CALLERS];
     let mut kills = Vec::new();
     let mut client_kills = Vec::new();
+    let mut boots = [0_u8; MACHINES as usize];
+    // Calls that end when their machine, up again, has first been answered: the server then has nothing left of what it was before.
+    let mut ending: [Vec<(u8, usize)>; MACHINES as usize] = Default::default();
     // Until when a call may be asked of the server that is gone.
     let mut gone = 0;
     for (at, event) in history.iter().enumerate() {
@@ -84,11 +92,15 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                 let Some((asked_id, op, asked, down)) = waiting[usize::from(program)].take() else { continue };
                 assert_eq!(asked_id, id, "a program has one call out");
                 let deaths = client_kills.iter().filter(|(machine, k)| *machine == program % MACHINES && *k > asked).count();
+                for (program, n) in ending[usize::from(program % MACHINES)].drain(..) {
+                    calls[usize::from(program)][n].answered = at;
+                }
                 calls[usize::from(program)].push(Call {
                     program,
                     id,
                     op,
-                    outcome,
+                    outcome: Some(outcome),
+                    machine: program % MACHINES + MACHINES * boots[usize::from(program % MACHINES)],
                     asked,
                     answered: at,
                     after_kill: !kills.is_empty(),
@@ -97,6 +109,31 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                     in_client_kill: deaths > 0,
                     given_up: deaths >= GIVEN_UP,
                 });
+            }
+            Event::WentDown { machine, .. } => {
+                let n = usize::from(machine);
+                for program in (0..PROGRAMS).filter(|p| p % MACHINES == machine) {
+                    let theirs = &mut calls[usize::from(program)];
+                    let was = waiting[usize::from(program)].take().map(|(id, op, asked, _)| (id, op, asked, None));
+                    for (id, op, asked, outcome) in was.into_iter().chain([(0, Op::Gone, at, Some(Outcome::Ok))]) {
+                        ending[n].push((program, theirs.len()));
+                        theirs.push(Call {
+                            program,
+                            id,
+                            op,
+                            outcome,
+                            machine: machine + MACHINES * boots[n],
+                            asked,
+                            answered: usize::MAX,
+                            after_kill: false,
+                            in_kill: false,
+                            in_client_kill: false,
+                            given_up: false,
+                            unsure: 0,
+                        });
+                    }
+                }
+                boots[n] += 1;
             }
             Event::ServerKilled { .. } => {
                 kills.push(at);
@@ -175,7 +212,7 @@ fn order(calls: &[Vec<Call>; CALLERS]) -> Result<(), Violation> {
     let stuck = (0..CALLERS).filter_map(|p| calls[p].get(usize::from(best.1[p]))).min_by_key(|c| c.answered);
     let stuck = stuck.expect("not all are done");
     let how = match stuck.outcome {
-        Outcome::Errno(e) => format!("{}-errno-{e}", kind(stuck.op)),
+        Some(Outcome::Errno(e)) => format!("{}-errno-{e}", kind(stuck.op)),
         _ => kind(stuck.op),
     };
     Err(broke(

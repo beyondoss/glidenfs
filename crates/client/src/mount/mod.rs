@@ -38,7 +38,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     io,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -184,6 +184,8 @@ pub struct Mount {
     later: OnceLock<later::Later>,
     pages: OnceLock<pages::Pages>,
     link: Mutex<Option<Arc<crate::link::Link>>>,
+    /// The session is being made for the link.
+    making: AtomicBool,
     /// The platform's word, whether a folder may be borrowed at all, and the
     /// folder a copy keeps its new name in.
     platform: OnceLock<(Platform, bool, PathBuf)>,
@@ -225,6 +227,7 @@ impl Mount {
             later: OnceLock::new(),
             pages: OnceLock::new(),
             link: Mutex::default(),
+            making: AtomicBool::new(false),
             platform: OnceLock::new(),
             filling: Mutex::default(),
             asked: Mutex::default(),

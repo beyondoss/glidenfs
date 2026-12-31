@@ -5,10 +5,11 @@
 //! stand.
 use super::applied::{Handed, Made};
 use super::{
-    Ownership,
+    Ownership, Reach,
     calls::{Caller, From},
 };
 use crate::{
+    core::ObjectId,
     export::Export,
     session::SysCred,
     status::{ACCESS, BAD_STATE, DELAY, SERVERFAULT, STALE},
@@ -25,7 +26,10 @@ use glidenfs_kernels::{
 };
 use glidenfs_state::Conn;
 use glidenfs_wire::owner as wire;
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::atomic::Ordering,
+};
 
 impl Ownership {
     pub(super) fn renew(
@@ -236,7 +240,7 @@ impl Ownership {
             if !chain.is_empty() {
                 return Err(ACCESS);
             }
-            self.nobody_else(&export.core, caller.owner)?;
+            self.nobody_else(export, caller.owner, file)?;
         }
         let stateid = export
             .volume
@@ -252,19 +256,31 @@ impl Ownership {
         })
     }
 
-    /// NFS4ERR_DELAY while another owner holds a grant, which is taken back: a
-    /// folder not known is every folder.
-    fn nobody_else(&self, core: &crate::core::Core, owner: OwnerId) -> Result<()> {
-        let (reply, effects) = self.step(Event::Access {
-            who: owner,
+    /// NFS4ERR_DELAY while another owner holds a grant `file` may lie under,
+    /// which is taken back. The indexes tell which, as for a plain request:
+    /// were every other grant in the way, two holders giving back such a file
+    /// each would wait for one another until both had lost what they held.
+    fn nobody_else(&self, export: &Export, owner: OwnerId, file: ObjectId) -> Result<()> {
+        self.index_wanted.store(true, Ordering::Relaxed);
+        let reach = Reach {
             touched: vec![Vec::new()],
-            moves: false,
-            stale: false,
-        })?;
-        self.apply(core, effects)?;
-        match reply {
-            Reply::Admit => Ok(()),
-            _ => Err(DELAY),
-        }
+            moved: Vec::new(),
+            unnamed: Vec::new(),
+            taking: Vec::new(),
+            seen: 0,
+            lost: export
+                .volume
+                .inode_of(&export.core, file)
+                .into_iter()
+                .collect(),
+        };
+        let (admitted, effects) = {
+            let now = self.now();
+            let mut table = lock(&self.table)?;
+            let (admitted, _, proceed) = table.ask(owner, &reach, false, now);
+            (admitted, Self::effects(&mut table, &proceed, true))
+        };
+        self.apply(&export.core, effects)?;
+        if admitted { Ok(()) } else { Err(DELAY) }
     }
 }

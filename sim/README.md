@@ -17,6 +17,9 @@ It needs Linux and root, and makes its volumes on the machine's own disk.
 * `world/`: one story: the server, the clients, the faults. `link/`: a client's network. `run/`: the command.
 * `world/src/kernel.rs` stands for the guest kernel under the real client (`client-node/`). It caches nothing, so a client that forgets to tell
   the kernel of a change is not found out here.
+* Three mount stories in four lend folders. That takes a server with `--owners` and clients under the identity they claim
+  (`GLIDENFS_FIXTURE_AS_CLAIMED`), and the server's lease is the holder's own, 90 seconds: a shorter one loses what no real mount would.
+* `ONLY=regex sim/exam/client.sh 0 1` plays only the planted bugs whose names match.
 * `stories/`: stories of bugs that were fixed, each written from its fix.
 
 Not simulated: the disk is a real file system, so a rare failure does not play again from its seed (failed stories are kept in

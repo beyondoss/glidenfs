@@ -679,6 +679,13 @@ impl Tree {
         let shown = Attr {
             fileid: if held_open { ours } else { server.fileid },
             modified: cache::shown(before, told(&server)).mtime,
+            // A file without a name never has one again. The server keeps one
+            // that is open here under a name of its own, and counts that.
+            links: if known.now.links == 0 {
+                0
+            } else {
+                server.links
+            },
             ..server
         };
         if known.record.base != shown {

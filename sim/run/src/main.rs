@@ -67,7 +67,8 @@ fn keep<S: Story>(plan: &Plan<S::What>, told: &Told<S::Event>) {
     if kept < 5 {
         let history: String = told.history.iter().map(|e| format!("{e:?}\n")).collect();
         let json = serde_json::to_string(plan).expect("a plan is data");
-        std::fs::write(dir.join(format!("{kind}-seed-{}.txt", plan.seed)), format!("{}\n{json}\n{history}\n{}", v.text, told.stderr)).expect("a file for the failure");
+        std::fs::write(dir.join(format!("{kind}-seed-{}.txt", plan.seed)), format!("{}\n{json}\n{history}\n{}", v.text, told.stderr))
+            .expect("a file for the failure");
     }
 }
 
@@ -107,7 +108,9 @@ fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::Wh
                 }
                 let mut reached = reached.lock().expect("no panic");
                 count::<S>(&mut steps.lock().expect("no panic"), &plan, &told);
-                for s in S::reach(&told.history) {
+                for s in
+                    S::reach(&told.history).into_iter().chain(told.stderr.lines().filter_map(S::heard)).collect::<std::collections::BTreeSet<_>>()
+                {
                     *reached.entry(s).or_default() += 1;
                 }
                 if let Some(v) = &told.violation {
@@ -170,7 +173,10 @@ fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::Wh
             for file in &args[1..] {
                 let plan: Plan<S::What> = serde_json::from_slice(&std::fs::read(file).expect("a plan's file")).expect("a plan");
                 let (told, again) = (world.play(&plan), world.play(&plan));
-                println!("STORY {file}: {}", told.violation.as_ref().map_or("keeps every promise".into(), |v| format!("BREAKS {}/{}: {}", v.rule, v.kind, v.text)));
+                println!(
+                    "STORY {file}: {}",
+                    told.violation.as_ref().map_or("keeps every promise".into(), |v| format!("BREAKS {}/{}: {}", v.rule, v.kind, v.text))
+                );
                 println!("  replays the same: {}", told.fingerprint.is_some() && told.fingerprint == again.fingerprint);
                 for e in &told.history {
                     println!("  {e:?}");

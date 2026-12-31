@@ -3,7 +3,7 @@
 use super::{Event, MACHINES, Op, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SITUATIONS: [&str; 20] = [
+pub const SITUATIONS: [&str; 27] = [
     "client killed with a write unanswered",
     "client killed with a create unanswered",
     "client killed with a rename or link or unlink unanswered",
@@ -24,7 +24,29 @@ pub const SITUATIONS: [&str; 20] = [
     "two creates of one name at once",
     "two appends at once",
     "an exclusive create refused",
+    "machine went down with a change unanswered",
+    "machine went down holding a lock",
+    "machine went down as the other waits for its lock",
+    "a folder was lent",
+    "a lent folder was asked back",
+    "a lent folder went back for the machine's own call",
+    "a lent folder was gone from the server when it went back",
 ];
+
+/// What the client says of lent folders. No program can tell: a folder answers the same lent or not.
+pub fn heard(line: &str) -> Option<&'static str> {
+    let said = line.strip_prefix("glidenfs-client: lent: ")?;
+    if said.contains("cause=own_outside_call") {
+        return Some("a lent folder went back for the machine's own call");
+    }
+    let rest = said.strip_prefix("grant ")?.trim_start_matches(|c: char| c.is_ascii_digit());
+    match rest {
+        "" => Some("a folder was lent"),
+        " is asked back" => Some("a lent folder was asked back"),
+        _ if rest.starts_with(" given back:") => Some("a lent folder was gone from the server when it went back"),
+        _ => None,
+    }
+}
 
 pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
     let mut found = BTreeSet::new();
@@ -96,7 +118,11 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
                             found.insert("client killed with a rename or link or unlink unanswered");
                         }
                         Op::Lock { wait, .. } => {
-                            found.insert(if *wait { "client killed while a program waits for a lock" } else { "client killed with a lock unanswered" });
+                            found.insert(if *wait {
+                                "client killed while a program waits for a lock"
+                            } else {
+                                "client killed with a lock unanswered"
+                            });
                         }
                         _ => {}
                     }
@@ -107,6 +133,29 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
                 if unnamed && opens.values().any(|p| p % MACHINES == *machine) {
                     found.insert("client killed while a file without a name is open");
                 }
+            }
+            Event::WentDown { machine, .. } => {
+                let theirs = |p: &u8| p % MACHINES == *machine;
+                let change = |op: &Op| {
+                    matches!(op, Op::Write { .. } | Op::Create { .. } | Op::Rename { .. } | Op::Link { .. } | Op::Unlink { .. } | Op::Resize { .. })
+                };
+                if out.iter().any(|(p, (op, _))| theirs(p) && change(op)) {
+                    found.insert("machine went down with a change unanswered");
+                }
+                if locks.iter().any(|o| opens.get(o).is_some_and(theirs)) {
+                    found.insert("machine went down holding a lock");
+                    if out.iter().any(|(p, (op, _))| !theirs(p) && matches!(op, Op::Lock { wait: true, .. })) {
+                        found.insert("machine went down as the other waits for its lock");
+                    }
+                }
+                out.retain(|p, _| !theirs(p));
+                opens.retain(|open, p| {
+                    let gone = theirs(p);
+                    if gone {
+                        locks.remove(open);
+                    }
+                    !gone
+                });
             }
             Event::ServerKilled { .. } if !out.is_empty() => drop(found.insert("server killed with a call unanswered")),
             Event::Link { machine, .. } if out.keys().any(|p| p % MACHINES == *machine) => {

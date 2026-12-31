@@ -3,8 +3,8 @@
 use sim_story::Story;
 use sim_story::check::Violation;
 use sim_story::plan::Plan;
-use std::marker::PhantomData;
 use std::io::{Read as _, Write as _};
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,6 +53,8 @@ impl<S: Story> World<S> {
             .env_clear()
             .env("TMPDIR", ".")
             .env("RUST_BACKTRACE", "0")
+            // Programs' own ids, as in service: the fixture's one identity for all is a policy under which no folder is lent.
+            .envs((self.libraries.len() > 1).then_some(("GLIDENFS_FIXTURE_AS_CLAIMED", "1")))
             .envs(std::env::var_os("SIM_TRACE").map(|t| ("SIM_TRACE", t)))
             .stdin(Stdio::piped())
             .stdout(std::fs::File::create(&out).expect("a file"))
@@ -79,7 +81,7 @@ impl<S: Story> World<S> {
             std::fs::File::open(path).and_then(|f| f.take(most).read_to_end(&mut text)).expect("what the world said");
             String::from_utf8_lossy(&text).into_owned()
         };
-        let (out, stderr) = (read(&out, 8 << 20), read(&errors, 1 << 16));
+        let (out, stderr) = (read(&out, 8 << 20), read(&errors, 1 << 20));
         std::fs::remove_dir_all(&dir).expect("our own directory");
         let (mut history, mut fingerprint) = (Vec::new(), None);
         for line in out.lines() {

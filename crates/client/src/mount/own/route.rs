@@ -146,8 +146,13 @@ impl Mount {
             };
         }
         let mut names = state.tree.named_chains(node);
+        let mut links = links;
         if names.is_empty() {
+            // Another machine moved it. It is somewhere, under whatever is
+            // lent if that is all there is, but the server could not be told
+            // where: with one name more than is known it is not held.
             names.push(rule::chain(state, node));
+            links = links.saturating_add(1);
         }
         Named {
             names,

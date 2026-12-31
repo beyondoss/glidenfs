@@ -84,6 +84,32 @@ impl Local {
     }
 }
 
+/// The session as the server has it.
+#[derive(Clone, Copy, Debug)]
+pub struct Made {
+    pub(super) session: super::store::SessionId,
+    pub(super) reclaimed: bool,
+}
+
+impl Made {
+    pub(super) fn whole(session: super::store::Session) -> Self {
+        Self {
+            session: session.id,
+            reclaimed: true,
+        }
+    }
+
+    /// Its id.
+    pub fn id(&self) -> [u8; 16] {
+        self.session.0
+    }
+
+    /// Whether every open and lock is given to it.
+    pub fn reclaimed(&self) -> bool {
+        self.reclaimed
+    }
+}
+
 impl Client {
     /// Open `node` without the server. Asked again for the same request, the
     /// answer is the same open.
@@ -213,16 +239,20 @@ impl Client {
         Ok(())
     }
 
-    /// The NFS session calls are made under, if there is one.
-    pub fn session_id(&self) -> Option<[u8; 16]> {
-        self.current().ok().map(|session| session.id.0)
+    /// The NFS session the server has, from the moment it has it. Never waits:
+    /// what is still reclaimed under it may wait for whoever asks this.
+    pub fn made(&self) -> Option<Made> {
+        *lock(&self.made)
     }
 
-    /// The server no longer knows session `old`: make another, reclaiming what
-    /// is held. A call of ours would learn it too, but a holder that answers
-    /// everything itself makes none.
-    pub fn session_gone(&self, old: [u8; 16]) -> super::Result<()> {
-        self.recover(super::store::SessionId(old))
+    /// Have a session: another than `old`, which the server no longer knows,
+    /// reclaiming what is held. A call of ours would do it too, but a holder
+    /// that answers everything itself makes none.
+    pub fn make_session(&self, old: Option<[u8; 16]>) -> super::Result<()> {
+        match old {
+            Some(old) => self.recover(super::store::SessionId(old)),
+            None => self.go_on(),
+        }
     }
 }
 

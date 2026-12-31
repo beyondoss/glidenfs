@@ -560,6 +560,24 @@ impl Volume {
         Ok(kept)
     }
 
+    /// Whether a hidden name keeps the file of this inode.
+    pub(super) fn is_kept(&self, inode: u64) -> Result<bool> {
+        let server = AsServer::server();
+        let hidden = match disk::server::lookup(&server, &self.root.file, &kept_folder_name(), None)
+        {
+            Err(NOENT) => return Ok(false),
+            found => found?,
+        };
+        for name in disk::entry::names(&server, &hidden)? {
+            match disk::server::stat(&server, &hidden, &name) {
+                Ok(stat) if stat.st_ino == inode => return Ok(true),
+                Ok(_) | Err(Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(false)
+    }
+
     /// Remove a hidden name; its file goes with its last link.
     pub(crate) fn forget_kept(&self, name: &[u8]) -> Result<()> {
         let dir = self.kept_folder()?;

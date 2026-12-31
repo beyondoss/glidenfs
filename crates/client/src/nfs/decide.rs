@@ -42,6 +42,9 @@ pub(super) enum Seen {
     Refused(Status),
     /// It did, and the COMPOUND ended with this status.
     Ran(Status),
+    /// It did, and the change in it ran. Only the attributes asked for after
+    /// it are put off: a file with a name in a folder lent to another may be.
+    Changed,
 }
 
 /// How far a slot is taken back: more processes than ever die in a row while
@@ -113,6 +116,7 @@ pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
             // too big and the like): it would be refused again.
             _ => Next::Finish,
         },
+        Seen::Changed => Next::Finish,
         // §8.4.2.1: GRACE and DELAY say the operation did not happen.
         Seen::Ran(DELAY | GRACE) => Next::AgainLater,
         // §18.46.4: the operation that returns it was not performed.

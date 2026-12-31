@@ -20,7 +20,7 @@ impl Table {
     /// refused. `stale`: a name was taken away since it was read. Whether it
     /// is admitted, whether it must be read again, and whom to tell to ask
     /// again.
-    fn ask(
+    pub(super) fn ask(
         &mut self,
         who: OwnerId,
         reach: &Reach,

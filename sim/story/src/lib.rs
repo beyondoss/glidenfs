@@ -23,6 +23,10 @@ pub trait Story {
     fn plan(seed: u64) -> Plan<Self::What>;
     fn judge(history: &[Self::Event]) -> Result<(), Violation>;
     fn reach(history: &[Self::Event]) -> BTreeSet<&'static str>;
+    /// The one that a line of the product's own log tells of, where no program can see it.
+    fn heard(_line: &str) -> Option<&'static str> {
+        None
+    }
     /// The act of a step, if it is one.
     fn act(step: &Step<Self::What>) -> Option<String>;
     /// The act that found nothing to act on, if the event tells of one.

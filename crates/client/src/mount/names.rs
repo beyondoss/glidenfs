@@ -316,6 +316,11 @@ impl Mount {
         let folder = asked.node;
         let (object, into) = {
             let state = self.owner.state();
+            // Deleted here while it was lent: the server has it under a name
+            // of its own, for the opens.
+            if state.tree.attr(node).is_some_and(|attr| attr.links == 0) {
+                return Ok(Reply::Fail(Errno::NOENT));
+            }
             (held(&state, node)?, held(&state, folder)?)
         };
         let mark = self.mark();

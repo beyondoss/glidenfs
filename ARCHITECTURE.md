@@ -2466,7 +2466,11 @@ until a name in the folder moves or goes or the grant ends.
   For a file under the grant the holder's yes stands: no permission is asked
   again. Outside the grant, and for a
   file the server cannot place, the user's own permission is asked, and no
-  other owner may hold a grant. A page asked again changes nothing.
+  other owner may hold a grant it may lie under, as the indexes tell. Without
+  them every other grant was in the way, and two holders that gave back a hard
+  link each waited for one another until both were ended and their locks lost.
+  That can still happen where a folder is too large to index
+  (`index_refused`). A page asked again changes nothing.
 * RENEW keeps the owner known and names the grants wanted back and the gone.
   It takes one step of the table for the whole list, and none where no number
   in it is live.
@@ -3040,6 +3044,24 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   That all are given is written down before RECLAIM_COMPLETE is sent
   (`Reclaim`): the server takes none after it, so a successor that gave them
   again would lose every lock.
+* **The holder's link has the new session first.** HELLO names the mount's
+  session, and the server knows by it that the client's own requests are the
+  owner's. So the session is published as soon as CREATE_SESSION answers, before
+  anything is reclaimed, and a session is never made on the link's thread. A
+  reclaim of a file in a folder lent to this mount is told to wait until that
+  HELLO: with the link waiting for the reclaim, neither ended, the loan did, and
+  confirmed writes were lost. Until all is reclaimed the link says HELLO and
+  RENEW only; the log goes after. A process that takes up a session half
+  reclaimed leaves the rest to the link or the first call, for the same reason.
+* **A change whose trailing GETATTR is put off** (DELAY, GRACE) was made. It is
+  finished and the attributes asked for again by a new request: the same one
+  sent again under a new sequence made a hard link twice and answered EEXIST.
+* **A deleted file that is still open** is under a hidden name at the server,
+  for the opens. LINK gives it no other name: ENOENT where it was deleted,
+  ESTALE from another machine.
+* **A file open under a name the mount no longer knows** (another machine
+  renamed it) counts one link more than the names known when its folder is
+  adopted, so it is never taken for a deleted file only its opens keep.
 * **What a program may see of a death.** A call that changes something and must
   not run twice, out when the server died or sent before the client could know
   that it had, may answer EIO and have been done or not. So may an append whose
@@ -3049,7 +3071,8 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   and listings are made again and never fail for it. A plain write that was out
   as the server died is made again on the new one, after what others did
   meanwhile. The simulator's mount stories hold the client to this
-  (`sim/story/src/mount/check.rs`).
+  (`sim/story/src/mount/check.rs`), with folders lent in three
+  stories of four, and with deaths of the client, the server and a machine.
 * **A reclaim the server refuses** (NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT: a
   conflict ended the client, or this machine is a copy under a new name,
   counted in `Counts::copies`) costs the locks and not the other opens

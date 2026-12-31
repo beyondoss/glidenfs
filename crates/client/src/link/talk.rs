@@ -566,7 +566,12 @@ impl Talk {
         if self.purpose == Purpose::Leaving {
             self.hand_back(owner, host)?;
         }
+        let reclaimed = host.reclaimed();
         for due in owner.due(clock) {
+            // The lease runs meanwhile.
+            if !reclaimed && !matches!(due, Due::Renew) {
+                continue;
+            }
             match due {
                 // Said when the connection is made.
                 Due::Hello { .. } => {}
@@ -597,7 +602,9 @@ impl Talk {
                 Due::Renew => {}
             }
         }
-        self.asks(&mut out, host, session, clock, base)?;
+        if reclaimed {
+            self.asks(&mut out, host, session, clock, base)?;
+        }
         Ok(Turn::Send(out))
     }
 

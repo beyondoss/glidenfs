@@ -16,7 +16,7 @@ use super::{
 use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
-    status::{MISORDERED, OK},
+    status::{DELAY, GRACE, MISORDERED, OK},
     xdr::{Input, Status},
 };
 use std::{
@@ -232,6 +232,20 @@ impl Answer {
         Results {
             x: Input(self.reply.body().get(self.at..).unwrap_or_default()),
         }
+    }
+
+    /// Of a COMPOUND that was put off: whether what was put off is the
+    /// GETATTR after an operation that changed something.
+    fn changed(&self) -> bool {
+        let results = self.reply.body().get(self.at..).unwrap_or_default();
+        let is = |at: Option<&[u8]>, code: OpCode| at == Some(&code.wire().to_be_bytes()[..]);
+        // Each result is its operation and its status, then its value: PUTFH
+        // has none, and neither has the one that failed.
+        let second = results.get(8..12);
+        let last = results.len().checked_sub(8);
+        is(last.and_then(|at| results.get(at..at + 4)), OpCode::Getattr)
+            && !is(second, OpCode::Getattr)
+            && !is(second, OpCode::Getfh)
     }
 }
 
@@ -469,6 +483,15 @@ impl Client {
                     (Seen::Nothing, None)
                 }
             };
+            let seen = match (seen, &reply) {
+                // Only a request of a program's asks for them after a change.
+                (Seen::Ran(DELAY | GRACE), Some(answer))
+                    if sent.keep.is_some() && answer.changed() =>
+                {
+                    Seen::Changed
+                }
+                (seen, _) => seen,
+            };
             match decide::next(seen, sent.class, sent.step) {
                 Next::Finish => {
                     return match (seen, reply) {
@@ -506,7 +529,9 @@ impl Client {
                     if !backoff.wait() {
                         return Err(match seen {
                             Seen::Refused(status) => refused_by_sequence(status),
-                            Seen::Nothing | Seen::Ran(_) => Error::Unreachable(broke),
+                            Seen::Nothing | Seen::Ran(_) | Seen::Changed => {
+                                Error::Unreachable(broke)
+                            }
                         });
                     }
                 }

@@ -28,6 +28,8 @@ pub enum What {
     Act { program: u8, act: Act },
     /// The client's process on `machine` is killed, and another takes the mount up `down_ms` later.
     KillClient { machine: u8, down_ms: u32 },
+    /// The machine goes down with its programs, and boots again `down_ms` later. Its disk is as it was.
+    Reboot { machine: u8, down_ms: u32 },
     KillServer { down_ms: u32 },
     Link { machine: u8, state: LinkState, ms: u32 },
 }
@@ -74,6 +76,8 @@ pub enum Op {
     Rename { name: u8, to: u8 },
     Link { node: u64, name: u8 },
     List { folder: u8 },
+    /// Never asked: the program died with its machine, and its locks go.
+    Gone,
 }
 
 impl Op {
@@ -117,6 +121,9 @@ pub enum Event {
     /// `waiting`: how many requests of that machine the client had not answered.
     ClientKilled { machine: u8, waiting: u32, at_us: u64 },
     ClientStarted { machine: u8, at_us: u64 },
+    /// The machine went down, and every program on it: what they asked goes unheard, and what they had open or locked is theirs no more.
+    WentDown { machine: u8, at_us: u64 },
+    Booted { machine: u8, at_us: u64 },
     ServerKilled { at_us: u64 },
     ServerStarted { at_us: u64 },
     Link { machine: u8, state: LinkState, at_us: u64 },
@@ -138,6 +145,10 @@ impl Story for Mount {
     fn judge(history: &[Event]) -> Result<(), Violation> {
         check::judge(history)
     }
+    fn heard(line: &str) -> Option<&'static str> {
+        reach::heard(line)
+    }
+
     fn reach(history: &[Event]) -> BTreeSet<&'static str> {
         reach::reach(history)
     }

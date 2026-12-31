@@ -485,6 +485,10 @@ impl Mount {
         if attr.kind == FileType::Directory {
             return fail(Errno::PERM);
         }
+        // Deleted, and only its opens keep it: it has no name to give another.
+        if attr.links == 0 {
+            return fail(Errno::NOENT);
+        }
         if attr.links >= LINKS_MOST {
             return fail(Errno::MLINK);
         }

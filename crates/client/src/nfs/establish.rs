@@ -7,6 +7,7 @@ use super::{
     conn::Call,
     counted,
     decide::Class,
+    local::Made,
     session::{Answer, Backoff, Finished, Later, Patience},
 };
 use crate::log;
@@ -126,6 +127,17 @@ impl Client {
         session.ok_or(Error::Unreachable(None))
     }
 
+    /// Have a whole session, or the one before it, which the server then says
+    /// is gone: a try that failed half way leaves neither to go on from.
+    pub(super) fn go_on(&self) -> Result<()> {
+        let mut session = lock(&self.session);
+        if session.is_some_and(|s| s.reclaim != Reclaim::Done) {
+            self.establish(&mut session)?;
+        }
+        *lock(&self.made) = session.map(Made::whole);
+        Ok(())
+    }
+
     /// Hold calls while `unworded` says so.
     pub fn hold_while(&self, unworded: Box<dyn Fn() -> bool + Send + Sync>) {
         // Set once, before the mount serves anything.
@@ -147,6 +159,7 @@ impl Client {
             held.reclaim = Reclaim::Opens;
             self.store.set_session(*held)?;
         }
+        *lock(&self.made) = None;
         // Calls waiting on it go again, or fail, now.
         self.channel.retire("this machine is a copy");
         Ok(())
@@ -186,6 +199,7 @@ impl Client {
     }
 
     fn establish_once(&self, session: &mut Option<Session>) -> Result<()> {
+        *lock(&self.made) = None;
         // Kept requests of the old session cannot be answered any more, and
         // reclaiming needs their slots.
         self.abandon_resumed();
@@ -214,6 +228,13 @@ impl Client {
             limits: session.and_then(|old| old.limits),
         };
         self.store.set_session(made)?;
+        // Said before anything is reclaimed: the server may first ask back a
+        // folder lent to this mount, and only its link, which names this
+        // session, can say that the folder and the open are the same mount's.
+        *lock(&self.made) = Some(Made {
+            session: id,
+            reclaimed: false,
+        });
         if made.reclaim == Reclaim::Opens {
             for open in self.store.opens() {
                 self.reclaim(made, open)?;
@@ -229,6 +250,7 @@ impl Client {
             self.store.set_session(made)?;
         }
         *session = Some(made);
+        *lock(&self.made) = Some(Made::whole(made));
         Ok(())
     }
 
@@ -407,8 +429,14 @@ impl Client {
                 counted(&self.counts.renewal_errors)
             ));
         }
-        let lease = lock(&self.session).and_then(|s| s.limits);
-        lease.map_or(UNREAD, |limits| (limits.lease / 3).max(UNREAD))
+        let limits = || lock(&self.session).and_then(|s| s.limits);
+        // Not read yet by a process that took up a session half made.
+        if limits().is_none()
+            && let Err(e) = self.read_limits()
+        {
+            log(format_args!("the server's limits were not read: {e}"));
+        }
+        limits().map_or(UNREAD, |limits| (limits.lease / 3).max(UNREAD))
     }
 
     /// Renew the lease with a SEQUENCE of its own, and say when it was sent:

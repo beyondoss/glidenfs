@@ -27,6 +27,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Weak,
+        atomic::Ordering,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -95,19 +96,54 @@ fn answered<T>(said: nfs::Result<T>) -> Result<Option<T>, Unanswered> {
     }
 }
 
+impl Mount {
+    /// Have the session made on a thread of its own, one at a time: what is
+    /// reclaimed under it may wait until the link has said who this is.
+    fn make_session(self: &Arc<Self>, old: Option<[u8; 16]>) {
+        if self.making.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mount = Arc::clone(self);
+        let make = move || {
+            let made = mount.client.make_session(old);
+            mount.making.store(false, Ordering::Release);
+            match made {
+                Ok(()) => mount.owner.poke(),
+                Err(e) => log(format_args!("owner link: no new session: {e}")),
+            }
+        };
+        match pool::pool() {
+            Ok(pool) => pool.run(make),
+            Err(e) => {
+                self.making.store(false, Ordering::Release);
+                log(format_args!("owner link: no thread for a new session: {e}"));
+            }
+        }
+    }
+}
+
 /// The link must not keep the mount alive.
 struct Lent(Weak<Mount>);
 
 impl link::Host for Lent {
     fn session(&self) -> Option<SessionId> {
-        self.0.upgrade()?.client.session_id().map(SessionId)
+        let mount = self.0.upgrade()?;
+        let made = mount.client.made();
+        // One left half reclaimed is gone on with, though no program calls.
+        if made.is_none_or(|made| !made.reclaimed()) {
+            mount.make_session(None);
+        }
+        made.map(|made| SessionId(made.id()))
+    }
+
+    fn reclaimed(&self) -> bool {
+        let mount = self.0.upgrade();
+        mount.is_some_and(|m| m.client.made().is_some_and(|made| made.reclaimed()))
     }
 
     fn session_gone(&self, old: SessionId) {
-        if let Some(mount) = self.0.upgrade()
-            && let Err(e) = mount.client.session_gone(old.0)
-        {
-            log(format_args!("owner link: no new session: {e}"));
+        if let Some(mount) = self.0.upgrade() {
+            mount.make_session(Some(old.0));
         }
     }
 
