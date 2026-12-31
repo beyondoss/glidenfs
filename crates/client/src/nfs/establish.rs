@@ -22,6 +22,7 @@ use glidenfs_wire::{
 };
 use std::{
     ops::Deref,
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -104,6 +105,9 @@ fn bare<T>(
     request.words(&[1, 1, code.wire()]);
     request.0.extend_from_slice(args);
     loop {
+        if client.stops() {
+            return Err(Error::Unreachable(None));
+        }
         let reply = client
             .channel
             .send(&Cred::default(), &request.0)
@@ -157,14 +161,38 @@ impl Client {
 
     /// Whether `session` is that of the machine this one is a copy of.
     pub(super) fn disowned(&self, session: SessionId) -> bool {
-        lock(&self.disowned).contains(&session)
+        self.stops() || lock(&self.disowned).contains(&session)
+    }
+
+    /// Whether a session being made is to be left where it is: it is the
+    /// original's, and [`Client::copied`] waits for it.
+    fn stops(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    /// Run `f` with the session held, and again if a copy stopped it: the
+    /// session it then finds is one to begin again from.
+    fn holding<T>(&self, f: impl Fn(&mut Option<Session>) -> Result<T>) -> Result<T> {
+        loop {
+            let mut session = lock(&self.session);
+            let done = f(&mut session);
+            // Looked at before the lock goes: until then it cannot be over.
+            if done.is_ok() || !self.stops() {
+                return done;
+            }
+            drop(session);
+            while self.stops() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     /// The session kept, made anew if it is not this client's to use.
     pub(super) fn current(&self) -> Result<Whole> {
-        let mut session = lock(&self.session);
-        self.finish_half(&mut session)?;
-        session.and_then(Whole::of).ok_or(Error::Unreachable(None))
+        self.holding(|session| {
+            self.finish_half(session)?;
+            session.and_then(Whole::of).ok_or(Error::Unreachable(None))
+        })
     }
 
     /// Finish the session held, if it is not whole.
@@ -178,10 +206,11 @@ impl Client {
     /// Have a whole session, or the one before it, which the server then says
     /// is gone: a try that failed half way leaves neither to go on from.
     pub(super) fn go_on(&self) -> Result<()> {
-        let mut session = lock(&self.session);
-        self.finish_half(&mut session)?;
-        *lock(&self.made) = session.and_then(Whole::of).map(Made::whole);
-        Ok(())
+        self.holding(|session| {
+            self.finish_half(session)?;
+            *lock(&self.made) = session.and_then(Whole::of).map(Made::whole);
+            Ok(())
+        })
     }
 
     /// Hold calls while `unworded` says so.
@@ -192,8 +221,12 @@ impl Client {
 
     /// This machine is a copy of the one that made the session: go on as the
     /// client `owner`. The session is the original's, so the next call makes
-    /// another. Kept, so that a successor does so too.
+    /// another. Kept, so that a successor does so too. The link's thread asks,
+    /// and a reclaim that has the session may wait for that very thread to give
+    /// a folder back: it is stopped first.
     pub fn copied(&self, owner: Vec<u8>) -> Result<()> {
+        self.stopping.store(true, Ordering::Release);
+        self.channel.retire("this machine is a copy");
         let mut session = lock(&self.session);
         *lock(&self.owner) = owner;
         log(format_args!(
@@ -203,25 +236,27 @@ impl Client {
         if let Some(held) = session.as_mut() {
             lock(&self.disowned).push(held.id);
             held.reclaim = Reclaim::Opens;
-            self.store.set_session(*held)?;
         }
+        let kept = session.map_or(Ok(()), |held| self.store.set_session(held));
         *lock(&self.made) = None;
+        self.stopping.store(false, Ordering::Release);
         // Calls waiting on it go again, or fail, now.
         self.channel.retire("this machine is a copy");
-        Ok(())
+        Ok(kept?)
     }
 
     /// The server no longer has session `old`. One caller does the work.
     pub(super) fn recover(&self, old: SessionId) -> Result<()> {
-        let mut session = lock(&self.session);
-        if session.is_some_and(|s| s.id != old) {
-            return Ok(());
-        }
-        log(format_args!(
-            "recoveries_total={}: the server no longer has the session: establishing another",
-            counted(&self.counts.recoveries)
-        ));
-        self.establish(&mut session)
+        self.holding(|session| {
+            if session.is_some_and(|s| s.id != old) {
+                return Ok(());
+            }
+            log(format_args!(
+                "recoveries_total={}: the server no longer has the session: establishing another",
+                counted(&self.counts.recoveries)
+            ));
+            self.establish(session)
+        })
     }
 
     /// EXCHANGE_ID and CREATE_SESSION. A client the server does not know, or
@@ -233,7 +268,7 @@ impl Client {
         let mut patience = Patience::new(self.patience);
         loop {
             match self.establish_once(session) {
-                Err(e) if went_away(&e) && !patience.out() => {
+                Err(e) if went_away(&e) && !self.stops() && !patience.out() => {
                     log(format_args!(
                         "the server went away while a session was made: {e}: once more"
                     ));
@@ -390,6 +425,9 @@ impl Client {
         let session = session.into();
         let mut backoff = Backoff::new(self.patience);
         loop {
+            if self.stops() {
+                return Err(Error::Unreachable(None));
+            }
             let ops = build()?;
             let slot = self.slots.wait();
             let mut pending = self.start(slot, session, ops, cred, class, None)?;

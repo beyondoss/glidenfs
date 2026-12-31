@@ -221,6 +221,8 @@ pub struct Client {
     verifier: u64,
     /// Sessions of the machine this one is a copy of: nothing is sent on them.
     disowned: Mutex<Vec<SessionId>>,
+    /// Whoever makes a session is to stop: [`Client::copied`] waits for it.
+    stopping: AtomicBool,
     patience: Duration,
     store: Arc<dyn Store>,
     slots: Arc<session::Slots>,
@@ -256,6 +258,7 @@ impl Client {
             owner: Mutex::new(config.owner),
             unworded: OnceLock::new(),
             disowned: Mutex::default(),
+            stopping: AtomicBool::new(false),
             verifier: config.verifier,
             patience: config.patience,
             store: Arc::clone(&store),

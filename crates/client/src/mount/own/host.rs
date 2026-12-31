@@ -636,7 +636,8 @@ impl Mount {
         adoption
     }
 
-    fn adopted(&self, page: &Adopted) -> io::Result<()> {
+    fn adopted(self: &Arc<Self>, page: &Adopted) -> io::Result<()> {
+        let mut nodes = Vec::new();
         for open in page.opens.iter() {
             let id = OpenId(open.id);
             let Some(local) = self.client.local(id) else {
@@ -649,6 +650,7 @@ impl Mount {
                 .adopted_open(id, open.stateid, &handle.0)
                 .map_err(io::Error::other)?;
             lock(&self.opens).insert(open.id, Served::of(local.node));
+            nodes.push(local.node);
         }
         for locks in page.locks.iter() {
             self.client
@@ -659,6 +661,31 @@ impl Mount {
                 )
                 .map_err(io::Error::other)?;
         }
+        self.show(nodes);
         Ok(())
+    }
+
+    /// Look each of `nodes` up by a name, on a thread of its own: only a LOOKUP
+    /// makes the server remember the folder of a file, and while it has a file
+    /// open whose folder it does not know it lends nobody anything. Nothing
+    /// waits for it, and one that fails is only not known.
+    fn show(self: &Arc<Self>, nodes: Vec<NodeId>) {
+        if nodes.is_empty() {
+            return;
+        }
+        let mount = Arc::downgrade(self);
+        let show = move || {
+            for node in nodes {
+                let Some(mount) = mount.upgrade() else { return };
+                let (names, _) = mount.owner.state().tree.seen_at(node);
+                if let Some((folder, name)) = names.first() {
+                    let _ = mount.client.lookup(&nfs::Cred::default(), &folder.0, name);
+                }
+            }
+        };
+        match pool::pool() {
+            Ok(pool) => pool.run(show),
+            Err(e) => log(format_args!("lent: no thread to show opened files: {e}")),
+        }
     }
 }

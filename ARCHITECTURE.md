@@ -2471,6 +2471,9 @@ until a name in the folder moves or goes or the grant ends.
   link each waited for one another until both were ended and their locks lost.
   That can still happen where a folder is too large to index
   (`index_refused`). A page asked again changes nothing.
+  The holder then looks each file it handed over up by name, on a thread
+  nothing waits for: a listing does not tell the server which folder a file is
+  in, and beside an open file it cannot place it lends nobody anything.
 * RENEW keeps the owner known and names the grants wanted back and the gone.
   It takes one step of the table for the whole list, and none where no number
   in it is live.
