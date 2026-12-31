@@ -940,6 +940,7 @@ fn parent() -> io::Result<()> {
         dir.join("export"),
         server.root().as_os_str().as_encoded_bytes(),
     )?;
+    rare::unplaced_made(server.root())?;
     let a = mounted(&dir, "a", server.address())?;
     let b = mounted(&dir, "b", server.address())?;
     // First: it makes its folders behind the server's back, which is sound only
