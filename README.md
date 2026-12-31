@@ -1,126 +1,187 @@
 # GlideNFS
 
-Shared volumes for sandboxes: mount one volume in many at once, fork it without copying its data, and keep it for some tens of KiB of server memory while it is idle.
+**Work locally on a shared filesystem.**
 
-GlideNFS is an NFSv4.1 server written in Rust. Stock Linux clients mount it.
+Give AI agents one persistent workspace across sandboxes. Build in one,
+test in another, or [fork the workspace with GlideFS](#fork-a-workspace)
+to try a change in isolation.
 
-- **Snapshots and forks.** Put a volume on [GlideFS](https://github.com/beyondoss/glidefs#core-properties), a copy-on-write block device, then snapshot it or fork it. No data is copied. The copy holds fsynced writes, not what a client or server still has in memory.
-- **Idle cost.** 1,000 idle volumes on one 16-CPU server (c8i.4xlarge) hold [20 MiB](ARCHITECTURE.md#what-an-idle-volume-costs), not counting their ext4 mounts and storage. A launcher can also [put a volume to sleep](ARCHITECTURE.md#sleeping-volumes): stop it, release its disk and wake it on the next connection.
-- **One process.** One server serves every volume, [confined](ARCHITECTURE.md#what-hostile-code-in-the-server-can-do) to the volumes' own mounts with no `CAP_SYS_ADMIN` and a seccomp filter. A panic ends one volume. Each volume is sure of a floor of memory, descriptors and buffers and draws the rest from [shared pools](ARCHITECTURE.md#requests-and-replay), so one volume cannot take another's. A crash or memory exhaustion ends all of them, and code that takes over the server reaches every volume it has open.
-- **File ownership.** Requests act as the calling user, the Linux kernel decides what that user may do, and `chown` works.
-- **Restarts.** 30 planned whole-server restarts under load [failed no calls](ARCHITECTURE.md#what-happens-when-something-fails), the same as Linux nfsd.
-- **Verification.** [Verus proofs](crates/kernels/src) of the server's decisions, [models that run the same code](crates/kernels/tests), [499 planted bugs](verify/faults.sh) that must each turn a check red, a [power-cut harness](verify/powercut/powercut.py), and [comparison with Linux nfsd](verify/README.md#real-client-filesystem-suites) on pynfs, xfstests and Connectathon.
+The GlideNFS client handles file operations locally in directories that
+only one sandbox is using. It streams changes to the server and hands each
+directory back when another agent needs it.
 
-## Status
+In [one AWS benchmark](verify/client-speed/RESULTS.md#what-crossed-the-network),
+`npm ci` for Express sent **7,179 lookup requests** with the Linux NFS client
+and **zero** with the GlideNFS client. The install took **2.73 seconds** on
+GlideNFS, **1.91 seconds** on local ext4 and **29.57 seconds** on Amazon EFS.
 
-Version 0.1. It passed its whole test suite and thousands of simulated power cuts. What it does not do:
+[Try it locally](#quickstart) · [Deploy](DEPLOYMENT.md) · [Benchmarks](verify/client-speed/RESULTS.md) · [Architecture](ARCHITECTURE.md) · [Status](#status-and-limits)
 
-- The server implements a subset of NFSv4.1: AUTH_SYS only, and no delegations. See [limits](ARCHITECTURE.md#limits-of-this-implementation) and [what would qualify a release](ARCHITECTURE.md#what-would-qualify-a-release).
-- A release build [admits only granted peers](ARCHITECTURE.md#who-can-access-a-volume): addresses the host vouches for (`--attested`). `--attested` is only as strong as the host's anti-spoofing, and root inside a client can claim any user.
-- Kerberos (RPCSEC_GSS) is not supported, as with EFS; RFC 8881 requires it, so GlideNFS does not meet that MUST.
-- After a server crash, an `unlink` or `rename` that happened can [report "no such file"](ARCHITECTURE.md#what-happens-when-something-fails).
-- `fsync` is durable on the server's disk. On GlideFS, [upload to object storage happens afterwards](verify/linux/persistent.md), so it is not durable off the machine when `fsync` returns. See [what is durable when](ARCHITECTURE.md#what-is-durable-when).
-- Do not share a live SQLite database across ordinary NFS mounts. After a writer died, another client read an uncommitted row on both GlideNFS and Linux nfsd. SQLite's integrity check passed in that state. See the [writer crash results](verify/results.md#sqlite-writer-crash).
-- The only sleeping-volume launcher in this repository is a [test one](verify/sleep/launcher/src/main.rs).
-- The guest client of our own, [`glidenfs-client`](ARCHITECTURE.md#client-fuse-transport), which can borrow a folder and answer for it locally, is optional and new. No launcher here starts it yet; stock Linux clients do not need it.
+## Developer workloads
 
-## Install
+| Workload | Local ext4 | GlideNFS client | Linux client on GlideNFS | Linux nfsd | AWS EFS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Git clone | 0.56 s | 0.94 s | 1.34 s | 1.46 s | 6.35 s |
+| Git status, warm | 5 ms | 40 ms | 77 ms | 52 ms | 609 ms |
+| Git status, cold | 36 ms | 201 ms | 141 ms | 200 ms | 1,052 ms |
+| `npm ci` | 1.91 s | 2.73 s | 6.28 s | 6.16 s | 29.57 s |
+| Cargo build | 6.40 s | 8.47 s | 9.41 s | 9.22 s | 29.08 s |
 
-Linux only. Starting the server needs util-linux 2.39 or later.
+We ran each command once per configuration on [`0bc987cc`](https://github.com/beyondoss/glidenfs/commit/0bc987ccebc2ee4d7b23694781aca64fd965cab8).
+Both hosts were in the same AWS availability zone. Git cloned from a local
+repository. npm and Cargo used cached dependencies. The timings measure
+command completion. Durability guarantees differ across systems.
+GlideNFS used local NVMe storage without GlideFS.
 
-```sh
-cargo build --locked --release -p glidenfs
+[See the test setup, timings through sync, and results for small files, large files and SQLite.](verify/client-speed/RESULTS.md)
+
+## How agents share a workspace
+
+GlideNFS pairs a filesystem client inside each sandbox with a multi-tenant
+NFSv4.1 server. Both are written in Rust. Programs use ordinary files and
+directories. You can also mount the same volume with the standard Linux
+NFS client.
+
+**Work in parallel.** One agent installs packages in `frontend/` while
+another compiles code in `backend/`. The server can grant each sandbox
+[ownership of its directory](ARCHITECTURE.md#ownership). The client
+handles lookups, creates, renames, reads and writes locally. It logs
+changes on the guest and sends them to the server in the background. An `fsync` waits for the server's disk.
+
+**Share the result.** When a second agent opens a file in a directory
+the first owns, the server recalls the directory. The first client sends
+pending changes and lets cached names and attributes expire. Both agents
+keep using the same paths throughout.
+
+**Keep mounts alive across upgrades.** One client process serves all
+the mounts in a sandbox. With the [service manager holding the mount
+descriptors](ARCHITECTURE.md#the-clients-mount), a replacement process
+can pick up open files, locks and pending requests after an upgrade or
+a crash.
+
+### What a handoff costs
+
+In the AWS comparison, reading a file through a second mount in the same
+guest immediately after a write took **507 ms** with the GlideNFS client
+and **1.12 ms** with the Linux client on GlideNFS. Frequent handoffs are
+where the stock client has an advantage.
+
+The GlideNFS client now counts the cache expiry interval from the last
+time it handed a name or attribute to the kernel. In a [separate test](verify/client-speed/RESULTS.md#directory-handoff),
+the read took **506 ms** immediately after a write and **7.58 ms** when
+the first mount had already been idle for 1.2 seconds. Each figure is the
+upper median of 20 reads.
+
+## Fork a workspace
+
+When two agents need to edit the same files independently, prepare a
+workspace once, sync it and give each agent a writable fork. With
+[GlideFS](https://github.com/beyondoss/glidefs) underneath ext4, forks
+share the original data until it changes.
+
+```text
+   Builder         Tester              Experiment
+      |               |                     |
+      +-------+-------+                     |
+              | NFSv4.1                     | NFSv4.1
+   +----------+-----------------------------+---------+
+   |                     GlideNFS                     |
+   +----------+-----------------------------+---------+
+              |                             |
+       Shared ext4 volume           Forked ext4 volume
+              |                             |
+              +---------- GlideFS ----------+
+                            |
+                       Async upload
+                            |
+                      Object storage
 ```
 
-## Usage
+Sharing works on ext4 alone. GlideFS provides [snapshots and forks](DEPLOYMENT.md#snapshots-and-forks).
+Flush pending writes before taking a snapshot. Upload to object storage
+continues after `fsync` returns.
 
-As root, [make a volume](ARCHITECTURE.md#a-volume) on an empty block device:
+## Idle volumes
 
-```sh
-ROOT=/srv/volumes/a
-mkdir -p $ROOT && mkfs.ext4 DEVICE && mount DEVICE $ROOT
-mkdir -p $ROOT/v000 $ROOT/private && chmod 700 $ROOT $ROOT/private && chmod 755 $ROOT/v000
-head -c 32 /dev/urandom >$ROOT/private/.glidenfs-key
-printf GNFSNEW1 >$ROOT/private/.glidenfs-epoch
-chmod 600 $ROOT/private/.glidenfs-key $ROOT/private/.glidenfs-epoch
-chown -R 4294967294:4294967294 $ROOT/private
-```
+One process serves all volumes. An idle volume needs no thread of its own.
 
-Copy `glidenfs` from `target/release` to `/usr/local/bin`. Start the server, then add the volume. `SERVER_IP` is the address clients dial, `CLIENT_IP` the one client allowed in, and `268435456` the first of a free range of host ids. If Linux's own NFS server runs on the machine, it holds port 2049: stop it or use another port.
+| In a [1,000-volume idle test](ARCHITECTURE.md#what-an-idle-volume-costs) | Server total |
+| --- | ---: |
+| Resident memory | 20 MiB |
+| Threads | 4 |
+| Open file descriptors | 11,014 |
 
-```sh
-sudo systemd-run --unit=gnfs -p TimeoutStopSec=90 \
-  -p MemoryHigh=75% -p MemoryMax=85% /usr/local/bin/glidenfs \
-  --control /run/glidenfs.sock --ids 268435456 --recovery --attested
-sudo glidenfs add --control /run/glidenfs.sock --ids 268435456 SERVER_IP 2049 /srv/volumes/a CLIENT_IP
-```
+Measured on a 16-vCPU c8i.4xlarge running Linux 6.12. The memory figure
+excludes ext4 mounts, kernel objects, loop devices and underlying storage.
 
-Then mount from the client:
+## Quickstart
 
-```sh
-sudo mount -t nfs4 -o vers=4.1,port=2049,proto=tcp,sec=sys,hard SERVER_IP:/v000 /mnt
-```
+**Try a local write while the server is paused.** The demo gives the GlideNFS client
+a directory, pauses the server and checks that the client can create,
+rename and read a file. It then resumes the server and verifies that a
+second client can read the result and write back over standard Linux NFS.
 
-To run it as a service that upgrades with no client noticing, install [`deploy/glidenfs.service`](deploy/glidenfs.service): after installing a new binary, `sudo systemctl reload glidenfs` [hands everything over](ARCHITECTURE.md#handing-over-to-a-new-server).
-
-Every flag, the launcher protocol and failure handling: [starting it](ARCHITECTURE.md#starting-it). A launcher of your own talks to the [control socket](ARCHITECTURE.md#the-control-socket): `SOCK_SEQPACKET`, one command a message.
-
-## Snapshots and forks
-
-GlideFS does this on the block device under the volume, through its [API](https://github.com/beyondoss/glidefs#api). Mount the copy as its own `VOLUME_ROOT`.
-
-A copy carries the source's client records. Before its first start, remove them so no client of the source can reclaim locks on the copy:
+Run as an ordinary user on x86-64 Linux with KVM access. See the
+[demo prerequisites](DEPLOYMENT.md#demo-prerequisites).
 
 ```sh
-rm -f $ROOT/private/.glidenfs-clients
+git clone https://github.com/beyondoss/glidenfs
+cd glidenfs
+mise run demo
 ```
 
-A launcher passes `restored` to `glidenfs add` instead. See [starting from an older copy](ARCHITECTURE.md#starting-from-an-older-copy).
+Look for these lines in the output.
 
-## Testing
-
-Use Rust 1.92.0 with Clippy and rustfmt. From this directory, run
-
-```sh
-mise run check
+```text
+GlideNFS client acquired the directory.
+Created, renamed and read a file locally with the server paused.
+Linux NFS client read: build complete
+GlideNFS client read: tests passed
+Shared volume verified.
 ```
 
-Rustup reads the pin in `rust-toolchain.toml`. To reuse Rust compilations
-across worktrees, install [Mr Boxington](https://mr-boxington.jdx.dev/setup)
-and run `mbx setup` once. Mise picks up its Cargo shim. Use
-`mise exec -- cargo build --locked` or an activated Mise shell.
-Without the shim the same commands use ordinary Cargo.
+Both clients run in one disposable VM with separate network namespaces.
+The demo uses the [benchmark entry point](crates/client/examples/br_mount.rs)
+for a guest that is never snapshotted. For separate sandboxes, follow the
+[GlideNFS client setup](DEPLOYMENT.md#mount-with-the-glidenfs-client).
 
-In a fresh worktree `target` links to an mbx-managed directory. The
-compiler cache is shared. Final binaries stay separate for each checkout.
-Explicit `CARGO_TARGET_DIR` values take precedence. An existing
-`target/duvet` directory disables automatic adoption so private results
-stay in place. Use a checkout with a real `target` directory for retained
-evidence. A managed link leads to disposable cache storage. The build
-recorder disables mbx and uses fresh Cargo targets.
+## Status and limits
 
-Avoid
-`--all-features` for workspace builds because it activates a
-[deliberate replay fault](verify/replay.md#negative-controls).
+Version 0.1 implements a [subset of NFSv4.1](ARCHITECTURE.md#limits-of-this-implementation).
+[Release qualification](ARCHITECTURE.md#what-would-qualify-a-release) remains open.
 
-The task checks formatting, runs Clippy across all targets, tests documentation examples alongside the test suite, generates API documentation and builds in release mode. Warnings fail the check. Release builds keep integer overflow checks enabled.
+| Area | What to expect |
+| --- | --- |
+| Access | AUTH_SYS only. With [`--attested`](ARCHITECTURE.md#who-can-access-a-volume), the host must isolate tenant networks and prevent address spoofing. Client root can claim any user ID. The server lacks Kerberos (required by RFC 8881) and NFS delegations. |
+| Durability | [`fsync`](ARCHITECTURE.md#what-is-durable-when) commits to the server's disk. GlideFS uploads later. If the host is lost, writes awaiting upload can be lost too. |
+| Failures | A panic can stop one volume. A process crash or memory exhaustion affects all volumes. Compromise of the server exposes every open volume. |
+| Retries | After a crash, a retried [`unlink` or `rename`](ARCHITECTURE.md#what-happens-when-something-fails) can report “no such file” even when the first attempt succeeded. |
+| Applications | [Avoid sharing live SQLite databases across machines](verify/owners/real/RESULTS.md#do-not-do-these). Use polling for file watchers because `inotify` misses remote changes. |
+| Sleep and wake | The [launcher protocol](ARCHITECTURE.md#sleeping-volumes) supports releasing a disk and waking on connection. This repo ships a [test launcher](verify/sleep/launcher/src/main.rs) only. |
 
-Run `mise run verify:requirements` once to enable the [NFS verification
-worklist](verify/duvet/README.md#automatic-worklist). After setup, each
-`mise run check` refreshes `target/duvet/worklist.md` from cached standards.
+## How we check correctness
 
-Use `mise run verify:evidence` to [record a fresh release build](verify/duvet/README.md#recording-a-build)
-with its test results, kernel proofs, Linux comparisons and upstream cases.
+An [earlier eight-volume test](ARCHITECTURE.md#what-happens-when-something-fails)
+recorded zero failed calls across 30 planned restarts under load. That
+test predates the current single-process design.
 
-To compare with Linux nfsd, see the [verification loop](verify/README.md) for local setup, the [first measurements](verify/results.md) and the [qualification criteria](ARCHITECTURE.md#what-would-qualify-a-release). With the Linux fixtures and pinned upstream client installed, run `mise run verify:control` to calibrate against Linux alone. After `mise run check`, run `CANDIDATE=target/release/glidenfs mise run verify` for an actual comparison. The candidate runs locally with your permissions. Use a trusted development binary.
+| Method | What it checks |
+| --- | --- |
+| [Verus proofs](crates/kernels/src) | Invariants of individual decisions, such as preventing overlapping directory grants |
+| [Executable models](crates/kernels/tests) | How the same Rust decisions interact across different event orders |
+| [Fault injection](verify/faults.sh) | Whether the expected checks fail when a deliberate bug is introduced |
+| [Simulated power cuts](verify/powercut/powercut.py) | What survives an abrupt interruption |
+| [Linux comparisons](verify/README.md#real-client-filesystem-suites) | Protocol and filesystem behavior against Linux nfsd using pynfs, xfstests and Connectathon |
+
+See the [verification method](verify/methodology.md), [recorded results](verify/results.md)
+and [ownership model exclusions](crates/kernels/src/ownership/mod.rs).
 
 ## Contributing
 
-* Add crates under `crates/`. Inherit the workspace edition, Rust version and publishing policy. Every member must set `workspace = true` under `[lints]`.
-* All project Rust code must compile with `unsafe_code = "forbid"`, but for two crates that deny it and allow one audited module: the client's request buffers and `writeout`, the one call (`sync_file_range`) with no safe binding. This includes build scripts, tests, examples and binaries. Copy the `doc(test(...))` attribute from the library root into each new library so rustdoc applies the policy to its examples. Review dependencies separately because Cargo applies project lints only to workspace members.
-* Treat wire lengths, offsets and file handles as untrusted. Check bounds and use fallible conversions. Return a typed error for invalid input. Clippy rejects unchecked indexing, lossy integer casts and explicit panic shortcuts.
-* For a protocol change, identify the relevant specification section, add a failing case and check the result against an independent implementation. Keep benchmark shortcuts out of the server.
+Run `mise run check` for formatting, Clippy, tests, documentation and a
+release build. See [CONTRIBUTING.md](CONTRIBUTING.md) for toolchain setup,
+build caching, verification and code guidelines.
 
 ## License
 
-GlideNFS is licensed under the [GNU Affero General Public License, version 3](LICENSE).
+[GNU Affero General Public License, version 3](LICENSE)
