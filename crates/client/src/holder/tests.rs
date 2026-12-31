@@ -111,6 +111,7 @@ impl Sandbox {
     ) -> io::Result<()> {
         let reply = server.step(
             server::Event::Grant {
+                grace: false,
                 owner: self.owner,
                 principal: Principal(u64::try_from(self.owner.0).unwrap_or(0)),
                 boot: BOOT,

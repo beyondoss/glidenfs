@@ -3,6 +3,7 @@
 //! this file does to the world what their answers say.
 use std::collections::{BTreeMap, BTreeSet};
 
+use glidenfs_kernels::ownership::index::Walk;
 use glidenfs_kernels::ownership::redo::{Class, Mark, Name, Redo, Replay, Touch};
 use glidenfs_kernels::ownership::room::{LEAST, Promise, Takes, takes};
 use glidenfs_kernels::ownership::{
@@ -235,6 +236,17 @@ pub struct Scenario {
     /// The folder lent to each holder is too large to index: its grant may
     /// hold any file with no known folder.
     pub refused: [bool; 2],
+    /// An index is whole only once its walk, a step of its own, has run.
+    pub walks: bool,
+    /// Indexes given up after they were made, once a request wants one.
+    pub spoils: u8,
+    /// Grace runs out whether or not everything has been reclaimed.
+    pub expires: bool,
+    /// A restarted server has no table of owners.
+    pub forgets_table: bool,
+    /// Each holder's program deletes the file it holds open, and the server
+    /// is given it, before the scenario begins ([`Scenario::lent`]).
+    pub deleted: [bool; 2],
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -301,6 +313,11 @@ pub const NOTHING: Scenario = Scenario {
     lent: &[],
     unplaced_opens: false,
     refused: [false, false],
+    walks: false,
+    spoils: 0,
+    expires: false,
+    forgets_table: false,
+    deleted: [false, false],
 };
 
 /// What the plain client does.
@@ -314,6 +331,22 @@ pub enum Use {
     Delegate(At),
     /// Lock `f`.
     Lock,
+    /// Open a file and keep it open.
+    Hold(At),
+}
+
+/// One thing a restarted server is to be given back: a client reclaims them
+/// one call at a time, in this order.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Item {
+    /// The open of the file the program holds.
+    Open,
+    /// The lock under it.
+    Lock,
+    /// A delegation.
+    Delegation,
+    /// A file it deleted and has open: the change that deleted it.
+    Kept(u8, At),
 }
 
 /// A move whose claim is made and whose name has not been looked at again.
@@ -553,9 +586,13 @@ pub struct Side {
     pub broke: bool,
     /// The server restarted: HELLO comes before anything else.
     pub greet: bool,
-    /// The restarted server does not yet have the opens and locks its NFS
-    /// client had there: no other call of it goes until they are reclaimed.
-    pub half: bool,
+    /// What the restarted server does not yet have of what its NFS client had
+    /// there: no other call of it goes until all are reclaimed.
+    pub half: Vec<Item>,
+    /// Grace ended before it was done: every reclaim left is refused.
+    pub refused: bool,
+    /// Its open was refused and is to be made again by its filehandle.
+    pub reopen: bool,
     /// The file it reclaims was looked up by a name first.
     pub looked: bool,
     /// The grant whose ADOPT this connection was last refused.
@@ -645,6 +682,7 @@ pub struct Left {
     /// Days an owner can stay silent.
     pub days: u8,
     pub unlinks: u8,
+    pub spoils: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -682,10 +720,23 @@ pub struct World {
     pub swapped: bool,
     /// A move was told to read its name again.
     pub again: bool,
-    /// The server knows of the delegation (false after a restart until
-    /// reclaimed).
-    pub known: bool,
     pub plain_locked: bool,
+    /// The file the plain client holds open.
+    pub plain_open: Option<At>,
+    /// What the plain client has still to reclaim.
+    pub plain_owed: Vec<Item>,
+    /// Grace ended before the plain client was done.
+    pub plain_refused: bool,
+    /// Where the walk of each grant's index has got ([`Scenario::walks`]).
+    pub indexes: BTreeMap<u64, Walk>,
+    /// Something was asked whose folder is not known: walks are worth it.
+    pub index_wanted: bool,
+    /// Deleted files whose program has lost them, and is told so.
+    pub told_lost: BTreeSet<u8>,
+    /// A reclaim waited for another holder's grant.
+    pub waited_for_other: bool,
+    /// What grace ran out on, a bit each, for the witnesses.
+    pub ran_out: u8,
     pub net: BTreeSet<Msg>,
     pub now: u64,
     /// Changes told to run and not yet run, in order.
@@ -761,6 +812,8 @@ pub struct World {
     pub adopted_beside: bool,
     /// An ADOPT, and a reclaim, was told to wait.
     pub adopt_waited: bool,
+    /// An ADOPT was refused because State still waits for reclaims.
+    pub adopt_refused_by_grace: bool,
     pub reclaim_waited: bool,
     /// A reclaim was made only after the server had ended the loan it was
     /// under.
@@ -873,6 +926,14 @@ pub enum Action {
     /// A restart that keeps every change that ran.
     RestartKept,
     Reclaim,
+    /// The plain client reclaims the next thing it had.
+    PlainReclaim,
+    /// A program uses a file whose open was refused: it is opened again.
+    Reopen(usize),
+    /// The walk of a grant's index runs to its end.
+    Walk(u64),
+    /// The index of a grant is given up.
+    Spoil(u64),
     Announce(usize),
     Slept(usize),
     Bound(usize),
@@ -919,7 +980,9 @@ impl World {
             since: 0,
             broke: false,
             greet: false,
-            half: false,
+            half: Vec::new(),
+            refused: false,
+            reopen: false,
             connecting: false,
             looked: false,
             adopt_refused: None,
@@ -959,6 +1022,7 @@ impl World {
             shown: BTreeSet::new(),
             adopted_beside: false,
             adopt_waited: false,
+            adopt_refused_by_grace: false,
             reclaim_waited: false,
             reclaimed_late: false,
             taken_half: false,
@@ -982,8 +1046,15 @@ impl World {
             asked_vanished: false,
             swapped: false,
             again: false,
-            known: true,
             plain_locked: false,
+            plain_open: None,
+            plain_owed: Vec::new(),
+            plain_refused: false,
+            indexes: BTreeMap::new(),
+            index_wanted: false,
+            told_lost: BTreeSet::new(),
+            waited_for_other: false,
+            ran_out: 0,
             net: BTreeSet::new(),
             now: 0,
             running: Vec::new(),
@@ -1024,6 +1095,7 @@ impl World {
                 flush_fails: s.flush_fails,
                 days: s.days,
                 unlinks: s.unlinks,
+                spoils: s.spoils,
             },
             past: false,
             backed: false,

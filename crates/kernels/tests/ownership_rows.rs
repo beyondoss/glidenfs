@@ -31,6 +31,7 @@ fn run(server: Server, event: Event, now: Millis) -> (Server, Reply) {
 
 fn ask(server: Server, who: u64, node: &[u64], now: Millis) -> (Server, Reply) {
     let event = Event::Grant {
+        grace: false,
         owner: owner(who),
         principal: Principal(who),
         boot: Boot(1),
@@ -167,6 +168,7 @@ fn grants_are_bounded_and_the_walk_over_them_is_timed() {
 fn a_client_is_lent_its_share_and_no_more() {
     let ask = |server, owner_id: u64, client: u64, folder: u64| {
         let event = Event::Grant {
+            grace: false,
             owner: owner(owner_id),
             principal: Principal(client),
             boot: Boot(1),
@@ -245,6 +247,7 @@ fn an_admitted_request_keeps_the_others_place() {
 fn room_is_promised_once() {
     let ask = |server, who, node: &[u64], free| {
         let event = Event::Grant {
+            grace: false,
             owner: owner(who),
             principal: Principal(who),
             boot: Boot(1),
@@ -463,6 +466,7 @@ fn a_restarted_server_says_so_to_every_hello() {
 fn one_client_keeps_at_most_half_of_what_is_free() {
     let ask = |server, who: u64, client: u64, node: u64| {
         let event = Event::Grant {
+            grace: false,
             owner: owner(who),
             principal: Principal(client),
             boot: Boot(1),
@@ -657,6 +661,7 @@ fn a_refusal_says_why() {
         (Vec::new(), Vec::new(), true, Reason::Revoked),
     ] {
         let event = Event::Grant {
+            grace: false,
             owner: owner(1),
             principal: Principal(1),
             boot: Boot(1),
@@ -705,6 +710,7 @@ fn nothing_below_a_folder_is_lent_while_a_name_in_it_is_taken() {
         (&[1, 5], true),
     ] {
         let event = Event::Grant {
+            grace: false,
             owner: owner(1),
             principal: Principal(1),
             boot: Boot(1),

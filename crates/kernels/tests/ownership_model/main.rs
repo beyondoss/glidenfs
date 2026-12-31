@@ -42,13 +42,15 @@ use glidenfs_kernels::ownership::{
     COOL_MS, GrantId, LockId, Millis, NodeId, Position,
     asks::Asks,
     holder::{self, Answer, Clock, Due, Holder, Kind, Saved, adopt_turn, link_sends},
+    index::{Walk, wants_step},
     room::Takes,
     server,
 };
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
 use world::{
-    Action, At, Change, Claim, Flight, IDS, Keep, Msg, Paused, Scenario, Side, World, id_of, oid,
+    Action, At, Change, Claim, Flight, IDS, Item, Keep, Msg, Paused, Scenario, Side, World, id_of,
+    oid,
 };
 
 struct Owned(Scenario);
@@ -82,12 +84,15 @@ impl Owned {
                 *w = next;
             }
         };
-        for &(h, at) in s.lent {
+        let lend = |w: &mut World, h: usize, at: At| {
             w.holders[h].asked = 1;
-            go(&mut w, Action::Ask(h, at));
+            go(w, Action::Ask(h, at));
             while let Some(msg) = w.net.first().cloned() {
-                go(&mut w, Action::Deliver(msg));
+                go(w, Action::Deliver(msg));
             }
+        };
+        for &(h, at) in s.lent {
+            lend(&mut w, h, at);
         }
         assert_eq!(w.server.grants.len(), s.lent.len(), "not all were lent");
         for h in 0..2 {
@@ -95,6 +100,40 @@ impl Owned {
                 go(&mut w, Action::Open(h));
                 assert!(w.holders[h].under.is_some(), "not opened under a grant");
             }
+        }
+        // The file is deleted while open, and the server takes it over as the
+        // grant goes back: then it is lent again.
+        for &(h, at) in s.lent {
+            if !s.deleted[h] {
+                continue;
+            }
+            go(&mut w, Action::Unlink(h, s.opened_by(h)));
+            let number = w
+                .server
+                .grants
+                .iter()
+                .find(|g| g.node == at.node())
+                .map(|g| g.number);
+            let number = number.expect("not lent");
+            w.server.recalled.push(number);
+            go(&mut w, Action::Recall(h, number.0));
+            for _ in 0..40 {
+                for due in sends(&w.holders[h], w.clock(h)) {
+                    go(&mut w, Action::Pump(h, due));
+                }
+                while let Some(msg) = w.net.first().cloned() {
+                    go(&mut w, Action::Deliver(msg));
+                }
+            }
+            assert!(!w.owns(w.owner(h)), "the grant did not go back");
+            assert!(
+                !w.handed.is_empty(),
+                "the deleted file is not at the server"
+            );
+            // Only the first: a file with no name, open at the server for
+            // one client, lies anywhere, so the next is lent nothing more.
+            lend(&mut w, h, at);
+            assert_eq!(w.owns(w.owner(h)), h == 0, "lent again");
         }
         w
     }
@@ -166,8 +205,11 @@ impl Owned {
                 out.push(Action::Look(h, at));
             }
         }
-        if side.half && side.paused == Paused::No {
+        if !side.half.is_empty() {
             out.push(Action::GiveAgain(h));
+        }
+        if side.reopen && side.half.is_empty() {
+            out.push(Action::Reopen(h));
         }
         if s.opens && s.opens_of[h].is_some() && !side.open && !side.announced {
             out.push(Action::Open(h));
@@ -181,7 +223,7 @@ impl Owned {
         if !side.locked && !side.announced && side.taken < s.locks[h] {
             out.push(Action::Lock(h));
         }
-        if side.locked && !side.no_session && !(side.half && w.lock == Some(h)) {
+        if side.locked && !side.no_session && !(!side.half.is_empty() && w.lock == Some(h)) {
             out.push(Action::Unlock(h));
             // Only for a lock taken alone: the server's are not listed.
             if !side.h.locks.is_empty() {
@@ -209,7 +251,7 @@ impl Owned {
         }
         let due = sends(side, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
-        if side.paused == Paused::No && !side.no_session && !side.half && w.ready(h) {
+        if side.paused == Paused::No && !side.no_session && side.half.is_empty() && w.ready(h) {
             if !s.unanswered {
                 out.push(Action::Execute(h));
             } else if side.flight == Flight::Unsent && !side.again {
@@ -316,6 +358,19 @@ impl Owned {
                 go(w, Action::Pump(h, due));
             }
         }
+        go(w, Action::PlainReclaim);
+        // The server walks what it wants indexed, a step a tick.
+        if s.walks && w.index_wanted {
+            for number in w
+                .server
+                .grants
+                .iter()
+                .map(|g| g.number.0)
+                .collect::<Vec<_>>()
+            {
+                go(w, Action::Walk(number));
+            }
+        }
         while let Some(&(owner, ..)) = w.running.first() {
             go(w, Action::Finish(owner, true));
         }
@@ -337,7 +392,8 @@ impl Owned {
                 if s.unanswered && w.ready(h) && w.holders[h].flight == Flight::Unsent {
                     go(w, Action::Send(h));
                 }
-                if w.ready(h) && !w.holders[h].half || w.holders[h].flight == Flight::Sent {
+                if w.ready(h) && w.holders[h].half.is_empty() || w.holders[h].flight == Flight::Sent
+                {
                     go(w, Action::Execute(h));
                 }
                 if w.holders[h].flight == Flight::Ran {
@@ -352,6 +408,7 @@ impl Owned {
             if msg
                 .for_holder()
                 .is_none_or(|h| w.holders[h].paused == Paused::No)
+                && !held_back(w, &msg)
             {
                 go(w, Action::Deliver(msg));
             }
@@ -361,7 +418,8 @@ impl Owned {
         if w.grace
             && w.holders
                 .iter()
-                .all(|side| !side.greet && !side.half || side.paused != Paused::No)
+                .all(|side| !side.greet && side.half.is_empty() || side.paused != Paused::No)
+            && w.plain_owed.is_empty()
         {
             go(w, Action::Reclaim);
         }
@@ -459,7 +517,9 @@ impl Owned {
     fn run(&self, from: &World, slow: usize, mut done: impl FnMut(&mut World) -> bool) -> bool {
         let mut w = from.clone();
         let mut asks = Default::default();
-        for round in 0..ROUNDS * slow {
+        let rounds = ROUNDS * slow;
+        // And as long again after grace's deadline, where there is one.
+        for round in 0..if self.0.expires { 2 * rounds } else { rounds } {
             if done(&mut w) {
                 return true;
             }
@@ -467,6 +527,15 @@ impl Owned {
             // soon as it hears.
             let owners = [oid(w.owner(0)), oid(w.owner(1))];
             self.round(&mut w, &mut asks, round % slow == slow - 1);
+            // Where reclaimers may wait for one another, grace's deadline
+            // ends it: after time for everyone who can reclaim to have.
+            if self.0.expires
+                && w.grace
+                && round == rounds / 2
+                && let Some(next) = w.apply(&self.0, Action::Reclaim)
+            {
+                w = next;
+            }
             let mut logs = w.server.logs.iter();
             if self.0.calm && logs.any(|l| l.fenced.is_some() && owners.contains(&l.owner)) {
                 return false;
@@ -548,9 +617,16 @@ fn lapsed(w: &World) -> BTreeSet<u64> {
         .collect()
 }
 
+/// Whether `msg` is still with its sender: the link sends no GRANT or RELEASE before
+/// every open and lock is given back to the server (`link_sends`).
+fn held_back(w: &World, msg: &Msg) -> bool {
+    matches!(msg, Msg::Release { owner, .. } | Msg::Ask { owner, .. }
+        if !w.holders[World::holder_of(*owner)].half.is_empty())
+}
+
 /// Whether the holder's link asks for folders.
 fn asks_for_folders(side: &Side) -> bool {
-    !side.connecting && link_sends(!side.half, None)
+    !side.connecting && link_sends(side.half.is_empty(), None)
 }
 
 /// What the holder's link sends now: nothing while its process has yet to
@@ -560,7 +636,7 @@ fn sends(side: &Side, clock: Clock) -> Vec<Due> {
     // One ADOPT at a time, by turns.
     let turn = adopt_turn(&due, side.adopt_refused.map(GrantId));
     due.into_iter()
-        .filter(|&d| !side.connecting && link_sends(!side.half, Some(d)))
+        .filter(|&d| !side.connecting && link_sends(side.half.is_empty(), Some(d)))
         .filter(|&d| !matches!(d, Due::Adopt { number } if turn != Some(number)))
         .collect()
 }
@@ -690,6 +766,8 @@ fn lock_never_silent(_: &Owned, w: &World) -> bool {
             || side.no_session
             || side.dead
             || side.h.lost
+            // Grace ran out: its next reclaim is refused, and it is told.
+            || side.refused && side.half.contains(&Item::Lock)
             || w.lock == Some(h)
             || !side.h.locks.is_empty() && !side.h.grants.is_empty()
     })
@@ -733,7 +811,8 @@ fn open_kept(_: &Owned, w: &World) -> bool {
             || side.no_session
             || w.ended.contains(&owner)
             || w.failed.contains(&owner)
-            || w.deleted_open(h).all(|c| !w.forgotten.contains(&c.id))
+            || w.deleted_open(h)
+                .all(|c| !w.forgotten.contains(&c.id) || w.told_lost.contains(&c.id))
     })
 }
 
@@ -833,8 +912,9 @@ fn served(m: &Owned, w: &World) -> bool {
             && w.waiting.is_none()
             && w.delegated.is_none()
             && !w.plain_locked
+            && w.plain_open.is_none()
             && !w.opened[1 - h]
-            && !side.half
+            && side.half.is_empty()
             && w.moving.is_none()
             && w.holders[1 - h].h.grants.is_empty()
             && !w.ended.contains(&owner)
@@ -854,11 +934,12 @@ fn served(m: &Owned, w: &World) -> bool {
         let side = &w.holders[h];
         let owner = w.owner(h);
         side.paused != Paused::No
-            || !side.half
+            || side.half.is_empty()
             || w.ended.contains(&owner)
-            || m.eventually(w, |w| !w.holders[h].half && !w.reclaimed_late)
+            || m.eventually(w, |w| w.holders[h].half.is_empty() && !w.reclaimed_late)
     });
-    plain && fsyncs && renames && known && calls && again && reclaimed
+    let plain_reclaimed = w.plain_owed.is_empty() || m.eventually(w, |w| w.plain_owed.is_empty());
+    plain && fsyncs && renames && known && calls && again && reclaimed && plain_reclaimed
 }
 
 /// An announced pause completes without the bound while nothing fails.
@@ -888,6 +969,7 @@ impl Model for Owned {
             if msg
                 .for_holder()
                 .is_some_and(|h| w.holders[h].paused != Paused::No)
+                || held_back(w, msg)
             {
                 continue;
             }
@@ -946,8 +1028,22 @@ impl Model for Owned {
         {
             out.push(Action::Vanish);
         }
-        if w.delegated.is_some() || w.plain_locked {
+        if (w.delegated.is_some() || w.plain_locked || w.plain_open.is_some())
+            && w.plain_owed.is_empty()
+        {
             out.push(Action::Done);
+        }
+        if !w.plain_owed.is_empty() {
+            out.push(Action::PlainReclaim);
+        }
+        for g in &w.server.grants {
+            let now = w.indexes.get(&g.number.0).copied().unwrap_or(Walk::Fresh);
+            if self.0.walks && w.index_wanted && wants_step(now) {
+                out.push(Action::Walk(g.number.0));
+            }
+            if w.left.spoils > 0 && w.index_wanted && now != Walk::Over {
+                out.push(Action::Spoil(g.number.0));
+            }
         }
         if w.left.ticks > 0 {
             out.push(Action::Tick);
@@ -982,11 +1078,14 @@ impl Model for Owned {
             }
         }
         // With nothing to cause a loss, grace outlasts every HELLO.
-        let reclaiming = w
-            .holders
-            .iter()
-            .any(|side| side.half && side.paused == Paused::No);
-        if w.grace && !reclaiming && !(self.0.calm && w.holders.iter().any(|side| side.greet)) {
+        let reclaiming = !w.plain_owed.is_empty()
+            || w.holders
+                .iter()
+                .any(|side| !side.half.is_empty() && side.paused == Paused::No);
+        if w.grace
+            && (self.0.expires || !reclaiming)
+            && !(self.0.calm && w.holders.iter().any(|side| side.greet))
+        {
             out.push(Action::Reclaim);
         }
         if w.left.copies > 0 {
@@ -1024,7 +1123,9 @@ impl Model for Owned {
             Property::always(GIVE_BACKS_END, given_back),
             Property::always(
                 "an ADOPT waits only for a folder too large to index",
-                |m: &Owned, w: &World| !w.adopt_waited || m.0.refused != [false, false],
+                |m: &Owned, w: &World| {
+                    !w.adopt_waited || m.0.walks || m.0.spoils > 0 || m.0.refused != [false, false]
+                },
             ),
             Property::always("company costs one take back in the time", |_, w: &World| {
                 w.recalls <= 1
@@ -1164,21 +1265,99 @@ impl Model for Owned {
             Property::sometimes(CRASH_AND_DUP, |_, w: &World| w.together & WELCOME_DUP != 0),
             Property::sometimes(RECLAIMED_LENT, |_, w: &World| {
                 let lent = w.owns(w.owner(0));
-                w.reclaim_waited && lent && !w.holders[0].half
+                w.reclaim_waited && lent && w.holders[0].half.is_empty()
             }),
             Property::sometimes(TAKEN_HALF, |_, w: &World| {
-                w.taken_half && w.reclaim_waited && !w.holders[0].half
+                w.taken_half && w.reclaim_waited && w.holders[0].half.is_empty()
             }),
             Property::sometimes(ADOPT_WAITED, |_, w: &World| {
                 w.adopt_waited && w.server.grants.is_empty()
             }),
             Property::sometimes(ADOPTED_BESIDE, |_, w: &World| w.adopted_beside),
+            Property::always(
+                "with whole indexes a reclaim waits for nobody else's grant",
+                |m: &Owned, w: &World| {
+                    !w.waited_for_other
+                        || m.0.walks
+                        || m.0.spoils > 0
+                        || m.0.refused != [false, false]
+                },
+            ),
+            Property::sometimes(CIRCLE, |_, w: &World| {
+                w.adopt_refused_by_grace && w.waited_for_other && w.ran_out & RAN_OUT_HOLDER != 0
+            }),
+            Property::sometimes(RAN_OUT, |_, w: &World| {
+                w.ran_out & RAN_OUT_HOLDER != 0 && w.holders.iter().all(|s| s.half.is_empty())
+            }),
+            Property::sometimes(RAN_OUT_AND_LOST, |_, w: &World| {
+                w.ran_out & RAN_OUT_LOST != 0
+            }),
+            Property::sometimes(HALF_RECLAIMED, |_, w: &World| {
+                w.holders
+                    .iter()
+                    .any(|s| s.refused && !s.half.is_empty() && !s.half.contains(&Item::Open))
+            }),
+            Property::sometimes(LENT_AFTER, |_, w: &World| {
+                w.ran_out != 0 && w.holders.iter().any(|s| s.refused) && w.owns(w.owner(0))
+            }),
+            Property::sometimes(PLAIN_RAN_OUT, |_, w: &World| {
+                w.ran_out & RAN_OUT_PLAIN != 0 && w.plain_owed.is_empty()
+            }),
+            Property::sometimes(PLAIN_WAITED, |_, w: &World| {
+                w.reclaim_waited && !w.grace && w.plain_locked && w.plain_owed.is_empty()
+            }),
+            Property::sometimes(KEPT_WAITED, |_, w: &World| {
+                w.reclaim_waited && !w.told_lost.is_empty()
+                    || w.reclaim_waited
+                        && !w.handed.is_empty()
+                        && w.instance > 0
+                        && w.holders.iter().all(|s| s.half.is_empty())
+            }),
+            Property::sometimes(KEPT_RECLAIMED, |_, w: &World| {
+                w.instance > 0
+                    && !w.handed.is_empty()
+                    && w.told_lost.is_empty()
+                    && w.holders.iter().all(|s| s.half.is_empty())
+            }),
+            Property::sometimes(ADOPT_IN_GRACE, |_, w: &World| {
+                w.adopt_refused_by_grace && !w.grace && w.server.grants.is_empty()
+            }),
+            Property::sometimes(TABLE_GONE, |m: &Owned, w: &World| {
+                m.0.forgets_table && w.instance > 0 && !w.grace && w.owns(w.owner(0))
+            }),
+            Property::sometimes(WALKED, |_, w: &World| {
+                w.reclaim_waited
+                    && w.indexes.values().any(|&i| i == Walk::Complete)
+                    && w.holders.iter().all(|s| s.half.is_empty())
+                    && w.instance > 0
+            }),
+            Property::sometimes(SPOILED, |m: &Owned, w: &World| {
+                w.left.spoils < m.0.spoils && w.indexes.values().any(|&i| i == Walk::Over)
+            }),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap
             }),
         ]
     }
 }
+
+/// The bits of [`World::ran_out`].
+const RAN_OUT_HOLDER: u8 = 1;
+const RAN_OUT_PLAIN: u8 = 2;
+const RAN_OUT_LOST: u8 = 4;
+const RAN_OUT: &str = "grace ends on a reclaim not made, and the holder goes on";
+const RAN_OUT_AND_LOST: &str = "a refused reclaim costs a program its open and lock";
+const HALF_RECLAIMED: &str = "grace ends between a client's reclaims";
+const LENT_AFTER: &str = "a folder is lent after grace ran out on a client";
+const PLAIN_RAN_OUT: &str = "grace ends on the plain client's reclaim";
+const PLAIN_WAITED: &str = "a plain client's reclaim waits for a grant and is made";
+const KEPT_WAITED: &str = "a reclaim waits beside a deleted file";
+const KEPT_RECLAIMED: &str = "a deleted file still open is reclaimed";
+const ADOPT_IN_GRACE: &str = "an ADOPT refused during grace is made after it";
+const TABLE_GONE: &str = "a folder is lent by a server that found no table";
+const WALKED: &str = "a reclaim waits until an index is walked";
+const CIRCLE: &str = "a reclaim and an ADOPT wait for one another until grace ends";
+const SPOILED: &str = "an index is given up after it was wanted";
 
 /// The bits of [`World::together`].
 const LAPSED_AFTER: u8 = 1;

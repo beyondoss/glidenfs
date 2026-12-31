@@ -1,12 +1,14 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CLOSED, CRASH_AND_DROP,
-    CRASH_AND_DUP, CROSSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED, HANDED_KEPT,
-    KEPT, LAPSED, LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST,
-    MADE_UNDER, OPEN, PAST, RACED, REBOOTED, RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE,
-    REOPENED, REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN,
-    RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TAKEN_HALF, TWO, VANISHED, check,
+    ACROSS, ADOPT_IN_GRACE, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CIRCLE,
+    CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL,
+    GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT, KEPT_RECLAIMED, LAPSED,
+    LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST, MADE_UNDER, OPEN,
+    PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED, RECLAIMED_LENT, RECOVERED,
+    REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS,
+    RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED, STREAMED, TABLE_GONE,
+    TAKEN_HALF, TWO, VANISHED, WALKED, check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -1344,4 +1346,181 @@ fn two_grants_to_give_back() {
         ..NOTHING
     };
     check(scenario, &[SERVED, ADOPT_WAITED]);
+}
+
+/// Grace runs out while a holder still has an open to give the server, or
+/// before it has said HELLO: the reclaim is refused, the open is made again,
+/// and the folder goes to whoever asks.
+#[test]
+fn grace_runs_out() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 1,
+        opens: true,
+        opens_of: [Some(At::F), None],
+        restarts: 1,
+        expires: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, RAN_OUT, SERVED]);
+}
+
+/// The same with a lock under the open, taken at the server: grace may end
+/// between the two reclaims, and the program loses both, told.
+#[test]
+fn grace_runs_out_between_reclaims() {
+    let scenario = Scenario {
+        asks: [&[], &[At::D]],
+        files: [&[], &[]],
+        locks: [1, 0],
+        opens: true,
+        opens_of: [Some(At::F), None],
+        asked: 1,
+        restarts: 1,
+        expires: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[RAN_OUT, RAN_OUT_AND_LOST, HALF_RECLAIMED]);
+}
+
+/// A server that lost its table of owners restarts while a client that borrows
+/// nothing has a lock to reclaim: nothing is lent until it has.
+#[test]
+fn a_server_without_its_table() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Lock],
+        locks: [1, 0],
+        asked: 2,
+        writes: 1,
+        restarts: 1,
+        forgets_table: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, TABLE_GONE]);
+}
+
+/// A client that is not ours holds a file open and a lock, beside a holder,
+/// over a restart: no HELLO, no lookup first and no turn.
+#[test]
+fn a_plain_client_reclaims() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Hold(At::F), Use::Lock],
+        asked: 2,
+        writes: 1,
+        restarts: 1,
+        expires: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, PLAIN_RAN_OUT, SERVED]);
+}
+
+/// The same beside two holders, each with a file open at the server, and
+/// nothing running out: every reclaim is made.
+#[test]
+fn a_plain_client_reclaims_beside_two_holders() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        plain: &[Use::Hold(At::F), Use::Lock],
+        opens: true,
+        asked: 1,
+        restarts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[TWO]);
+}
+
+/// A holder gives back an open while another client still reclaims: the ADOPT
+/// is refused until grace is over.
+#[test]
+fn an_adopt_during_grace() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::G], &[]],
+        lent: &[(0, At::E)],
+        opens_of: [Some(At::G), None],
+        opens: true,
+        plain: &[Use::Hold(At::X), Use::Write(At::G)],
+        restarts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SERVED, ADOPT_IN_GRACE]);
+}
+
+/// Each holder has deleted a file it holds open, the server has both, and it
+/// restarts: neither has a name to be looked up by. With whole indexes neither
+/// waits for the other.
+#[test]
+fn two_reclaim_deleted_files() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        lent: &[(0, At::E), (1, At::X)],
+        deleted: [true, true],
+        opens: true,
+        unlinks: 2,
+        keeps_most: 2,
+        restarts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[KEPT_RECLAIMED]);
+}
+
+/// The same with indexes that are walked after the restart.
+#[test]
+fn two_reclaim_deleted_files_before_the_walks() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        lent: &[(0, At::E), (1, At::X)],
+        deleted: [true, true],
+        opens: true,
+        unlinks: 2,
+        keeps_most: 2,
+        restarts: 1,
+        walks: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[KEPT_RECLAIMED, WALKED]);
+}
+
+/// Two holders with a file open at the server, its name known, and indexes
+/// that are walked late or given up.
+#[test]
+fn two_reclaim_with_indexes_late_or_given_up() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        lent: &[(0, At::E), (1, At::X)],
+        deleted: [true, false],
+        opens: true,
+        unlinks: 1,
+        keeps_most: 2,
+        restarts: 1,
+        walks: true,
+        spoils: 2,
+        expires: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SPOILED, CIRCLE]);
 }

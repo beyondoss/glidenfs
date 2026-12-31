@@ -288,6 +288,9 @@ pub enum Event {
         /// The owner has locks or other state that was revoked and that it
         /// has not freed yet: it must hear of that before it answers alone.
         revoked: bool,
+        /// State still waits for a reclaim. A server with no table of its own
+        /// does not know of the restart otherwise.
+        grace: bool,
         /// A move or remove ended since `chain` and `held` were read: they
         /// may be where nothing is any more.
         stale: bool,
@@ -802,8 +805,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     }
     let result = match event {
         Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
-        Event::Grant { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free } => {
-            let ask = Ask { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free };
+        Event::Grant { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free, grace } => {
+            let ask = Ask { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free, grace };
             let ghost asked = ask;
             let made = grant(s, ask, now);
             proof {
