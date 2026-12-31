@@ -91,9 +91,12 @@ echo 'PASS for the tested NFSv4.1 profiles only. See individual results for diff
 '''
 
 [tasks.demo]
-description = "Share a temporary volume between two Linux NFS clients in a disposable VM"
+description = "Show local file operations and handoff to Linux NFS in a disposable VM"
 run = """
 set -eu
+# Building examples alongside the server enables its fixture dev-dependency.
 cargo build --locked --release -p glidenfs
-bash verify/linux/demo.sh "${CARGO_TARGET_DIR:-target}/release/glidenfs"
+cargo build --locked --release -p glidenfs-client --example br_mount
+bin="${CARGO_TARGET_DIR:-target}/release"
+bash verify/linux/demo.sh "$bin/glidenfs" "$bin/examples/br_mount"
 """

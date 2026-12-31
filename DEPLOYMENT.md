@@ -11,21 +11,21 @@ For a disposable example, use the [demo](README.md#quickstart).
 
 The [quickstart](README.md#quickstart) uses Mise, Rust 1.92.0 and the native
 build tools (a C compiler, CMake and Make). Run it unprivileged with access
-to `/dev/kvm`, 512 MiB for the guest, a readable `/boot/vmlinuz-$(uname -r)`
-and matching modules including ext4, NFSv4, veth and virtio.
+to `/dev/kvm`, 1 GiB for the guest, a readable `/boot/vmlinuz-$(uname -r)`
+and matching modules including FUSE, ext4, NFSv4, veth and virtio.
 
 On Debian 13 the guest builder uses `qemu-system-x86`, `busybox`, `cpio`,
 `kmod`, `e2fsprogs`, `iproute2`, `nfs-common`, `mount`, `util-linux` (2.39+)
 and the decompressor for your kernel modules. The VM runs the release server
 with two client namespaces and no external network. Its [launcher](verify/linux/demo.sh)
-removes the temporary disk on exit.
+removes the temporary 2 GiB sparse disk image on exit.
 
 ## Install
 
 Linux only. Starting the server needs util-linux 2.39 or later.
 
 ```sh
-cargo build --locked --release -p glidenfs
+cargo build --locked --release -p glidenfs -p glidenfs-client
 ```
 
 ## Create a volume
@@ -57,20 +57,59 @@ Copy `glidenfs` from `target/release` to `/usr/local/bin`. Start the server, the
 ```sh
 sudo systemd-run --unit=gnfs -p TimeoutStopSec=90 \
   -p MemoryHigh=75% -p MemoryMax=85% /usr/local/bin/glidenfs \
-  --control /run/glidenfs.sock --ids 268435456 --recovery --attested
+  --control /run/glidenfs.sock --ids 268435456 --recovery --attested --owners
 sudo glidenfs add --control /run/glidenfs.sock --ids 268435456 SERVER_IP 2049 /srv/volumes/a CLIENT_IP
 ```
 
-## Mount from Linux
+The `--owners` flag enables [directory ownership](ARCHITECTURE.md#ownership).
+The server can also serve ordinary NFS mounts on the same volume.
 
-On each permitted client, choose an empty mount point and run
+## Mount with the GlideNFS client
+
+Install `target/release/glidenfs-client` in the sandbox. One process handles
+all mounts. The client uses `/dev/fuse` and needs a private directory on
+local disk for each mount's identity and change log. Keep that directory
+across restarts.
+
+The [client binary](crates/client/src/bin/glidenfs-client.rs) reads the
+generation counter from `/dev/vmclock0` to detect restored or copied VMs.
+Without a readable counter it uses NFS without taking directory ownership.
+Exports configured with `squash` or `identity=` also use ordinary NFS.
+
+Start the service as root inside the sandbox. It runs in the foreground.
+
+```sh
+install -d -m 0700 /var/lib/glidenfs/workspace
+mkdir -p /workspace
+glidenfs-client serve /run/glidenfs-client.sock
+```
+
+From a second root shell in the same sandbox, replace `SERVER_IP` with the server's
+IPv4 address. Use an empty mount point.
+
+```sh
+glidenfs-client add /run/glidenfs-client.sock /workspace SERVER_IP:2049 v000 /var/lib/glidenfs/workspace
+```
+
+Applications can now use `/workspace`. To unmount it, run
+`glidenfs-client remove /run/glidenfs-client.sock /workspace`.
+For automatic recovery across client process restarts, configure the
+[service manager's descriptor store](ARCHITECTURE.md#the-clients-mount).
+
+## Mount with the Linux NFS client
+
+A machine using the kernel NFS client can share the same workspace.
+Choose an empty mount point and run
 
 ```sh
 sudo mount -t nfs4 -o vers=4.1,port=2049,proto=tcp,sec=sys,hard SERVER_IP:/v000 /mnt
 ```
 
+## Server upgrades
+
 For planned upgrades, use the [systemd service](deploy/glidenfs.service)
-in place of the transient unit above. Install the new binary and run
+in place of the transient unit above. Include `--owners` in `GNFS_ARGS`
+when using directory ownership. Install the new binary and run
 `sudo systemctl reload glidenfs` for a [live handover](ARCHITECTURE.md#handing-over-to-a-new-server).
 After a cold restart, add each volume again.
 

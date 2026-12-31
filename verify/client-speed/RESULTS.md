@@ -16,7 +16,7 @@ for the separate performance qualification plan.
 Elapsed seconds, lower is better. Each cell is **one command invocation**.
 The timer stops when the command returns, before the harness requests a sync.
 
-| Workload | Local ext4 | GlideNFS + ownership | GlideNFS + Linux client | Linux nfsd | AWS EFS |
+| Workload | Local ext4 | GlideNFS client | Linux client on GlideNFS | Linux nfsd | AWS EFS |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Git clone | 0.556 | 0.937 | 1.342 | 1.459 | 6.348 |
 | Git status, warm | 0.005 | 0.040 | 0.077 | 0.052 | 0.609 |
@@ -31,20 +31,34 @@ checked out Express v5.1.0 before running `git status --porcelain` and
 Both package caches were on the guest's local disk. The archive contained
 15,611 regular files.
 
-The ownership client saved time on installs and extraction. A cold Git
+The GlideNFS client saved time on installs and extraction. A cold Git
 status was faster with the stock client. Even with ownership, extracting
 the archive took over 17 times as long as local ext4.
+
+### What crossed the network
+
+During the Express `npm ci` run, the Linux client sent 7,179 `LOOKUP`
+requests and 6,725 `GETATTR` requests to the GlideNFS server. The GlideNFS
+client handled directory lookups locally. Its traffic consisted of 17,785
+`APPLY` calls to send changes, 29 `READ` calls and four `SYNC` calls.
+It sent zero `LOOKUP` or `GETATTR` requests.
+
+The [packet counter](wire.py) classifies each NFS compound request by
+the first operation after session and filehandle setup. It counts calls
+to the ownership protocol by procedure. Neither capture reported gaps or
+dropped packets. These counts describe network requests during the test,
+including the final sync. A single request can contain several operations.
 
 ### Including the final sync
 
 Elapsed seconds from command start through the subsequent sync, for the
-same invocations. The ownership client can acknowledge a change from its
+same invocations. The GlideNFS client can acknowledge a change from its
 guest log before the server has it. The harness ran `sync` on that mount's
 root directory and `sync -f` on the other filesystems. These calls wait
 for different storage guarantees. A successful GlideNFS `fsync` in this
 test reached one server disk. EFS used regional storage.
 
-| Workload | Local ext4 | GlideNFS + ownership | GlideNFS + Linux client | Linux nfsd | AWS EFS |
+| Workload | Local ext4 | GlideNFS client | Linux client on GlideNFS | Linux nfsd | AWS EFS |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Git clone | 0.562 | 0.941 | 1.343 | 1.460 | 6.351 |
 | `npm ci` | 2.013 | 2.753 | 6.288 | 6.166 | 29.574 |
@@ -60,7 +74,7 @@ used 20 fresh directories. The [driver](hand.py) reports the 11th fastest
 time out of 20 (upper median), in milliseconds. The stock client used
 `nosharecache` for the second mount.
 
-| Second mount, immediate access | GlideNFS + ownership | GlideNFS + Linux client | Linux nfsd | AWS EFS |
+| Second mount, immediate access | GlideNFS client | Linux client on GlideNFS | Linux nfsd | AWS EFS |
 | --- | ---: | ---: | ---: | ---: |
 | Read the new file | 507.08 | 1.12 | 1.10 | 8.64 |
 | Create another file | 508.23 | 2.23 | 1.69 | 13.86 |
@@ -77,7 +91,7 @@ It used an r8id.2xlarge client host and an m8id.2xlarge server in
 `us-west-2b`. The same 20-directory method timed only the second mount's
 operation. The 1.2-second pause preceded the timer.
 
-| Ownership client, upper median in ms | Immediate | After 1.2 s idle |
+| GlideNFS client, upper median in ms | Immediate | After 1.2 s idle |
 | --- | ---: | ---: |
 | Read the new file | 506.47 | 7.58 |
 | Create another file | 507.74 | 8.58 |
@@ -85,10 +99,10 @@ operation. The 1.2-second pause preceded the timer.
 ## Sequential I/O
 
 Elapsed seconds for 1 GiB. Writes include `fsync`. The guest read the
-file after dropping caches, then immediately read it again. Ownership
+file after dropping caches, then immediately read it again. The GlideNFS client
 and EFS columns show medians of three trials. Other columns show one trial.
 
-| Operation | Local ext4 | GlideNFS + ownership | GlideNFS + Linux client | Linux nfsd | AWS EFS |
+| Operation | Local ext4 | GlideNFS client | Linux client on GlideNFS | Linux nfsd | AWS EFS |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Write and sync | 1.392 | 1.663 | 1.579 | 1.520 | 2.267 |
 | Cold read | 0.351 | 0.973 | 0.946 | 1.155 | 6.338 |
@@ -100,7 +114,7 @@ Operations per second for 4,000 empty files, split across the indicated
 number of processes. The [metadata test](meta.py) timed creation, lookup
 and removal separately. Higher is better.
 
-| Operation | Local ext4 | GlideNFS + ownership | GlideNFS + Linux client | Linux nfsd | AWS EFS |
+| Operation | Local ext4 | GlideNFS client | Linux client on GlideNFS | Linux nfsd | AWS EFS |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Create, 1 process | 106,045 | 4,600 | 1,223 | 1,488 | 155 |
 | Stat, 1 process | 328,677 | 27,554 | 4,784 | 6,319 | 398 |
@@ -113,7 +127,7 @@ and removal separately. Higher is better.
 All writers ran in one guest. [Do not share a live SQLite database across
 machines](../owners/real/RESULTS.md#do-not-do-these).
 
-| Commits per second | Local ext4 | GlideNFS + ownership | GlideNFS + Linux client | Linux nfsd | AWS EFS |
+| Commits per second | Local ext4 | GlideNFS client | Linux client on GlideNFS | Linux nfsd | AWS EFS |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1 writer | 4,472 | 352 | 188 | 710 | 17 |
 | 16 writers | 4,564 | 257 | 121 | 385 | 6 |
@@ -126,10 +140,10 @@ machines](../owners/real/RESULTS.md#do-not-do-these).
   Purpose performance and Elastic throughput.
 - **Order.** The guest booted fresh for each column, in table order.
   The two GlideNFS columns used the same server build. One used the
-  experimental client with a directory grant and the other used Linux
+  GlideNFS client with a directory grant and the other used Linux
   NFSv4.1. Linux nfsd used a synchronous export.
 - **Cold reads.** The harness dropped guest and server page caches and
-  remounted the network filesystems, including the ownership client.
+  remounted the network filesystems, including the GlideNFS client.
   It could not clear EFS's internal caches.
 - **Coverage.** The EFS run completed on retry with a longer timeout and
   parallel file verification outside the timed commands. The second

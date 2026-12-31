@@ -8,7 +8,7 @@ workloads, directory handoff, sequential I/O, small files and SQLite.
 | ID | Client and storage |
 | --- | --- |
 | A | Local ext4 in the guest |
-| B | [Experimental client](../../crates/client/examples/br_mount.rs) with directory ownership on GlideNFS |
+| B | [GlideNFS client](../../crates/client) with directory ownership, mounted by [br_mount](../../crates/client/examples/br_mount.rs) |
 | C | Linux NFS client on GlideNFS |
 | D | Linux NFS client on Linux nfsd with delegations |
 | E | Linux NFS client on AWS EFS |

@@ -14,7 +14,7 @@ fi
 /bin/busybox --install -s /bin
 mount -t devtmpfs devtmpfs /dev
 exec </dev/null >/dev/ttyS0 2>&1
-trap 'echo "Demo failed"; poweroff -f' EXIT
+trap 'cat /run/*.log 2>/dev/null || true; echo "Demo failed"; poweroff -f' EXIT
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 while read -r module; do insmod "$module"; done </modules
@@ -40,26 +40,50 @@ for n in 2 3; do
     ip -n "client$n" addr add "10.0.0.$n/24" dev eth0
 done
 set -- --control /run/demo.sock --ids 268435456
-glidenfs "$@" --recovery --attested >/run/status &
+glidenfs "$@" --recovery --attested --owners >/run/status 2>/run/server.log &
 server=$!
 until grep -qs '^READY$' /run/status; do kill -0 "$server"; sleep 0.1; done
 glidenfs add "$@" 10.0.0.1 2049 /volume 10.0.0.2,10.0.0.3
-client_mount() {
-    # Give each kernel client a distinct NFSv4 identity.
-    nsenter --net="/run/netns/client$1" unshare --uts sh -ec '
-        hostname "client$1"
-        exec mount.nfs 10.0.0.1:/v000 "$2" -o vers=4.1,proto=tcp,hard,sec=sys
-    ' sh "$1" "$2"
-}
-client_mount 2 /a
-client_mount 3 /b
-echo 'Hello from A' >/a/message
-test "$(cat /b/message)" = 'Hello from A'
-echo "Client B read: $(cat /b/message)"
-echo 'Hello from B' >/b/reply
-test "$(cat /a/reply)" = 'Hello from B'
-echo "Client A read: $(cat /a/reply)"
+
+# This VM is never snapshotted. Use the same client entry point as the
+# benchmarks so the guest needs no VMClock device.
+mkdir /ring
+nsenter --net=/run/netns/client2 br_mount /a /ring 10.0.0.1:2049 v000 2>/run/client.log &
+client=$!
+until grep -q ' /a fuse' /proc/mounts; do kill -0 "$client"; sleep 0.1; done
+mkdir /a/build
+for attempt in $(seq 1 100); do
+    touch /a/build/seed
+    if grep -qE 'lent: grant [0-9]+$' /run/client.log; then break; fi
+    test "$attempt" -lt 100
+    sleep 0.1
+done
+echo "GlideNFS client acquired the directory."
+
+# Wait for every server thread to stop before exercising the directory.
+kill -STOP "$server"
+for status in /proc/"$server"/task/*/status; do
+    until grep -q '^State:[[:space:]]*T' "$status"; do
+        kill -0 "$server"
+        sleep 0.01
+    done
+done
+echo 'build complete' >/a/build/result.tmp
+mv /a/build/result.tmp /a/build/result
+test "$(cat /a/build/result)" = 'build complete'
+echo 'Created, renamed and read a file locally with the server paused.'
+kill -CONT "$server"
+
+# A stock NFS mount must see the result and trigger a recall.
+nsenter --net=/run/netns/client3 mount.nfs 10.0.0.1:/v000 /b -o vers=4.1,proto=tcp,hard,sec=sys
+test "$(cat /b/build/result)" = 'build complete'
+grep -q 'cause=server_recall' /run/client.log
+echo "Linux NFS client read: $(cat /b/build/result)"
+echo 'tests passed' >/b/build/reply
+test "$(cat /a/build/reply)" = 'tests passed'
+echo "GlideNFS client read: $(cat /a/build/reply)"
 umount /a
+wait "$client"
 umount /b
 kill "$server"
 wait "$server"

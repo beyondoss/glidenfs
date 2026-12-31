@@ -1,26 +1,25 @@
 # GlideNFS
 
-**Share a workspace across sandboxes. Let each AI agent work locally.**
+**Work locally on a shared filesystem.**
 
-GlideNFS is a multi-tenant NFSv4.1 server written in Rust. Mount the same
-volume in several sandboxes with the standard Linux NFS client. The files
-stay on the server when the sandboxes shut down.
+Give AI agents one persistent workspace across sandboxes. Build in one,
+test in another, or [fork the workspace with GlideFS](#fork-a-workspace)
+to try a change in isolation.
 
-An [experimental client](#how-directory-ownership-works) lets an agent
-look up names, create files and record writes locally while it has a
-directory to itself. When another sandbox needs that directory, GlideNFS
-coordinates the handoff. For independent copies, [fork the workspace](#fork-a-workspace)
-with GlideFS.
+The GlideNFS client handles file operations locally in directories that
+only one sandbox is using. It streams changes to the server and hands each
+directory back when another agent needs it.
 
-[Run the demo](#quickstart) · [Deploy on Linux](DEPLOYMENT.md) · [Status and limits](#status-and-limits) · [Architecture](ARCHITECTURE.md)
+In [one AWS benchmark](verify/client-speed/RESULTS.md#what-crossed-the-network),
+`npm ci` for Express sent **7,179 lookup requests** with the Linux NFS client
+and **zero** with the GlideNFS client. The install took **2.73 seconds** on
+GlideNFS, **1.91 seconds** on local ext4 and **29.57 seconds** on Amazon EFS.
 
-## How close to local disk?
+[Try it locally](#quickstart) · [Deploy](DEPLOYMENT.md) · [Benchmarks](verify/client-speed/RESULTS.md) · [Architecture](ARCHITECTURE.md) · [Status](#status-and-limits)
 
-In an AWS trial, installing dependencies for Express took **2.73 s**
-with directory ownership, down from **6.28 s** with the stock Linux client
-on GlideNFS. Local ext4 took **1.91 s**.
+## Developer workloads
 
-| Workload | Local ext4 | GlideNFS + ownership | GlideNFS + Linux client | Linux nfsd | AWS EFS |
+| Workload | Local ext4 | GlideNFS client | Linux client on GlideNFS | Linux nfsd | AWS EFS |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Git clone | 0.56 s | 0.94 s | 1.34 s | 1.46 s | 6.35 s |
 | Git status, warm | 5 ms | 40 ms | 77 ms | 52 ms | 609 ms |
@@ -28,36 +27,50 @@ on GlideNFS. Local ext4 took **1.91 s**.
 | `npm ci` | 1.91 s | 2.73 s | 6.28 s | 6.16 s | 29.57 s |
 | Cargo build | 6.40 s | 8.47 s | 9.41 s | 9.22 s | 29.08 s |
 
-We ran each configuration once at [`0bc987cc`](https://github.com/beyondoss/glidenfs/commit/0bc987ccebc2ee4d7b23694781aca64fd965cab8),
-before the switch to a single server process. Both hosts were in one AWS
-availability zone. Git cloned from a local repository. npm and Cargo used
-cached dependencies. Times end when the command exits. Durability guarantees
-differ across systems. GlideNFS used local NVMe storage without GlideFS.
+We ran each command once per configuration on [`0bc987cc`](https://github.com/beyondoss/glidenfs/commit/0bc987ccebc2ee4d7b23694781aca64fd965cab8).
+Both hosts were in the same AWS availability zone. Git cloned from a local
+repository. npm and Cargo used cached dependencies. The timings measure
+command completion. Durability guarantees differ across systems.
+GlideNFS used local NVMe storage without GlideFS.
 
-**Handing off a directory takes time.** Reading a newly written file immediately
-from a second mount in the same guest took **507 ms** with ownership and
-**1.12 ms** with the stock client on GlideNFS (upper median of 20 reads).
-For frequent back-and-forth access to the same files, start with the stock
-client.
+[See the test setup, timings through sync, and results for small files, large files and SQLite.](verify/client-speed/RESULTS.md)
 
-[Measurements and methodology](verify/client-speed/RESULTS.md) · [Application compatibility](verify/owners/real/RESULTS.md)
+## How agents share a workspace
 
-## How directory ownership works
+GlideNFS pairs a filesystem client inside each sandbox with a multi-tenant
+NFSv4.1 server. Both are written in Rust. Programs use ordinary files and
+directories. You can also mount the same volume with the standard Linux
+NFS client.
 
-Suppose two agents share a repository. One installs packages in
-`frontend/` while the other builds in `backend/`. The server can lend
-each directory to the agent using it. The client answers many requests
-locally, logs changes on the guest and sends them to the server in the
-background. An `fsync` waits for the server's disk.
+**Work in parallel.** One agent installs packages in `frontend/` while
+another compiles code in `backend/`. The server can grant each sandbox
+[ownership of its directory](ARCHITECTURE.md#ownership). The client
+handles lookups, creates, renames, reads and writes locally. It logs
+changes on the guest and sends them to the server in the background. An `fsync` waits for the server's disk.
 
-When a request from another client conflicts, the server recalls the
-directory. The holder must send pending changes and let cached names and
-attributes expire. In a [later test](verify/client-speed/RESULTS.md#directory-handoff),
-the same read took **506 ms** immediately after a write and **7.58 ms**
-when the first mount had already been idle for 1.2 seconds.
+**Share the result.** When a second agent opens a file in a directory
+the first owns, the server recalls the directory. The first client sends
+pending changes and lets cached names and attributes expire. Both agents
+keep using the same paths throughout.
 
-[Directory ownership](ARCHITECTURE.md#ownership) requires `--owners` and
-the optional `glidenfs-client`. No launcher in this repository starts it yet.
+**Keep mounts alive across upgrades.** One client process serves all
+the mounts in a sandbox. With the [service manager holding the mount
+descriptors](ARCHITECTURE.md#the-clients-mount), a replacement process
+can pick up open files, locks and pending requests after an upgrade or
+a crash.
+
+### What a handoff costs
+
+In the AWS comparison, reading a file through a second mount in the same
+guest immediately after a write took **507 ms** with the GlideNFS client
+and **1.12 ms** with the Linux client on GlideNFS. Frequent handoffs are
+where the stock client has an advantage.
+
+The GlideNFS client now counts the cache expiry interval from the last
+time it handed a name or attribute to the kernel. In a [separate test](verify/client-speed/RESULTS.md#directory-handoff),
+the read took **506 ms** immediately after a write and **7.58 ms** when
+the first mount had already been idle for 1.2 seconds. Each figure is the
+upper median of 20 reads.
 
 ## Fork a workspace
 
@@ -103,13 +116,13 @@ excludes ext4 mounts, kernel objects, loop devices and underlying storage.
 
 ## Quickstart
 
-Try shared access with two stock Linux NFS clients in one disposable VM.
-Each client runs in a separate network namespace and writes a file for the
-other to read. The demo uses a temporary ext4 image, leaves the host's mounts
-and network alone, and runs without GlideFS or directory ownership.
+**Try a local write while the server is paused.** The demo gives the GlideNFS client
+a directory, pauses the server and checks that the client can create,
+rename and read a file. It then resumes the server and verifies that a
+second client can read the result and write back over standard Linux NFS.
 
-Run as an ordinary user on x86-64 Linux with KVM access, a readable running
-kernel and matching modules. See [demo prerequisites](DEPLOYMENT.md#demo-prerequisites).
+Run as an ordinary user on x86-64 Linux with KVM access. See the
+[demo prerequisites](DEPLOYMENT.md#demo-prerequisites).
 
 ```sh
 git clone https://github.com/beyondoss/glidenfs
@@ -117,15 +130,20 @@ cd glidenfs
 mise run demo
 ```
 
-Look for these lines before the VM shuts down.
+Look for these lines in the output.
 
 ```text
-Client B read: Hello from A
-Client A read: Hello from B
+GlideNFS client acquired the directory.
+Created, renamed and read a file locally with the server paused.
+Linux NFS client read: build complete
+GlideNFS client read: tests passed
 Shared volume verified.
 ```
 
-For separate machines, follow the [deployment guide](DEPLOYMENT.md).
+Both clients run in one disposable VM with separate network namespaces.
+The demo uses the [benchmark entry point](crates/client/examples/br_mount.rs)
+for a guest that is never snapshotted. For separate sandboxes, follow the
+[GlideNFS client setup](DEPLOYMENT.md#mount-with-the-glidenfs-client).
 
 ## Status and limits
 
