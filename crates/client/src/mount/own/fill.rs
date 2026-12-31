@@ -15,7 +15,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     GrantId, Node, NodeId, asks,
-    holder::{Event, Saved, changing, may_ask},
+    holder::{Event, Held, Saved, changing, may_ask},
     is_covered,
 };
 use glidenfs_wire::{attr::FileType, status::ACCESS};
@@ -196,6 +196,53 @@ impl Mount {
     fn changing(&self, node: NodeId) -> bool {
         let state = self.owner.state();
         changing(state.owned.holder(), &rule::chain(&state, node))
+    }
+
+    /// List every folder from the lent one down to `node` under `grant`, so
+    /// that the names it is claimed by are the server's. A name learnt before
+    /// this grant may have been moved away while the folder was not ours: the
+    /// server refuses a change claimed by it, which ends the log. False: the
+    /// server has to answer.
+    pub(super) fn vouch(
+        &self,
+        asked: &Asked<'_, '_>,
+        node: NodeId,
+        grant: GrantId,
+    ) -> Result<bool, Step> {
+        let claimed = |mount: &Self| {
+            let state = mount.owner.state();
+            let names = mount.object_named(&state, node).names;
+            let grants = &state.owned.holder().grants;
+            // By the grant asked about, which may be going back; another
+            // name may be under another.
+            let folders = names
+                .iter()
+                .filter_map(|chain| {
+                    let covers = |g: &&Held| is_covered(&g.node, chain);
+                    let this = grants.iter().find(|g| g.number == grant && covers(g));
+                    let other = || grants.iter().find(|g| g.recalled.is_none() && covers(g));
+                    let under = this.or_else(other)?;
+                    let top = under.node.len().checked_sub(1)?;
+                    let folders = chain.get(top..chain.len().saturating_sub(1))?;
+                    Some((under.number, folders.to_vec()))
+                })
+                .collect::<Vec<_>>();
+            (names, folders)
+        };
+        let (names, folders) = claimed(self);
+        // Top down: each listing says whether the next is still there.
+        for (under, folders) in folders {
+            for folder in folders {
+                if !self.fill(asked, folder, under)? {
+                    return Ok(false);
+                }
+            }
+        }
+        // Moved: looked at again by what the listings said.
+        if claimed(self).0 != names {
+            return Err(self.ask_again(asked.unique));
+        }
+        Ok(true)
     }
 
     /// The attributes of `node`, held under `grant`, are the server's and ours.
