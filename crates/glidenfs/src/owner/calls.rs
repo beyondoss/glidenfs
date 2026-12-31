@@ -7,6 +7,7 @@ use super::{
 };
 use crate::sync::Held;
 use crate::{
+    core::ObjectId,
     export::Export,
     report::report,
     status::{ACCESS, BAD_SESSION, DELAY, INVAL, IO, SERVERFAULT, STALE, STALE_CLIENT},
@@ -67,6 +68,8 @@ pub(super) enum Greeting {
         status: Status,
     },
 }
+
+type Sample = (Vec<(ObjectId, Node)>, bool);
 
 /// An attested peer is the only kind of client that can be an owner.
 pub(super) fn attested(principal: &glidenfs_kernels::admission::Principal) -> Result<Principal> {
@@ -244,6 +247,38 @@ impl Ownership {
         Ok(made)
     }
 
+    /// What other clients than `client` use and where, and whether State
+    /// waits for reclaims, for a watcher; nothing while nobody watches.
+    fn sample(&self, export: &Export, client: ClientId) -> Result<Option<Sample>> {
+        if !crate::watch::watched() {
+            return Ok(None);
+        }
+        let used = export.core.held_by_others(client)?;
+        let chains = export.volume.chains_of(&export.core, self, &used);
+        let used = used.into_iter().zip(chains).collect();
+        Ok(Some((used, export.core.in_grace())))
+    }
+
+    /// What the watcher is to hold the GRANT just decided to: what was so both
+    /// before it was asked and after.
+    fn tell_sample(&self, export: &Export, caller: &Caller, before: Option<Sample>) -> Result<()> {
+        let Some((used, waited)) = before else {
+            return Ok(());
+        };
+        let still = export.core.held_by_others(caller.client)?;
+        let used: Vec<Node> = used
+            .into_iter()
+            .filter(|(id, _)| still.contains(id))
+            .map(|(_, chain)| chain)
+            .collect();
+        crate::watch::tell(&crate::watch::Fact::Granted {
+            owner: caller.owner.0,
+            used: &used,
+            reclaiming: waited && export.core.in_grace(),
+        });
+        Ok(())
+    }
+
     /// Every node a request has its hands on that bars `asker`: one noted
     /// where its file no longer is may have it in the folder asked for.
     fn busy(&self, table: &super::Table, asker: ClientId) -> Result<Vec<Node>> {
@@ -276,6 +311,7 @@ impl Ownership {
             return Ok(None);
         }
         self.end_grace(&export.core)?;
+        let before = self.sample(export, caller.client)?;
         let moved = lock(&self.table)?.moved;
         let chain = export.volume.folder_chain(&export.core, args.handle.0)?;
         let held = export.core.held_by_others(caller.client)?;
@@ -324,6 +360,7 @@ impl Ownership {
             (out.reply, Self::effects(&mut table, &out.proceed, false))
         };
         self.apply(&export.core, effects)?;
+        self.tell_sample(export, &caller, before)?;
         // Before the holder hears of it, so that a small folder is indexed
         // before anything is asked of it.
         if let Reply::Granted { number, .. } = reply {

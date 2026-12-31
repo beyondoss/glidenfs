@@ -23,6 +23,7 @@ use glidenfs_kernels::ownership::{
 use glidenfs_kernels::reopen::{Refused, refused_at};
 use glidenfs_kernels::status::NO_GRACE;
 
+use crate::rules;
 use crate::world::{
     Action, At, BORDER, Change, Claim, Cross, Flight, Item, Keep, Msg, OTHER, PLAIN, Paused,
     Scenario, TICK, Use, World, class_of, id_of, oid, touch_of,
@@ -2678,6 +2679,15 @@ impl World {
                 inodes: s.room * SHARE.inodes,
             },
         };
+        if let server::Event::Grant {
+            busy, held, moving, ..
+        } = &event
+        {
+            let running: Vec<_> = (moving.iter().cloned().map(|node| (node, true))).collect();
+            let said =
+                rules::grant_lists(busy, held, moving, self.grace, &running, held, self.grace);
+            self.broken = self.broken.or(said);
+        }
         // An export that lends nothing answers before the table is asked.
         if !self.lends {
             return;

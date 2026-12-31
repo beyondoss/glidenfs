@@ -326,6 +326,10 @@ impl Ownership {
         mut placed: Placed,
     ) -> std::result::Result<Option<ObjectId>, Stopped> {
         let mut wrote = None;
+        crate::watch::tell(&crate::watch::Fact::Ran {
+            owner: lent.owner,
+            seq: lent.at,
+        });
         match change {
             // Held before the write, so that its write-out can fail.
             wire::Change::Write { data, .. } => {

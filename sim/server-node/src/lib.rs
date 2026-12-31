@@ -23,3 +23,13 @@ pub unsafe extern "C" fn sim_server_run(args: *const c_char, len: usize, stop: *
         }
     }
 }
+
+/// Have `watch` hear what this copy's lending table does.
+///
+/// # Safety
+/// `watch` is of the same build as this library.
+#[unsafe(no_mangle)]
+#[allow(improper_ctypes_definitions, reason = "both ends are one build")]
+pub unsafe extern "C" fn sim_server_watch(watch: glidenfs::watch::Watch) {
+    glidenfs::watch::watch(watch);
+}

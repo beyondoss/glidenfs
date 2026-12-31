@@ -71,6 +71,12 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Order of reclaims, and going on after a broken one | establish.rs `establish_once` | the list `half` | other: a loop over the saved opens; a broken one is begun again from the first, as a restart makes `half` whole again |
 | Whether a new session reclaims at all | establish.rs `establish_once` | a server restart owes all | no: which session record the client holds, nothing of who holds what |
 
+## The steps real runs take
+
+The simulator's mount stories hold them to this model (`sim/world/src/replay.rs`).
+`rules.rs` here has what the model asks of its own steps too; the rest of what
+the replay asks is true of the model by how its world is built.
+
 ## Model transitions with no production line of their own
 
 `Copy`, `Die`, `Crash`, `Reboot`, `Forget`, `Drift`, `NoWord`, `ADay`, `Vanish`,

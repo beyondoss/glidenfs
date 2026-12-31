@@ -261,7 +261,34 @@ impl Ownership {
             return Ok(());
         };
         let walked = self.walk_read(export, &mut step);
-        self.walk_end(&step, walked)
+        self.walk_end(&step, walked)?;
+        self.tell_whole(export, &step.grant)
+    }
+
+    /// If `grant`'s index is whole and somebody watches: what it lists, against
+    /// what a walk of the folder finds now.
+    fn tell_whole(&self, export: &Export, grant: &Grant) -> Result<()> {
+        if !crate::watch::watched() {
+            return Ok(());
+        }
+        let listed: Vec<u64> = match lock(&self.table)?.indexes.grants.get(&grant.number.0) {
+            Some(index) if index.state == Walk::Complete => index.inodes.iter().copied().collect(),
+            _ => return Ok(()),
+        };
+        let folder = export.volume.folder_at(&export.core, &grant.node)?;
+        let (mut todo, mut found) = (vec![folder], Vec::new());
+        let limits = (usize::MAX, MOST);
+        if export
+            .volume
+            .inodes_in(&export.core, &mut todo, limits, &mut found)?
+        {
+            crate::watch::tell(&crate::watch::Fact::Indexed {
+                node: &grant.node,
+                listed: &listed,
+                found: &found,
+            });
+        }
+        Ok(())
     }
 
     /// Take out the next step of the walk of `only`, or of any grant.

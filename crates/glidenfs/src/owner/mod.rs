@@ -256,6 +256,7 @@ impl Ownership {
         let mut store = store::Store::new(directory);
         store.provision()?;
         let (server, watched) = store.load(lease, lends)?;
+        crate::watch::tell(&crate::watch::Fact::Loaded { table: &server });
         // A stop between a log's end and its mark's removal left the file.
         for owner in store.marked_owners()? {
             if !server.logs.iter().any(|log| log.owner == owner) {

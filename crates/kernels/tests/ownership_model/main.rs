@@ -38,6 +38,7 @@ use std::{
     time::Duration,
 };
 
+mod rules;
 mod scenarios;
 mod transitions;
 mod world;
@@ -634,8 +635,11 @@ fn lapsed(w: &World) -> BTreeSet<u64> {
 fn held_back(w: &World, msg: &Msg) -> bool {
     // An owner given up asks without the gate (`Purpose::GivenUp`).
     matches!(msg, Msg::Release { owner, .. } | Msg::Ask { owner, .. }
-        if w.owner(World::holder_of(*owner)) == *owner
-            && !w.holders[World::holder_of(*owner)].half.is_empty())
+    if !rules::may_send(
+        w.holders[World::holder_of(*owner)].half.is_empty(),
+        w.owner(World::holder_of(*owner)) != *owner,
+        None,
+    ))
 }
 
 /// Whether the holder's link asks for folders.
