@@ -54,6 +54,7 @@ pub use store::{
 pub use waiter::Waiter;
 
 use crate::{log, sync::lock};
+use glidenfs_kernels::ownership::holder::connect_reclaims;
 use glidenfs_wire::xdr::{Malformed, Status};
 use std::{
     sync::{
@@ -212,6 +213,9 @@ pub(crate) fn counted(count: &AtomicU64) -> u64 {
     count.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
+/// A folder's handle and a name in it, of the file `handle` names.
+pub type Names = dyn Fn(&[u8]) -> Option<(Vec<u8>, Vec<u8>)> + Send + Sync;
+
 /// A client of one export.
 pub struct Client {
     channel: conn::Channel,
@@ -219,6 +223,9 @@ pub struct Client {
     /// Says calls wait: the platform resumed this machine, and nobody has
     /// said yet whether it is a copy.
     unworded: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// A folder and a name of the file a handle names, where the mount knows
+    /// one.
+    names: OnceLock<Box<Names>>,
     verifier: u64,
     /// Sessions of the machine this one is a copy of: nothing is sent on them.
     disowned: Mutex<Vec<SessionId>>,
@@ -258,6 +265,7 @@ impl Client {
             channel: conn::Channel::new(config.route, config.patience),
             owner: Mutex::new(config.owner),
             unworded: OnceLock::new(),
+            names: OnceLock::new(),
             disowned: Mutex::default(),
             stopping: AtomicBool::new(false),
             verifier: config.verifier,
@@ -274,7 +282,7 @@ impl Client {
         };
         // Before anything takes a slot.
         client.set_aside(&config.unanswered)?;
-        if held.is_none() {
+        if connect_reclaims(held.is_some()) {
             let mut session = lock(&client.session);
             client.establish(&mut session)?;
         }

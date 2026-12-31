@@ -6,7 +6,7 @@ use crate::{
     KEPT, LAPSED, LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST,
     MADE_UNDER, OPEN, PAST, RACED, REBOOTED, RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE,
     REOPENED, REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN,
-    RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TAKEN_HALF, TWO, VANISHED, check, check_but,
+    RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TAKEN_HALF, TWO, VANISHED, check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -1304,9 +1304,9 @@ fn two_reclaim_after_a_restart() {
     check(scenario, &[TWO]);
 }
 
-/// Known: the same with both folders too large to index. A restarted server
-/// places no open file, hard linked or not, so each reclaim waits for the
-/// other's grant, whose link gives nothing back until its own is reclaimed.
+/// The same with both folders too large to index. A restarted server places no
+/// open file until it is looked up, so without that each reclaim would wait for
+/// the other's grant, whose link gives nothing back until its own is reclaimed.
 #[test]
 fn two_reclaim_in_folders_too_large_to_index() {
     let scenario = Scenario {
@@ -1321,7 +1321,7 @@ fn two_reclaim_in_folders_too_large_to_index() {
         eager: true,
         ..NOTHING
     };
-    check_but(scenario, &[], &["every waiter is served"]);
+    check(scenario, &[SERVED]);
 }
 
 /// A holder with two grants to give back, lent after the other holder's one,

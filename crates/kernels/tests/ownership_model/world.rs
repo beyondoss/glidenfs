@@ -556,6 +556,8 @@ pub struct Side {
     /// The restarted server does not yet have the opens and locks its NFS
     /// client had there: no other call of it goes until they are reclaimed.
     pub half: bool,
+    /// The file it reclaims was looked up by a name first.
+    pub looked: bool,
     /// The grant whose ADOPT this connection was last refused.
     pub adopt_refused: Option<u64>,
     /// A new process took that over and reclaims before its link runs.
@@ -751,6 +753,8 @@ pub struct World {
     pub held_ids: [BTreeSet<u64>; 2],
     /// A change that named a create by its id ran.
     pub named_by_id: bool,
+    /// Files whose folder a restarted server was told again by a LOOKUP.
+    pub shown: BTreeSet<At>,
     /// Grants whose ADOPT the server told to wait (`Table::waiting`).
     pub put_off_grants: BTreeSet<u64>,
     /// An unplaced file was adopted while two folders were lent.
@@ -917,6 +921,7 @@ impl World {
             greet: false,
             half: false,
             connecting: false,
+            looked: false,
             adopt_refused: None,
             skipped: 0,
             want: 0,
@@ -951,6 +956,7 @@ impl World {
             held_ids: [BTreeSet::new(), BTreeSet::new()],
             named_by_id: false,
             put_off_grants: BTreeSet::new(),
+            shown: BTreeSet::new(),
             adopted_beside: false,
             adopt_waited: false,
             reclaim_waited: false,

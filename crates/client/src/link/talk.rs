@@ -17,8 +17,8 @@ use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
-        Clock, Due, Event, Room, Tell, Times, hello_again, link_sends, log_end, never_named,
-        next_due, renewal, rolled_back, synced_events, welcome,
+        Clock, Due, Event, Room, Tell, Times, adopt_turn, hello_again, link_sends, log_end,
+        never_named, next_due, renewal, rolled_back, synced_events, welcome,
     },
     room::Disk,
 };
@@ -570,16 +570,8 @@ impl Talk {
         }
         let reclaimed = host.reclaimed();
         let dues = owner.due(clock);
-        // One at a time, and by turns: the server may keep one waiting for
-        // another holder that waits for the next of ours.
-        let adopts = || {
-            dues.iter().filter_map(|due| match due {
-                Due::Adopt { number } => Some(*number),
-                _ => None,
-            })
-        };
-        let later = adopts().filter(|number| Some(*number) > self.on.put_off);
-        let turn = later.min().or_else(|| adopts().min());
+        // One ADOPT at a time, and by turns.
+        let turn = adopt_turn(&dues, self.on.put_off);
         for due in dues.iter().copied() {
             // The lease runs meanwhile.
             if !link_sends(reclaimed, Some(due)) {

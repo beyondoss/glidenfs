@@ -422,6 +422,7 @@ impl World {
                 self.drop_link(h);
                 if self.holders[h].half {
                     self.holders[h].connecting = connect_reclaims(true);
+                    self.holders[h].looked = false;
                     self.taken_half = true;
                 }
                 self.tell(h, holder::Event::WorkerRestarted);
@@ -1024,6 +1025,7 @@ impl World {
         for (h, side) in self.holders.iter_mut().enumerate() {
             side.greet = true;
             side.half = !side.dead && !side.no_session && (self.opened[h] || self.lock == Some(h));
+            side.looked = false;
         }
         // A reply to a SYNC on an old connection does not come after the new
         // one's HELLO, so the room it told is not heard.
@@ -1046,6 +1048,7 @@ impl World {
             }
         }
         self.put_off_grants.clear();
+        self.shown.clear();
         self.serve(server::Event::Restarted);
     }
 
@@ -1295,7 +1298,7 @@ impl World {
     /// with no known folder, where the grants' indexes say. `giving`: the
     /// grant an ADOPT gives back, which goes past some that wait too.
     fn asked(&self, s: &Scenario, at: At, giving: Option<u64>) -> Vec<Node> {
-        if !self.unplaced(s) {
+        if !self.unplaced(s) || self.shown.contains(&self.file(at)) {
             return vec![at.node()];
         }
         let index: Vec<Indexed> = self
@@ -1345,6 +1348,33 @@ impl World {
         } else {
             At::F
         };
+        // The client looks the file up by a name first, which makes the server
+        // remember its folder. The reclaim is the next request.
+        if self.opened[h] && !self.holders[h].looked {
+            let mut folder = at.node();
+            folder.pop();
+            let looked = self.serve(server::Event::Access {
+                who: oid(who),
+                touched: vec![folder],
+                moves: false,
+                stale: false,
+            });
+            if looked != Reply::Admit {
+                self.reclaim_waited = true;
+                return;
+            }
+            self.holders[h].looked = true;
+            // A file with more names than one is not placed by any.
+            let links = if s.linked && self.file(at) == At::F {
+                2
+            } else {
+                1
+            };
+            if !parents::touched(links, Some(at.node())).is_empty() {
+                self.shown.insert(self.file(at));
+            }
+            return;
+        }
         if self.admitted(s, who, at, None) {
             self.reclaimed_late |= self.ended.contains(&owner);
             self.holders[h].half = false;
@@ -2184,7 +2214,12 @@ impl World {
         // What another client has open is in use.
         if self.opened[1 - h] {
             let open = s.opened_by(1 - h).node();
-            held.push(if self.unplaced(s) { Node::new() } else { open });
+            let shown = self.shown.contains(&self.file(s.opened_by(1 - h)));
+            held.push(if self.unplaced(s) && !shown {
+                Node::new()
+            } else {
+                open
+            });
         }
         // Placed as the server places the folder a handle names. One not yet
         // made has no name either.

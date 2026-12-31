@@ -1246,13 +1246,6 @@ const REBOOTED: &str = "a new boot holds durable changes";
 /// Explore `scenario`, require every rule to hold and every witness to be
 /// reached.
 fn check(scenario: Scenario, witnesses: &[&str]) {
-    check_but(scenario, witnesses, &[]);
-}
-
-/// [`check`], where the rules in `known` are known to break: exactly they must,
-/// so the scenario fails when the fault it keeps is gone. The exploration stops
-/// at the first, so what it did not reach is not asked for.
-fn check_but(scenario: Scenario, witnesses: &[&str], known: &[&str]) {
     let _turn = Turn::take();
     let checker = Owned(scenario)
         .checker()
@@ -1281,14 +1274,8 @@ fn check_but(scenario: Scenario, witnesses: &[&str], known: &[&str]) {
     }
     let unreached: Vec<_> = witnesses.iter().filter(|w| !reached.contains(w)).collect();
     println!("OWNERSHIP broken={broken:?} unreached={unreached:?}");
-    assert_eq!(
-        broken, known,
-        "a property is broken, or a known fault is gone"
-    );
-    assert!(
-        !known.is_empty() || unreached.is_empty(),
-        "the scenario is vacuous"
-    );
+    assert!(broken.is_empty(), "a property is broken");
+    assert!(unreached.is_empty(), "the scenario is vacuous");
     assert!(checker.state_count() < LIMIT, "the scenario did not close");
 }
 

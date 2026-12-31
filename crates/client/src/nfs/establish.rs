@@ -229,6 +229,32 @@ impl Client {
         let _ = self.unworded.set(unworded);
     }
 
+    /// Where a file that is reclaimed may be looked up.
+    pub fn named_by(&self, names: Box<super::Names>) {
+        // Set once, before the mount serves anything.
+        let _ = self.names.set(names);
+    }
+
+    /// Before a file is reclaimed, look it up by a name: a server that
+    /// restarted remembers no file's folder, and makes a reclaim of one it
+    /// cannot place wait for every folder lent that might hold it, whose
+    /// holder may be waiting here in the same way.
+    fn show_reclaimed(&self, session: Half, open: &Opened) -> Result<()> {
+        let Some((folder, name)) = self.names.get().and_then(|of| of(&open.handle)) else {
+            return Ok(());
+        };
+        let looked = self.on_new_session(session, &open.cred, Class::Repeatable, || {
+            let mut ops = Ops::on(&folder, OpCode::Lookup)?;
+            ops.bytes.opaque(&name)?;
+            Ok(ops)
+        });
+        match looked {
+            // One that fails leaves the file not placed, which is only slower.
+            Err(e) if went_away(&e) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// This machine is a copy of the one that made the session: go on as the
     /// client `owner`. The session is the original's, so the next call makes
     /// another. Kept, so that a successor does so too. The link's thread asks,
@@ -474,6 +500,7 @@ impl Client {
             }
             OpenState::Open(_) => {}
         }
+        self.show_reclaimed(session, &open)?;
         match self.reclaim_open(session, &mut open) {
             Ok(()) => {
                 self.store.change_open(open.id, &mut |now| {
