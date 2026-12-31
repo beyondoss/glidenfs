@@ -64,10 +64,12 @@ pub enum At {
     Link,
     /// A second folder beside `E`.
     H,
+    /// The file in `H`.
+    I,
 }
 
 impl At {
-    pub const ALL: [At; 7] = [At::D, At::F, At::E, At::G, At::X, At::Link, At::H];
+    pub const ALL: [At; 8] = [At::D, At::F, At::E, At::G, At::X, At::Link, At::H, At::I];
 
     pub fn folder(self) -> bool {
         matches!(self, At::D | At::E | At::X | At::H)
@@ -82,6 +84,7 @@ impl At {
             At::X => &[0, 5],
             At::Link => &[0, 5, 2],
             At::H => &[0, 1, 6],
+            At::I => &[0, 1, 6, 7],
         };
         chain.iter().map(|&n| NodeId(n)).collect()
     }
@@ -95,6 +98,18 @@ pub fn oid(owner: u64) -> OwnerId {
 /// And back.
 pub fn id_of(owner: OwnerId) -> u64 {
     u64::try_from(owner.0).unwrap_or(u64::MAX)
+}
+
+/// The most holders a scenario has.
+pub const HOLDERS: usize = 3;
+
+/// A third holder, for the circles two cannot make.
+#[derive(Clone, Copy, Debug)]
+pub struct Third {
+    pub asks: &'static [At],
+    pub files: &'static [At],
+    pub opens_of: Option<At>,
+    pub deleted: bool,
 }
 
 /// What one scenario contains.
@@ -257,6 +272,8 @@ pub struct Scenario {
     /// Each holder's program deletes the file it holds open, and the server
     /// is given it, before the scenario begins ([`Scenario::lent`]).
     pub deleted: [bool; 2],
+    /// Absent, the scenario has two holders.
+    pub third: Option<Third>,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -332,6 +349,7 @@ pub const NOTHING: Scenario = Scenario {
     expires: false,
     forgets_table: false,
     deleted: [false, false],
+    third: None,
 };
 
 /// What the plain client does.
@@ -714,7 +732,8 @@ pub struct World {
     pub disk: Vec<Change>,
     /// How much of `disk` survives a crash of the server.
     pub synced: usize,
-    pub holders: [Side; 2],
+    /// One for each of [`Scenario::holders`].
+    pub holders: Vec<Side>,
     /// The plain client's request still waiting.
     pub waiting: Option<Use>,
     /// Requests of the plain client not yet made, as a bit set.
@@ -791,7 +810,7 @@ pub struct World {
     /// be told, so others need not see them.
     pub cut: BTreeSet<u8>,
     /// Which holders have `f` open at the server.
-    pub opened: [bool; 2],
+    pub opened: [bool; HOLDERS],
     /// An open the holder counted has been closed.
     pub closed: bool,
     /// The server restarted and grace is not over.
@@ -821,14 +840,14 @@ pub struct World {
     pub instance: u8,
     /// The saved mark of each holder's log, on the server's disk, and how long
     /// the disk was when it last moved without a flush.
-    pub marks: [Mark; 2],
-    pub mark_len: [usize; 2],
+    pub marks: [Mark; HOLDERS],
+    pub mark_len: [usize; HOLDERS],
     /// The name changes run since the mark, in the server's memory.
-    pub batch: [Vec<Change>; 2],
+    pub batch: [Vec<Change>; HOLDERS],
     /// The mark a restarted server answers each holder, once it has cut it.
-    pub answered: [Option<u64>; 2],
+    pub answered: [Option<u64>; HOLDERS],
     /// The creates, by position, whose ids the server keeps.
-    pub held_ids: [BTreeSet<u64>; 2],
+    pub held_ids: [BTreeSet<u64>; HOLDERS],
     /// A change that named a create by its id ran.
     pub named_by_id: bool,
     /// Files whose folder a restarted server was told again by a LOOKUP.
@@ -979,8 +998,52 @@ pub enum Action {
 
 impl Scenario {
     /// The file holder `h`'s program opens, `f` where it opens none.
+    pub fn holders(&self) -> usize {
+        if self.third.is_some() { HOLDERS } else { 2 }
+    }
+
+    pub fn asks(&self, h: usize) -> &'static [At] {
+        match self.asks.get(h) {
+            Some(&asks) => asks,
+            None => self.third.map_or(&[], |third| third.asks),
+        }
+    }
+
+    pub fn files(&self, h: usize) -> &'static [At] {
+        match self.files.get(h) {
+            Some(&files) => files,
+            None => self.third.map_or(&[], |third| third.files),
+        }
+    }
+
+    pub fn opens_of(&self, h: usize) -> Option<At> {
+        match self.opens_of.get(h) {
+            Some(&file) => file,
+            None => self.third.and_then(|third| third.opens_of),
+        }
+    }
+
+    pub fn deleted(&self, h: usize) -> bool {
+        match self.deleted.get(h) {
+            Some(&deleted) => deleted,
+            None => self.third.is_some_and(|third| third.deleted),
+        }
+    }
+
+    pub fn refused(&self, h: usize) -> bool {
+        self.refused.get(h) == Some(&true)
+    }
+
+    pub fn locks(&self, h: usize) -> u8 {
+        self.locks.get(h).copied().unwrap_or(0)
+    }
+
+    pub fn into(&self, h: usize) -> Option<At> {
+        self.into.get(h).copied().flatten()
+    }
+
     pub fn opened_by(&self, h: usize) -> At {
-        self.opens_of[h].unwrap_or(At::F)
+        self.opens_of(h).unwrap_or(At::F)
     }
 }
 
@@ -1048,11 +1111,11 @@ impl World {
         };
         World {
             instance: 0,
-            marks: [UNMARKED; 2],
-            mark_len: [0; 2],
-            batch: [Vec::new(), Vec::new()],
-            answered: [None; 2],
-            held_ids: [BTreeSet::new(), BTreeSet::new()],
+            marks: [UNMARKED; HOLDERS],
+            mark_len: [0; HOLDERS],
+            batch: std::array::from_fn(|_| Vec::new()),
+            answered: [None; HOLDERS],
+            held_ids: std::array::from_fn(|_| BTreeSet::new()),
             named_by_id: false,
             put_off_grants: BTreeSet::new(),
             shown: BTreeSet::new(),
@@ -1068,7 +1131,7 @@ impl World {
             listed: Vec::new(),
             disk: Vec::new(),
             synced: 0,
-            holders: [0, 1].map(side),
+            holders: (0..s.holders()).map(side).collect(),
             waiting: None,
             todo: (1u8 << s.plain.len()) - 1,
             recalls: 0,
@@ -1110,7 +1173,7 @@ impl World {
             dirty: BTreeSet::new(),
             issued: BTreeMap::new(),
             cut: BTreeSet::new(),
-            opened: [false; 2],
+            opened: [false; HOLDERS],
             closed: false,
             grace: false,
             lock: None,
@@ -1196,7 +1259,10 @@ impl World {
 
     /// Which holder an owner id was taken by.
     pub fn holder_of(owner: u64) -> usize {
-        usize::from(!owner.is_multiple_of(IDS))
+        // A stranger's and the plain client's ids are no holder's: they
+        // count as the second's.
+        let h = (owner % IDS) as usize;
+        if h < HOLDERS { h } else { 1 }
     }
 
     /// Holder `h` takes a new owner id: nothing sent to the old one reaches

@@ -24,8 +24,8 @@ use glidenfs_kernels::reopen::{Refused, refused_at};
 use glidenfs_kernels::status::NO_GRACE;
 
 use crate::world::{
-    Action, At, BORDER, Change, Claim, Cross, Flight, Item, Keep, Msg, OTHER, PLAIN, Paused,
-    Scenario, TICK, Use, World, class_of, id_of, oid, touch_of,
+    Action, At, BORDER, Change, Claim, Cross, Flight, HOLDERS, Item, Keep, Msg, OTHER, PLAIN,
+    Paused, Scenario, TICK, Use, World, class_of, id_of, oid, touch_of,
 };
 use crate::{
     LAPSED_AFTER, Owned, RENEW_GONE, REPEAT_SEEN, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP,
@@ -314,7 +314,7 @@ impl World {
     /// A rename that was told to wait is asked again; one that was let go is
     /// given up when its changes were lost.
     fn unblock(&mut self, s: &Scenario) {
-        for h in 0..2 {
+        for h in 0..self.holders.len() {
             // One that was sent, or that no successor has asked about yet, is
             // moved on by its own steps.
             if self.holders[h].flight != Flight::Unsent || self.holders[h].again {
@@ -347,7 +347,7 @@ impl World {
         // does know.
         let touched: Vec<Node> = if s.unplaced {
             std::iter::once(Node::new())
-                .chain(s.into[h].map(At::node))
+                .chain(s.into(h).map(At::node))
                 .collect()
         } else {
             names.clone()
@@ -432,7 +432,7 @@ impl World {
         at: At,
     ) -> Vec<Vec<glidenfs_kernels::ownership::NodeId>> {
         let mut names = vec![at.node()];
-        names.extend(s.into[h].map(At::node));
+        names.extend(s.into(h).map(At::node));
         names
     }
 
@@ -1042,16 +1042,16 @@ impl World {
         self.left.restarts -= 1;
         if !kept {
             self.disk.truncate(self.synced);
-            for h in 0..2 {
+            for h in 0..self.holders.len() {
                 if self.mark_len[h] > self.synced {
                     self.marks[h].position = self.marks[h].saved;
                 }
             }
         }
         self.instance += 1;
-        self.answered = [None; 2];
-        self.batch = [Vec::new(), Vec::new()];
-        self.held_ids = [BTreeSet::new(), BTreeSet::new()];
+        self.answered = [None; HOLDERS];
+        self.batch = std::array::from_fn(|_| Vec::new());
+        self.held_ids = std::array::from_fn(|_| BTreeSet::new());
         self.running.clear();
         self.flushes.clear();
         self.deaf_runs.clear();
@@ -1128,7 +1128,7 @@ impl World {
             // As a server that finds no table: nothing of anyone's, and
             // numbers past any it can have given.
             self.server = server::Server::after(LEASE, self.server.last);
-            self.marks = [crate::world::UNMARKED; 2];
+            self.marks = [crate::world::UNMARKED; HOLDERS];
             self.table_rooms.clear();
             self.listed.clear();
         } else {
@@ -1543,7 +1543,7 @@ impl World {
 
     /// Where the walk of grant `g`'s index has got.
     fn walk_of(&self, s: &Scenario, g: &server::Grant) -> Walk {
-        if s.refused[World::holder_of(id_of(g.owner))] {
+        if s.refused(World::holder_of(id_of(g.owner))) {
             walk(Walk::Fresh, Walked::GivenUp, false)
         } else if s.walks {
             self.indexes
@@ -1806,7 +1806,7 @@ impl World {
     /// what the log holds now.
     fn border(&mut self, s: &Scenario, h: usize, at: At) {
         let (mut names, links) = World::told(s, at);
-        names.extend(s.into[h].map(At::node));
+        names.extend(s.into(h).map(At::node));
         let call = Call {
             id: BORDER,
             names,
@@ -2436,7 +2436,7 @@ impl World {
                     return;
                 }
                 self.adopted_in_grace |= self.grace && (open || lock || !kept.is_empty());
-                self.adopted_beside |= open && self.unplaced(s) && self.server.grants.len() == 2;
+                self.adopted_beside |= open && self.unplaced(s) && self.server.grants.len() >= 2;
                 let new_lock = lock && self.owner(h) == owner && self.lock != Some(h);
                 let new_open = open && self.owner(h) == owner && !self.opened[h];
                 // A file closed since the page was sent is not there to open.
@@ -2655,22 +2655,23 @@ impl World {
         if self.plain_locked && has(Item::Lock) || others_lock {
             held.push(self.chain(s, At::F));
         }
-        // What another client has open is in use.
-        let other = 1 - h;
-        if self.opened[other] && !self.holders[other].half.contains(&Item::Open) {
-            let at = s.opened_by(other);
-            let keeper = self
+        for other in (0..s.holders()).filter(|&other| other != h) {
+            // What another client has open is in use.
+            if self.opened[other] && !self.holders[other].half.contains(&Item::Open) {
+                let at = s.opened_by(other);
+                let keeper = self
+                    .deleted_open(other)
+                    .any(|c| c.at == at)
+                    .then_some(other);
+                held.push(self.chain_of(s, at, keeper));
+            }
+            // A deleted file it has open is in use too, and lies nowhere.
+            if self
                 .deleted_open(other)
-                .any(|c| c.at == at)
-                .then_some(other);
-            held.push(self.chain_of(s, at, keeper));
-        }
-        // A deleted file it has open is in use too, and lies nowhere.
-        if self
-            .deleted_open(other)
-            .any(|c| self.handed.contains(&c.id))
-        {
-            held.push(Node::new());
+                .any(|c| self.handed.contains(&c.id))
+            {
+                held.push(Node::new());
+            }
         }
         // Placed as the server places the folder a handle names. One not yet
         // made has no name either.
@@ -2964,7 +2965,7 @@ impl World {
             if !exclusive(&Owned(*s), self) {
                 self.broken = Some("answered alone between the events of one answer");
             }
-            let files = s.files[h].iter().copied();
+            let files = s.files(h).iter().copied();
             given_up.extend(files.filter(|&at| gives_back(self, at)));
         }
         if given_up

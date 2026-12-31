@@ -1,5 +1,5 @@
 //! One scenario per concern, each small enough to close.
-use crate::world::{At, NOTHING, Scenario, Use};
+use crate::world::{At, NOTHING, Scenario, Third, Use};
 use crate::{
     ACROSS, ADOPT_IN_GRACE, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CIRCLE,
     CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DISK_FILLED, DURABLE, ENDED, FORGOTTEN,
@@ -1675,4 +1675,59 @@ fn a_file_with_two_names_one_moved() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, MOVED_AWAY]);
+}
+
+/// A third holder, of a folder beside the other two.
+const THIRD: Third = Third {
+    asks: &[At::H],
+    files: &[At::I],
+    opens_of: Some(At::I),
+    deleted: false,
+};
+
+/// Three holders each give back a file the server cannot place, so each page
+/// waits for the other folders: two could be a pair that wait for one another,
+/// and three a ring of them. The folder lent first goes on.
+#[test]
+fn three_give_back_files_nobody_can_place() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        third: Some(THIRD),
+        room: 3,
+        lent: &[(0, At::E), (1, At::X), (2, At::H)],
+        opens: true,
+        unplaced_opens: true,
+        plain: &[Use::Write(At::G), Use::Write(At::I)],
+        walks: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[ADOPTED_BESIDE, ADOPT_WAITED]);
+}
+
+/// Three holders reclaim after a restart, one of them a file it has deleted,
+/// with indexes not yet walked and
+/// nothing running out: every reclaim is made, however the three wait for one
+/// another.
+#[test]
+fn three_reclaim_before_the_walks() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        third: Some(THIRD),
+        room: 3,
+        lent: &[(0, At::E), (1, At::X), (2, At::H)],
+        deleted: [true, false],
+        opens: true,
+        unlinks: 1,
+        keeps_most: 2,
+        restarts: 1,
+        walks: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[WALKED]);
 }

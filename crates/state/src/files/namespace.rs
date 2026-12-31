@@ -474,7 +474,7 @@ impl<T: Types> State<T> {
             deny: share.deny,
         };
         let holders = self.share_holders(file, want, None);
-        let grant = Some((me, false));
+        let grant = Some((me, Request::New));
         if let Some(next) = self.clear(ctx, key, holders, Status::ShareDenied, grant) {
             return next;
         }
@@ -849,6 +849,7 @@ impl<T: Types> State<T> {
                     owner,
                     share,
                     reclaim,
+                    held: _,
                 },
                 Done::Opened(fd),
             ) => {
