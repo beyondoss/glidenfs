@@ -158,6 +158,31 @@ const CELLS: &[(&str, Cell, [Verdict; 2])] = &[
         HOLDS,
     ),
     (
+        "not owned: pwrite at the end beside a growth",
+        shared::pwrite_beside_a_growth,
+        HOLDS,
+    ),
+    (
+        "not owned: fcntl O_APPEND beside a growth",
+        shared::fcntl_append_beside_a_growth,
+        HOLDS,
+    ),
+    (
+        "not owned: RWF_APPEND beside a growth",
+        shared::rwf_append_beside_a_growth,
+        HOLDS,
+    ),
+    (
+        "not owned: write over a read page",
+        shared::write_over_a_read_page,
+        HOLDS,
+    ),
+    (
+        "not owned: write beside a dirty mapped page",
+        shared::write_beside_a_dirty_page,
+        HOLDS,
+    ),
+    (
         "not owned: dirty mapped pages",
         shared::shared_dirty_pages,
         HOLDS,

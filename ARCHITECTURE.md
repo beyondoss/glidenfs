@@ -2835,23 +2835,33 @@ told moved. Two faults of Linux's FUSE make an `O_APPEND` write different:
 * **Zeros at the server.** Told of a longer file, the kernel moves its length,
   drops its lock and only then zeroes the pages past the old one
   (`fuse_change_attributes`, `truncate_pagecache`), which runs late while a
-  page there is being read. An `O_APPEND` write that starts in between begins at
-  the new length, copies into a cached page and is zeroed there before the WRITE
-  is read, so the server appends zeros. So an `O_APPEND` open gets
-  `FOPEN_DIRECT_IO`: its writes are read from the program's memory. That also
-  keeps such a write from discarding the attributes other calls of this sandbox
-  are answered meanwhile (`FUSE_I_SIZE_UNSTABLE`), which left a reader short of
-  what another sandbox had appended and closed.
-* **Zeros to a reader, before Linux 6.6.** A direct write moves the kernel's
-  length and leaves the pages it holds there. So its answer waits until the
-  client has had them dropped (`NOTIFY_INVAL_INODE` from where the kernel
-  believed the end to be).
+  page there is being read. A write that starts in between, at or past the new
+  length, copies into a cached page and is zeroed there before the WRITE is
+  read, so the server gets zeros no program wrote. So a write-only open and an
+  `O_APPEND` one get `FOPEN_DIRECT_IO`: their writes are read from the
+  program's memory. That also keeps an appending write from discarding the
+  attributes other calls of this sandbox are answered meanwhile
+  (`FUSE_I_SIZE_UNSTABLE`), which left a reader short of what another sandbox
+  had appended and closed.
+* **A direct write leaves the pages it passed, before Linux 6.6.** A reader is
+  shown old bytes or zeros, so its answer waits until the client has had them
+  dropped (`NOTIFY_INVAL_INODE`). Nor are dirty mapped pages written back
+  before it: dropped afterwards, they would be written over it. So when the file
+  has another open, which a mapping may be of, the same drop is made before the
+  write is sent.
 
-The price: an appended file's own descriptor reads from the client, not the page
-cache, and before 6.6 it cannot be mapped shared (`ENODEV`). Still through the
-cache, and so still exposed to the first fault: `O_APPEND` set by `fcntl` after
-the open, `RWF_APPEND`, and a write without `O_APPEND` that extends a file while
-another sandbox grows it.
+The price: what such a descriptor reads comes from the client, not the page
+cache, and before 6.6 an appended one cannot be mapped shared (`ENODEV`). A
+read-write open without `O_APPEND` keeps the cache, or it could not be mapped.
+Its writes past the end of a file another sandbox grows are still exposed to the
+first fault, also once `fcntl` or `RWF_APPEND` has made them appends; only Linux
+can close that. Linux also tells a file system nothing of `RWF_APPEND`, so such a
+write lands where this sandbox believes the end to be.
+
+Keeping the kernel from truncating, by moving its length with `NOTIFY_STORE`
+before an attribute reply, does not work: the client cannot know the kernel's
+length, since the kernel drops replies older than its own writes, and a store
+that does not lengthen the file writes over what a program has there.
 
 **Telling the kernel to forget** can write dirty pages back, which sends WRITE
 to this same mount, so the thread that answers never does it. A mount drops

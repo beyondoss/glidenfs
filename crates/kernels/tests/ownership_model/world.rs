@@ -757,7 +757,7 @@ pub struct World {
     pub untell: bool,
     pub untold: bool,
     pub filled: bool,
-    pub ended_at_load: bool,
+    pub stopped_over_grants: bool,
     /// Deleted files whose program has lost them, and is told so.
     pub told_lost: BTreeSet<u8>,
     /// A reclaim waited for another holder's grant.
@@ -1092,7 +1092,7 @@ impl World {
             untell: false,
             untold: false,
             filled: false,
-            ended_at_load: false,
+            stopped_over_grants: false,
             told_lost: BTreeSet::new(),
             waited_for_other: false,
             ran_out: 0,

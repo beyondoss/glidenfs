@@ -248,6 +248,8 @@ impl Volume {
         name: &[u8],
     ) -> Result<()> {
         let (into, dir) = Self::folder(into)?;
+        let owners = lent.owners;
+        let _changing = owners.index_changing(lent.grant)?;
         disk::entry::link(&AsServer::server(), &pin, &dir, name)?;
         Self::indexed(lent, &pin)?;
         Self::linked(lent, object, Self::changed(&pin)?, into);
@@ -312,6 +314,8 @@ impl Volume {
         let moved = disk::server::lookup(&server, from, old, None)?;
         let over = self.shown(to, new)?;
         let id = self.identify(moved.try_clone()?)?.id;
+        let owners = lent.owners;
+        let _changing = owners.index_changing(lent.grant)?;
         disk::entry::rename(&server, (from, old), (to, new), RenameFlags::empty())?;
         if let Some((over, links, inode)) = over.filter(|(over, ..)| *over != id) {
             // Replaced, so removed: nothing moved with it.

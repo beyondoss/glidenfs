@@ -1580,16 +1580,15 @@ fn a_grant_nobody_can_be_told_of() {
     check(scenario, &[LOCAL, SERVED, UNTOLD]);
 }
 
-/// The server comes back with an export that lends nothing: every grant ends,
-/// and a holder with changes it had not sent is told.
-///
-/// No other client here: with one, it reads what the holder has since done
-/// alone, until the holder has said HELLO and heard. Known, and left.
+/// The server comes back with an export that lends nothing: every grant is
+/// asked back and none ends for that, so another client waits for what its
+/// holder had done alone.
 #[test]
 fn a_restart_that_lends_no_more() {
     let scenario = Scenario {
         asks: [&[At::D], &[]],
         files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
         writes: 2,
         asked: 1,
         restarts: 1,

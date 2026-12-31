@@ -58,7 +58,12 @@ struct Index {
 
 impl Index {
     fn hear(&mut self, what: Walked) {
-        self.state = walk(self.state, what);
+        self.hear_during(what, false);
+    }
+
+    /// `changing`: a change is between the disk and this index.
+    fn hear_during(&mut self, what: Walked, changing: bool) {
+        self.state = walk(self.state, what, changing);
         if self.state == Walk::Over {
             self.todo = Vec::new();
             self.inodes = HashSet::new();
@@ -66,8 +71,30 @@ impl Index {
     }
 }
 
+/// A change of a log that is not yet in its grant's index.
+pub(crate) struct Changing<'a> {
+    owners: &'a Ownership,
+    grant: u64,
+}
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        let Ok(mut table) = lock(&self.owners.table) else {
+            return;
+        };
+        if let Some(changing) = table.indexes.changing.get_mut(&self.grant) {
+            *changing = changing.saturating_sub(1);
+            if *changing == 0 {
+                table.indexes.changing.remove(&self.grant);
+            }
+        }
+    }
+}
+
 pub(crate) struct Indexes {
     grants: HashMap<u64, Index>,
+    /// Changes of each grant's log now between the disk and its index.
+    changing: HashMap<u64, u32>,
     /// Who pays for the inodes, out of the machine's memory.
     account: Arc<Account>,
     /// The most inodes of one index; the budget of all is `FULL` of these.
@@ -83,6 +110,7 @@ impl Indexes {
         Self {
             account,
             grants: HashMap::new(),
+            changing: HashMap::new(),
             most: MOST,
             slice: SLICE,
             refused: Counter::new(),
@@ -207,6 +235,18 @@ impl Ownership {
         Ok(())
     }
 
+    /// The log is about to give a name under `grant` a new place: until what
+    /// this returns goes, its walk does not end.
+    pub(crate) fn index_changing(&self, grant: GrantId) -> Result<Changing<'_>> {
+        let mut table = lock(&self.table)?;
+        let changing = table.indexes.changing.entry(grant.0).or_default();
+        *changing = changing.saturating_add(1);
+        Ok(Changing {
+            owners: self,
+            grant: grant.0,
+        })
+    }
+
     /// The log took the inode's last name.
     pub(crate) fn index_remove(&self, grant: GrantId, inode: u64) -> Result<()> {
         if let Some(index) = lock(&self.table)?.indexes.grants.get_mut(&grant.0) {
@@ -239,7 +279,7 @@ impl Ownership {
         {
             let over = Index {
                 principal: grant.principal,
-                state: walk(Walk::Fresh, Walked::GivenUp),
+                state: walk(Walk::Fresh, Walked::GivenUp, false),
                 todo: Vec::new(),
                 inodes: HashSet::new(),
             };
@@ -338,6 +378,7 @@ impl Ownership {
     pub(crate) fn walk_end(&self, step: &Step, walked: Read) -> Result<()> {
         let number = step.grant.number.0;
         let mut table = lock(&self.table)?;
+        let changing = table.indexes.changing.contains_key(&number);
         let Some(index) = table.indexes.grants.get_mut(&number) else {
             return Ok(());
         };
@@ -360,11 +401,12 @@ impl Ownership {
                 return Err(status);
             }
         };
-        index.hear(if todo.is_empty() {
+        let what = if todo.is_empty() {
             Walked::Ended
         } else {
             Walked::Left
-        });
+        };
+        index.hear_during(what, changing);
         index.todo = todo;
         table.indexes.add(number, &found);
         Ok(())

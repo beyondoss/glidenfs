@@ -17,9 +17,7 @@ use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
     room::{Disk, Promise, SHARE, raised, room_at_saved, rooms_reloaded},
-    server::{
-        self, CLIENT_GRANTS, Event, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server,
-    },
+    server::{self, CLIENT_GRANTS, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server},
 };
 use glidenfs_wire::xdr::{Coded, Malformed};
 use rustix::fs::OFlags;
@@ -254,23 +252,12 @@ impl Store {
             // Nothing that was running counts until its holder sends it again.
             (log.started, log.applied, log.durable) = (saved, saved, saved);
         }
-        let (mut server, _) = server::step(server, Event::Restarted, Millis(0));
+        let server = server::reload(server, lends);
         if !lends && !server.grants.is_empty() {
             report(format_args!(
-                "the export lends no folder: {} grants end, what their holders had not sent is lost",
+                "the export lends no folder: {} grants are asked back",
                 server.grants.len()
             ));
-            // Nothing runs just after a restart, so each owner ends at once.
-            while let Some(owner) = server.grants.first().map(|grant| grant.owner) {
-                let held = server.grants.len();
-                (server, _) = server::step(server, Event::OwnerEnded { owner }, Millis(0));
-                if server.grants.len() == held {
-                    return Err(invalid("an owner's grants did not end"));
-                }
-            }
-            let bytes =
-                encode(&server).map_err(|Malformed| invalid("ownership table too large"))?;
-            self.write(0, &bytes)?;
         }
         let held = !server.grants.is_empty() || !server.logs.is_empty();
         Ok((server, held))

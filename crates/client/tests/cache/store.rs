@@ -26,6 +26,7 @@ pub struct Store {
     notify: [Notifier; 2],
 }
 
+#[derive(Clone)]
 pub struct Served {
     pub store: std::sync::Arc<Store>,
     pub mount: usize,
@@ -53,9 +54,9 @@ impl Store {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// [`cache::dropped_from`], as the client has it done.
-    fn dropped(&self, mount: usize, node: u64, from: u64) {
-        if let Err(e) = self.notify[mount].from(node, from) {
+    /// [`cache::dropped`], as the client has it done.
+    fn dropped(&self, mount: usize, node: u64, (from, len): (u64, u64)) {
+        if let Err(e) = self.notify[mount].range(node, from, len) {
             eprintln!("inval inode {node} from {from}: {e}");
         }
     }
