@@ -3053,6 +3053,10 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   confirmed writes were lost. Until all is reclaimed the link says HELLO and
   RENEW only; the log goes after. A process that takes up a session half
   reclaimed leaves the rest to the link or the first call, for the same reason.
+  A program's request goes on a `Whole` session and the reclaim on a `Half`
+  one; a bare `Session`, as it is kept, carries no request. The link is told
+  the id of either (`Made`). That none of its thread's calls waits for the
+  session is not something the types hold.
 * **A change whose trailing GETATTR is put off** (DELAY, GRACE) was made. It is
   finished and the attributes asked for again by a new request: the same one
   sent again under a new sequence made a hard link twice and answered EEXIST.

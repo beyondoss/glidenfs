@@ -32,6 +32,7 @@ mod waiter;
 
 pub use attr::Usage;
 pub use decide::Class;
+use establish::Whole;
 pub use files::{Entry, Listing, Node, Special};
 pub use glidenfs_kernels::{opcode::OpCode, range::Range};
 pub use glidenfs_wire::{
@@ -225,7 +226,8 @@ pub struct Client {
     slots: Arc<session::Slots>,
     /// Held while the session is established again.
     session: Mutex<Option<Session>>,
-    /// What the server has of it, said without waiting for that.
+    /// What the server has of it, for the link: read without the session lock,
+    /// which is held while the server may be waiting for the link's HELLO.
     made: Mutex<Option<Made>>,
     /// What an earlier process left for its successor.
     resumed: Mutex<request::Resumed>,
@@ -259,7 +261,7 @@ impl Client {
             store: Arc::clone(&store),
             slots: Arc::new(session::Slots::new(held.map_or(config.slots, |s| s.slots))),
             session: Mutex::new(held),
-            made: Mutex::new(held.filter(|s| s.reclaim == Reclaim::Done).map(Made::whole)),
+            made: Mutex::new(held.and_then(Whole::of).map(Made::whole)),
             resumed: Mutex::default(),
             revoked: AtomicBool::new(false),
             owners: Mutex::new(open::Owners::of(&store.opens())),
@@ -274,7 +276,7 @@ impl Client {
         }
         // One an earlier process left half reclaimed waits for the link, or
         // the first call: a reclaim may need the link to say HELLO first.
-        let whole = held.is_none_or(|s| s.reclaim == Reclaim::Done);
+        let whole = held.is_none_or(|s| Whole::of(s).is_some());
         // An orphan left open is reclaimed or dropped with the next session.
         if !unworded && whole {
             if client.session()?.limits.is_none() {

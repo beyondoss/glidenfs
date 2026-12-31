@@ -4,8 +4,9 @@
 //! Every WRITE is stable: on the server's disk when it is answered. Nothing
 //! written is kept, and nothing is read ahead: the guest's kernel does that.
 use super::{
-    Class, Client, Cred, Error, OpenId, Result, Session, SessionId, Stateid,
+    Class, Client, Cred, Error, OpenId, Result, SessionId, Stateid,
     compound::Ops,
+    establish::Whole,
     open::Target,
     session::{Answer, Backoff, Finished, Patience, Pending},
 };
@@ -201,13 +202,7 @@ impl Client {
     /// The parts of `data`, several in flight. However it ends, no part is
     /// still on its way to the server when it returns, so that it cannot land
     /// on a later write.
-    fn write_round(
-        &self,
-        session: Session,
-        open: OpenId,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Round> {
+    fn write_round(&self, session: Whole, open: OpenId, offset: u64, data: &[u8]) -> Result<Round> {
         let mut out = VecDeque::new();
         let round = self.write_parts(&mut out, session, open, offset, data);
         for (_, mut pending) in out {
@@ -220,7 +215,7 @@ impl Client {
     fn write_parts<'a>(
         &self,
         out: &mut VecDeque<(Part<'a>, Pending)>,
-        session: Session,
+        session: Whole,
         open: OpenId,
         offset: u64,
         data: &'a [u8],

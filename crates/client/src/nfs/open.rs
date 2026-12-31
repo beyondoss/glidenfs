@@ -2,11 +2,12 @@
 //! opening again of one that could not be. Each open is an open-owner of its
 //! own, so closing one leaves the others.
 use super::{
-    Client, ClientId, Cred, Error, Node, Of, OpenId, OpenState, Opened, Request, Result, Session,
-    SetAttr, Stateid, Unique, attr,
+    Client, ClientId, Cred, Error, Node, Of, OpenId, OpenState, Opened, Request, Result, SetAttr,
+    Stateid, Unique, attr,
     compound::{Ops, Results},
     counted,
     decide::Class,
+    establish::Half,
     files::{describe, described, skip_change},
     locks,
 };
@@ -498,7 +499,7 @@ impl Client {
     /// OPEN with CLAIM_PREVIOUS, then each lock with the reclaim flag: `open`
     /// gets the new instance's stateids. An owner that holds nothing now has no
     /// stateid there: it is left out, and its next LOCK is its first.
-    pub(super) fn reclaim_open(&self, session: Session, open: &mut Opened) -> Result<()> {
+    pub(super) fn reclaim_open(&self, session: Half, open: &mut Opened) -> Result<()> {
         let answer = self.on_new_session(session, &open.cred, Class::Once, || {
             open_ops(
                 session.client,
