@@ -350,10 +350,10 @@ impl Client {
             let slot = self.slots.wait();
             let mut pending = self.start(slot, session, ops, cred, class, None)?;
             match self.finish_waiting(&mut pending)? {
-                Finished::Reply(answer) => return Ok(answer),
-                Finished::Later(Later::Rebuild) => backoff.put_off(),
-                Finished::Again if backoff.wait() => {}
-                Finished::Again | Finished::Later(_) => return Err(Error::Later),
+                Finished::Reply(answer) | Finished::Unasked(answer) => return Ok(answer),
+                Finished::Later(Later::Rebuild(_)) => backoff.put_off(),
+                Finished::Again(_) if backoff.wait() => {}
+                Finished::Again(_) | Finished::Later(_) => return Err(Error::Later),
                 Finished::Gone { .. } => {
                     return Err(Error::Status {
                         op: OpCode::Sequence,

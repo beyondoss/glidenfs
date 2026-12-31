@@ -161,7 +161,7 @@ pub(super) fn opened(results: &mut Results<'_>) -> Result<(Stateid, Node)> {
 
 /// The stateid of an OPEN; what [`describe`](super::files::describe) asked for
 /// follows.
-fn given(results: &mut Results<'_>) -> Result<Stateid> {
+pub(super) fn given(results: &mut Results<'_>) -> Result<Stateid> {
     let x = results.on(OpCode::Open)?;
     let stateid = stateid(x)?;
     skip_change(x)?;
@@ -564,9 +564,11 @@ impl Request<'_> {
         let answer = self.once(cred, || {
             open_ops(client.session()?.client, id, access, how, claim)
         });
-        let result = answer.and_then(|answer| {
+        let result = answer.and_then(|ran| {
+            let (answer, getattr) = ran.with_attributes();
             let mut results = answer.results();
-            Ok((given(&mut results)?, self.described(cred, &mut results)?))
+            let stateid = given(&mut results)?;
+            Ok((stateid, self.described(cred, getattr, &mut results)?))
         });
         let (stateid, node) = match result {
             Ok(done) => done,
@@ -626,9 +628,11 @@ impl Request<'_> {
         }
         let open = client.target_any(id)?;
         self.unlock_all(id)?;
-        let answer = self.once(&open.cred, || {
-            close_ops(&open.handle, client.view_any(id, |_, stateid| stateid)?)
-        })?;
+        let answer = self
+            .once(&open.cred, || {
+                close_ops(&open.handle, client.view_any(id, |_, stateid| stateid)?)
+            })?
+            .without_attributes();
         answer.results().on(OpCode::Close)?;
         Ok(())
     }

@@ -195,20 +195,65 @@ impl Pending {
     }
 }
 
+/// Leave to send a request again as a new one: none of it ran, or running it
+/// twice is harmless. Only the outcomes that say so carry it.
+pub(super) struct Unrun(());
+
+impl Unrun {
+    /// Of a request not sent yet.
+    pub(super) const FIRST: Self = Self(());
+}
+
+/// A change that ran: it is not made again.
+pub(super) enum Ran {
+    /// Every operation has its result.
+    Told(Answer),
+    /// The GETATTR after it was put off: it is asked by another request.
+    Unasked(Answer),
+}
+
+/// What became of the GETATTR after a change that ran.
+#[derive(Clone, Copy)]
+pub(super) enum Getattr {
+    /// Its result is among the others.
+    Answered,
+    /// Ask again.
+    PutOff,
+}
+
+impl Ran {
+    /// The results, for a caller that wants no attributes after the change.
+    pub(super) fn without_attributes(self) -> Answer {
+        match self {
+            Self::Told(answer) | Self::Unasked(answer) => answer,
+        }
+    }
+
+    /// The results, and whether the attributes are among them.
+    pub(super) fn with_attributes(self) -> (Answer, Getattr) {
+        match self {
+            Self::Told(answer) => (answer, Getattr::Answered),
+            Self::Unasked(answer) => (answer, Getattr::PutOff),
+        }
+    }
+}
+
 /// How a finished call came out.
 pub(super) enum Finished {
     /// The operations' results.
     Reply(Answer),
-    /// Build the request again and start it: running it twice is harmless.
-    Again,
+    /// Those of a change that ran, its trailing GETATTR put off.
+    Unasked(Answer),
+    /// Build the request again and start it.
+    Again(Unrun),
     /// The server says not now.
     Later(Later),
     /// The server no longer has the session: recover from it first.
     Gone {
         /// The session.
         old: SessionId,
-        /// The request may then be made again.
-        repeatable: bool,
+        /// If the request may then be made again.
+        again: Option<Unrun>,
     },
 }
 
@@ -217,7 +262,7 @@ pub(super) enum Later {
     /// The server still runs it: send the same bytes on the same slot.
     Resend,
     /// It did not run: build it again.
-    Rebuild,
+    Rebuild(Unrun),
 }
 
 /// A COMPOUND's reply.
@@ -499,6 +544,7 @@ impl Client {
                             self.not_consumed(sent, status)?;
                             Err(refused_by_sequence(status))
                         }
+                        (Seen::Changed, Some(answer)) => Ok(Finished::Unasked(answer)),
                         (_, Some(answer)) => Ok(Finished::Reply(answer)),
                         (_, None) => Err(Error::Protocol("no reply to finish with")),
                     };
@@ -507,12 +553,12 @@ impl Client {
                 Next::Recover => {
                     return Ok(Finished::Gone {
                         old: sent.ticket.session,
-                        repeatable: decide::may_repeat(sent.class, sent.unanswered),
+                        again: decide::may_repeat(sent.class, sent.unanswered).then_some(Unrun(())),
                     });
                 }
-                Next::Again => return Ok(Finished::Again),
+                Next::Again => return Ok(Finished::Again(Unrun(()))),
                 Next::ResendLater => return Ok(Finished::Later(Later::Resend)),
-                Next::AgainLater => return Ok(Finished::Later(Later::Rebuild)),
+                Next::AgainLater => return Ok(Finished::Later(Later::Rebuild(Unrun(())))),
                 Next::StepBack => {
                     let gone = match sent.step {
                         Step::Back(gone) => gone,
@@ -554,7 +600,7 @@ impl Client {
         }
         Finished::Gone {
             old: sent.ticket.session,
-            repeatable,
+            again: repeatable.then_some(Unrun(())),
         }
     }
 
@@ -609,12 +655,12 @@ impl Client {
             let finished = self.finish(&mut pending)?;
             drop(pending);
             match finished {
-                Finished::Reply(answer) => {
+                Finished::Reply(answer) | Finished::Unasked(answer) => {
                     self.check_revoked();
                     return Ok(answer);
                 }
                 Finished::Gone { old, .. } => self.recover(old)?,
-                Finished::Again => {}
+                Finished::Again(_) => {}
                 Finished::Later(_) => return Err(Error::Later),
             }
             if patience.out() {
