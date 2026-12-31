@@ -17,14 +17,15 @@ pub(super) struct Claim {
 }
 impl Table {
     /// Ask the kernel about each part of `reach` in turn, until one is
-    /// refused. `stale`: a name was taken away since it was read. Whether it
+    /// refused. `stale`: a name was taken away since it was read; `giving`: the
+    /// grant it gives back, if that is what it does. Whether it
     /// is admitted, whether it must be read again, and whom to tell to ask
     /// again.
     pub(super) fn ask(
         &mut self,
         who: OwnerId,
         reach: &Reach,
-        stale: bool,
+        (stale, giving): (bool, Option<GrantId>),
         now: Millis,
     ) -> (bool, bool, Vec<OwnerId>) {
         // Only with every unknown file told apart may a grant be ruled out.
@@ -41,7 +42,7 @@ impl Table {
                 continue;
             }
             let asked = if narrow && !stale {
-                self.asked_at(who, nodes, &reach.lost)
+                self.asked_at(who, nodes, &reach.lost, giving)
             } else {
                 nodes.clone()
             };
@@ -240,7 +241,7 @@ impl Ownership {
         let mut table = lock(&self.table)?;
         let who = Self::who(&table, client);
         let stale = !reach.taking.is_empty() && table.moved != reach.seen;
-        let (admitted, again, proceed) = table.ask(who, reach, stale, now);
+        let (admitted, again, proceed) = table.ask(who, reach, (stale, None), now);
         if admitted {
             table.remember(pass, reach);
         }

@@ -216,6 +216,8 @@ struct Connection {
     syncing: bool,
     renewing: bool,
     adopting: Option<Adopting>,
+    /// The grant whose ADOPT was last refused: the next one's turn is first.
+    put_off: Option<GrantId>,
     released_out: BTreeSet<GrantId>,
 }
 
@@ -567,7 +569,18 @@ impl Talk {
             self.hand_back(owner, host)?;
         }
         let reclaimed = host.reclaimed();
-        for due in owner.due(clock) {
+        let dues = owner.due(clock);
+        // One at a time, and by turns: the server may keep one waiting for
+        // another holder that waits for the next of ours.
+        let adopts = || {
+            dues.iter().filter_map(|due| match due {
+                Due::Adopt { number } => Some(*number),
+                _ => None,
+            })
+        };
+        let later = adopts().filter(|number| Some(*number) > self.on.put_off);
+        let turn = later.min().or_else(|| adopts().min());
+        for due in dues.iter().copied() {
             // The lease runs meanwhile.
             if !reclaimed && !matches!(due, Due::Renew) {
                 continue;
@@ -584,7 +597,11 @@ impl Talk {
                         self.event(owner, host, Event::Drained { number })?;
                     }
                 }
-                Due::Adopt { number } => self.adopt(&mut out, owner, host, session, number)?,
+                Due::Adopt { number } => {
+                    if self.on.adopting.is_some() || turn == Some(number) {
+                        self.adopt(&mut out, owner, host, session, number)?;
+                    }
+                }
                 Due::GiveBack { number } => {
                     self.event(owner, host, Event::GiveBack { number })?;
                 }
@@ -1330,6 +1347,7 @@ impl Talk {
             Answer::Failed { .. } => self.event(owner, host, Event::Failed),
             Answer::Refused(status) => {
                 self.on.adopting = None;
+                self.on.put_off = Some(number);
                 if status == STALE {
                     self.event(owner, host, Event::Stale { number })?;
                 }

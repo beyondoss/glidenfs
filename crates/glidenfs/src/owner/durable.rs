@@ -76,6 +76,9 @@ impl Ownership {
         table
             .walks
             .retain(|number, _| server.grants.iter().any(|g| g.number.0 == *number));
+        table
+            .waiting
+            .retain(|number| server.grants.iter().any(|g| g.number == *number));
         table.kept.retain(&server.grants);
         table.indexes.retain(&server.grants);
         effects

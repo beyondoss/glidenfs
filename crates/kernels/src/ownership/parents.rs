@@ -25,6 +25,7 @@ use super::OwnerId;
 use super::covers;
 #[cfg(verus_keep_ghost)]
 use super::server::in_the_way;
+use super::GrantId;
 use super::server::{Grant, prefix};
 
 verus! {
@@ -47,6 +48,54 @@ pub fn answer(whole: bool, listed: bool) -> (result: Indexed)
         result.holds == (whole && listed),
 {
     Indexed { complete: whole, holds: whole && listed }
+}
+
+/// Whether the give-back of grant `mine`, of a file with no known folder,
+/// goes past the grant `other`. Only where that one `waits` too: its holder
+/// told the server that it is ready to give it back, so nothing more is
+/// answered under it. Of two that wait, the one lent first goes.
+pub fn passes(mine: GrantId, other: GrantId, waits: bool) -> (result: bool)
+    ensures
+        result <==> waits && mine.0 < other.0,
+{
+    waits && mine.0 < other.0
+}
+
+/// Give-backs never all wait for one another: of any that wait, one goes past
+/// every other.
+pub proof fn one_goes(waiting: Seq<GrantId>) -> (first: int)
+    requires
+        waiting.len() > 0,
+        forall|i: int, j: int|
+            0 <= i < j < waiting.len() ==> (#[trigger] waiting[i]).0 != (#[trigger] waiting[j]).0,
+    ensures
+        0 <= first < waiting.len(),
+        forall|other: int|
+            0 <= other < waiting.len() && other != first ==> waiting[first].0 < (
+            #[trigger] waiting[other]).0,
+    decreases waiting.len(),
+{
+    if waiting.len() == 1 {
+        0
+    } else {
+        let last = waiting.len() - 1;
+        let before = waiting.drop_last();
+        assert forall|i: int, j: int| 0 <= i < j < before.len() implies (#[trigger] before[i]).0 != (
+        #[trigger] before[j]).0 by {
+            assert(waiting[i].0 != waiting[j].0);
+        }
+        let first = one_goes(before);
+        assert(waiting[first].0 != waiting[last].0);
+        assert forall|other: int| 0 <= other < last && other != first implies waiting[first].0 < (
+        #[trigger] waiting[other]).0 by {
+            assert(before[other] == waiting[other]);
+        }
+        if waiting[last].0 < waiting[first].0 {
+            last
+        } else {
+            first
+        }
+    }
 }
 
 /// Whether the file must be taken to lie under the grant.

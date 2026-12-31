@@ -240,7 +240,7 @@ impl Ownership {
             if !chain.is_empty() {
                 return Err(ACCESS);
             }
-            self.nobody_else(export, caller.owner, file)?;
+            self.nobody_else(export, (caller.owner, number), file)?;
         }
         let stateid = export
             .volume
@@ -259,8 +259,15 @@ impl Ownership {
     /// NFS4ERR_DELAY while another owner holds a grant `file` may lie under,
     /// which is taken back. The indexes tell which, as for a plain request:
     /// were every other grant in the way, two holders giving back such a file
-    /// each would wait for one another until both had lost what they held.
-    fn nobody_else(&self, export: &Export, owner: OwnerId, file: ObjectId) -> Result<()> {
+    /// each would wait for one another until both had lost what they held. An
+    /// index may be missing, so of two that both wait here the one lent first
+    /// goes on ([`passes`](glidenfs_kernels::ownership::parents::passes)).
+    fn nobody_else(
+        &self,
+        export: &Export,
+        (owner, number): (OwnerId, GrantId),
+        file: ObjectId,
+    ) -> Result<()> {
         self.index_wanted.store(true, Ordering::Relaxed);
         let reach = Reach {
             touched: vec![Vec::new()],
@@ -277,7 +284,10 @@ impl Ownership {
         let (admitted, effects) = {
             let now = self.now();
             let mut table = lock(&self.table)?;
-            let (admitted, _, proceed) = table.ask(owner, &reach, false, now);
+            let (admitted, _, proceed) = table.ask(owner, &reach, (false, Some(number)), now);
+            if !admitted {
+                table.waiting.insert(number);
+            }
             (admitted, Self::effects(&mut table, &proceed, true))
         };
         self.apply(&export.core, effects)?;
