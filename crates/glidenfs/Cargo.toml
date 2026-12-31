@@ -37,7 +37,7 @@ nix = { version = "0.31.4", default-features = false, features = ["sched"] }
 tikv-jemallocator = "0.6"
 
 [dev-dependencies]
-nix = { version = "0.31.4", default-features = false, features = ["ptrace", "sched"] }
+nix = { version = "0.31.4", default-features = false, features = ["fs", "ptrace", "sched"] }
 # The integration targets drive the trusted loopback fixture (D6), so tests
 # build the library with `fixture`. Dev-dependencies never reach a release build.
 glidenfs = { path = ".", features = ["fixture"] }
@@ -46,6 +46,13 @@ rustix = { version = "1.1.6", features = ["mm"] }
 glidenfs-state = { path = "../state", features = ["test-util"] }
 stateright = "=0.31.0"
 hegeltest = "0.50.4"
+
+# Hours of programs on real mounts, with faults: `verify/soak/run.sh`. Needs
+# root and a duration, so `cargo test` leaves it out.
+[[test]]
+name = "soak"
+harness = false
+test = false
 
 # Per-request cost of the COMPOUND path; `cargo bench -p glidenfs --bench compound`.
 # A real mount: it runs itself under sudo, one process a role.

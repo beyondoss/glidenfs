@@ -34,6 +34,11 @@ the byte offsets that follow it, and re-pin the inventory and links in
 for the report. A report that is not verified does not bind. Then replace the
 file with the live rows and pin its hash.
 
+## Soak
+
+[Hours of programs on real mounts of our own client and server, with faults](soak/README.md):
+`verify/soak/run.sh --for 24h`, `verify/soak/run.sh status DIR`.
+
 ## Real-client filesystem suites
 
 `verify/fstests.sh` runs xfstests and Connectathon from a Linux client against a running GlideNFS or Linux nfsd (two exports) and `verify/fstests-diff.py` lists the tests whose verdicts differ. Setup, revisions and the latest table are in [results.md](results.md#real-client-filesystem-suites-xfstests-and-connectathon-at-18371d6).
