@@ -2,6 +2,7 @@
 use glidenfs_kernels::ownership::room::{
     Disk, Promise, SHARE, Takes, left_of, listing, low, raised, rooms_reloaded, takes,
 };
+use glidenfs_kernels::ownership::{Adopts, adopts};
 use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
@@ -2295,8 +2296,18 @@ impl World {
                 // Only a file under no folder is asked about: one kept for
                 // this owner is the grant's to give, and so is one placed
                 // under it.
-                let lost = keeper.is_none() && self.chain_of(s, at, keeper).is_empty();
-                if open && lost && !self.admitted(s, owner, at, Some(number), None) {
+                let chain = self.chain_of(s, at, keeper);
+                let covered = self
+                    .server
+                    .grants
+                    .iter()
+                    .any(|g| g.number.0 == number && is_covered(&g.node, &chain));
+                let answer = adopts(keeper.is_some(), covered, !chain.is_empty());
+                if open && answer == Adopts::Elsewhere {
+                    self.broken = Some("a page was refused: its file lies elsewhere");
+                }
+                if open && answer == Adopts::Ask && !self.admitted(s, owner, at, Some(number), None)
+                {
                     self.adopt_waited = true;
                     self.put_off_grants.insert(number);
                     self.reply(owner, Msg::PutOff { h, number });

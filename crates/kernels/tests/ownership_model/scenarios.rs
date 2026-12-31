@@ -1524,3 +1524,24 @@ fn two_reclaim_with_indexes_late_or_given_up() {
     };
     check(scenario, &[SPOILED, CIRCLE]);
 }
+
+/// A file with a second name in a folder lent to the other holder is open at
+/// the server over a restart. A lookup places it by neither name, so only the
+/// indexes say whose grant its reclaim waits for: with whole ones none, and
+/// the two are never left waiting for one another.
+#[test]
+fn a_reclaim_of_a_file_with_two_names() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::F], &[At::Link]],
+        opens_of: [Some(At::F), None],
+        linked: true,
+        indexed: true,
+        opens: true,
+        restarts: 1,
+        asked: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LINKED_BACK]);
+}

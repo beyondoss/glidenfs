@@ -1286,6 +1286,16 @@ impl Model for Owned {
             Property::sometimes(CIRCLE, |_, w: &World| {
                 w.adopt_refused_by_grace && w.waited_for_other && w.ran_out & RAN_OUT_HOLDER != 0
             }),
+            Property::sometimes(LINKED_BACK, |m: &Owned, w: &World| {
+                m.0.linked
+                    && w.instance > 0
+                    && w.opened[0]
+                    && w.holders[0].half.is_empty()
+                    && w.server
+                        .grants
+                        .iter()
+                        .any(|g| World::holder_of(id_of(g.owner)) == 1)
+            }),
             Property::sometimes(RAN_OUT, |_, w: &World| {
                 w.ran_out & RAN_OUT_HOLDER != 0 && w.holders.iter().all(|s| s.half.is_empty())
             }),
@@ -1356,6 +1366,7 @@ const KEPT_RECLAIMED: &str = "a deleted file still open is reclaimed";
 const ADOPT_IN_GRACE: &str = "an ADOPT refused during grace is made after it";
 const TABLE_GONE: &str = "a folder is lent by a server that found no table";
 const WALKED: &str = "a reclaim waits until an index is walked";
+const LINKED_BACK: &str = "a file with two names is given back beside a grant holding the other";
 const CIRCLE: &str = "a reclaim and an ADOPT wait for one another until grace ends";
 const SPOILED: &str = "an index is given up after it was wanted";
 

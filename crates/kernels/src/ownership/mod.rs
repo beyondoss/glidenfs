@@ -153,6 +153,34 @@ pub fn forgets(grace: bool, holds: bool, open: bool) -> (result: bool)
     !grace && !holds && !open
 }
 
+/// What becomes of an open in a page a holder gives back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Adopts {
+    /// The grant answers for the file.
+    Granted,
+    /// It lies elsewhere: another's to give.
+    Elsewhere,
+    /// Where it lies is not known: opened only as the user could without a
+    /// grant, once nobody else is lent anything it might lie under.
+    Ask,
+}
+
+/// An open in a page: of a file `kept` for this owner, `covered` by the grant,
+/// or `placed` somewhere the server knows.
+pub fn adopts(kept: bool, covered: bool, placed: bool) -> (result: Adopts)
+    ensures
+        result is Granted <==> kept || covered,
+        result is Elsewhere <==> !kept && !covered && placed,
+{
+    if kept || covered {
+        Adopts::Granted
+    } else if placed {
+        Adopts::Elsewhere
+    } else {
+        Adopts::Ask
+    }
+}
+
 /// The same limit in bytes.
 pub const CAP_BYTES: u64 = 200 * 1024 * 1024;
 
