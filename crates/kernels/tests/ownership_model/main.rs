@@ -114,7 +114,9 @@ impl Owned {
                 .iter()
                 .find(|g| g.node == at.node())
                 .map(|g| g.number);
-            let number = number.expect("not lent");
+            let Some(number) = number else {
+                panic!("not lent");
+            };
             w.server.recalled.push(number);
             go(&mut w, Action::Recall(h, number.0));
             for _ in 0..40 {
@@ -229,7 +231,7 @@ impl Owned {
         if !side.locked && !side.announced && side.taken < s.locks[h] {
             out.push(Action::Lock(h));
         }
-        if side.locked && !side.no_session && !(!side.half.is_empty() && w.lock == Some(h)) {
+        if side.locked && !side.no_session && (side.half.is_empty() || w.lock != Some(h)) {
             out.push(Action::Unlock(h));
             // Only for a lock taken alone: the server's are not listed.
             if !side.h.locks.is_empty() {
