@@ -5,7 +5,7 @@ use crate::{
     CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DISK_FILLED, DURABLE, ENDED, FORGOTTEN,
     FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT, KEPT_RECLAIMED, LAPSED,
     LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LINKED_BACK, LOCAL, LOST,
-    MADE_UNDER, OPEN, PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED,
+    MADE_UNDER, MOVED_AWAY, OPEN, PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED,
     RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST,
     RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED,
     STOPPED_LENDING, STREAMED, TABLE_GONE, TAKEN_HALF, TWO, UNTOLD, VANISHED, WALKED, check,
@@ -1598,4 +1598,60 @@ fn a_restart_that_lends_no_more() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, STOPPED_LENDING]);
+}
+
+/// A file open while its folder goes back is moved away by another client, and
+/// the folder lent again: nothing is claimed by the name it had.
+#[test]
+fn a_file_moved_while_its_folder_is_not_lent() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::X), Use::Write(At::D)],
+        opens_of: [Some(At::F), None],
+        opens: true,
+        moves_away: Some(At::F),
+        asked: 3,
+        writes: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, MOVED_AWAY]);
+}
+
+/// The same where the folder over the open file moves.
+#[test]
+fn a_folder_moved_with_an_open_file_below() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::G], &[]],
+        plain: &[Use::Write(At::X), Use::Write(At::D)],
+        opens_of: [Some(At::G), None],
+        opens: true,
+        moves_away: Some(At::E),
+        asked: 3,
+        writes: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, MOVED_AWAY]);
+}
+
+/// The same for a file with a second name, one of which moves.
+#[test]
+fn a_file_with_two_names_one_moved() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::X), Use::Write(At::D)],
+        opens_of: [Some(At::F), None],
+        opens: true,
+        moves_away: Some(At::F),
+        linked: true,
+        asked: 3,
+        writes: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, MOVED_AWAY]);
 }

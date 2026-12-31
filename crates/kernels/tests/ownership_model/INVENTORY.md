@@ -44,6 +44,8 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Keep one more deleted file | owner/apply.rs, calls.rs `keeps_left` | `change` | same: `may_keep`, `keeps_left` |
 | Index walk | owner/index.rs | `Walk`, `Spoil` | same: `index::walk`, `wants_step` |
 | What a complete index lists | owner/index.rs, volume/entry.rs | `listed` | no: the model lists every name under the folder, and the code can miss one, below |
+| Whether a holder may claim a change by the names it has | client/src/tree `is_fresh`, mount/own `vouched`, `vouch` | `made`, `MoveAway` | same: `may_claim`; the listing of each folder down to the file is one step |
+| Whether an owner's change may run where the file is now | volume/entry.rs `placed` | `change` | same: `reach`; its `Look` answer and the holder's lookup after it are not modelled, only that nothing is refused |
 | A log for a new owner is paid for | calls.rs `grant` `owner_logs` | nothing | no: a resource limit, the answer is no grant |
 
 ## Client

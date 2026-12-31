@@ -1,4 +1,5 @@
 //! What each action does to the world.
+use glidenfs_kernels::ownership::parents::{Reach, may_claim, reach};
 use glidenfs_kernels::ownership::room::{
     Disk, Promise, SHARE, Takes, left_of, listing, low, raised, rooms_reloaded, takes,
 };
@@ -157,6 +158,7 @@ impl World {
             Action::Try(indexes) => w.plain(s, indexes),
             Action::Swap => w.swap(s),
             Action::Vanish => w.vanished = true,
+            Action::MoveAway(holder) => w.move_away(s, holder),
             Action::Renamed => w.renamed = true,
             Action::Moved => {
                 if w.claim.is_some() {
@@ -1308,6 +1310,19 @@ impl World {
             takes: took,
             keeps,
         };
+        // Written through an open made before: its names are looked at again
+        // under a grant they were not learnt under, as `Mount::vouch` does.
+        if s.moves_away.is_some()
+            && let Some(grant) = self.over(h, at)
+            && !may_claim(self.holders[h].learnt, grant)
+        {
+            if self.moved_away(s, at) {
+                // The listings no longer name it: the server answers.
+                self.left.writes = self.left.writes.saturating_sub(1);
+                return;
+            }
+            self.holders[h].learnt = Some(grant);
+        }
         let (names, links) = World::told(s, at);
         let write_back = if back {
             WriteBack::Back
@@ -1724,6 +1739,44 @@ impl World {
             self.closed = true;
             self.tell(h, holder::Event::Closed { number });
         }
+    }
+
+    /// The grant `h` has over `at`, one not going back first.
+    fn over(&self, h: usize, at: At) -> Option<GrantId> {
+        let node = at.node();
+        let grants = &self.holders[h].h.grants;
+        let covering = || grants.iter().filter(|g| node.starts_with(&g.node));
+        let live = covering().find(|g| g.recalled.is_none());
+        live.or_else(|| covering().next()).map(|g| g.number)
+    }
+
+    /// Another client moves [`Scenario::moves_away`] out: the server admits it
+    /// only once nothing is lent over where it was or where it goes.
+    fn move_away(&mut self, s: &Scenario, holder: bool) {
+        let Some(at) = s.moves_away else { return };
+        let mut from = at.node();
+        from.pop();
+        let to = [0, 9]
+            .into_iter()
+            .map(glidenfs_kernels::ownership::NodeId)
+            .collect();
+        let who = if holder { self.owner(1) } else { PLAIN };
+        let reply = self.serve(server::Event::Access {
+            who: oid(who),
+            touched: vec![from, to],
+            moves: true,
+            stale: false,
+        });
+        if reply == Reply::Admit {
+            self.away = true;
+        }
+    }
+
+    /// Whether `at` is, or lies under, what has moved.
+    fn moved_away(&self, s: &Scenario, at: At) -> bool {
+        self.away
+            && s.moves_away
+                .is_some_and(|m| at.node().starts_with(&m.node()))
     }
 
     fn opened_here(&mut self, h: usize) {
@@ -2221,7 +2274,7 @@ impl World {
                     at,
                     keep,
                 };
-                self.change(owner, boot, number, seq, (change, what, by_id));
+                self.change(s, owner, boot, number, seq, (change, what, by_id));
             }
             Msg::Sync { owner, upto } => {
                 self.heard(owner);
@@ -2471,6 +2524,7 @@ impl World {
 
     fn change(
         &mut self,
+        s: &Scenario,
         owner: u64,
         boot: u64,
         number: u64,
@@ -2493,6 +2547,13 @@ impl World {
         };
         match self.serve(event) {
             Reply::Apply { .. } => {
+                // Where the server says the change may run, as `placed` does.
+                let remembered = (self.instance == 0).then_some(false);
+                if self.moved_away(s, change.at)
+                    && reach(self.links(change.at), remembered, false) == Reach::Refuse
+                {
+                    self.broken = Some("a change claimed by a name its file has lost");
+                }
                 if !live {
                     self.broken = Some("a change under an old number was applied");
                 }

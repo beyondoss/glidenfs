@@ -201,6 +201,10 @@ pub struct Scenario {
     /// A folder that is removed, once, while nothing is lent over it. A
     /// holder's handle of it still names it at the server, which has it open.
     pub vanishes: Option<At>,
+    /// A folder or file that another client, or a plain one, moves out of the
+    /// lent folder once, while nothing is lent over it. Its holder writes what
+    /// lies under it through an open it made before.
+    pub moves_away: Option<At>,
     /// A folder of holder 0's that nobody else touches: it is lent whenever
     /// holder 0 holds nothing and asks for it.
     pub aside: Option<At>,
@@ -306,6 +310,7 @@ pub const NOTHING: Scenario = Scenario {
     makes: false,
     again: false,
     vanishes: None,
+    moves_away: None,
     aside: None,
     pending: false,
     opens_room: 100,
@@ -586,6 +591,9 @@ pub struct Side {
     pub mapped: Option<At>,
     /// Its program holds `f` open.
     pub open: bool,
+    /// The grant under which it last looked at the names of the file it has
+    /// open.
+    pub learnt: Option<GrantId>,
     /// The grant the holder counts that open under; `None` for one at the
     /// server.
     pub under: Option<GrantId>,
@@ -725,6 +733,8 @@ pub struct World {
     pub names_ended: u8,
     /// [`Scenario::vanishes`] has no name any more.
     pub vanished: bool,
+    /// [`Scenario::moves_away`] has moved.
+    pub away: bool,
     /// A GRANT for it was asked after that.
     pub asked_vanished: bool,
     /// The name the plain client moves shows `E`.
@@ -847,6 +857,9 @@ pub enum Action {
     Ask(usize, At),
     /// [`Scenario::vanishes`] is removed.
     Vanish,
+    /// [`Scenario::moves_away`] moves; by the other holder's client, or by a
+    /// plain one.
+    MoveAway(bool),
     Write(usize, At),
     /// A program stores into a mapping of a file.
     Store(usize, At),
@@ -997,6 +1010,7 @@ impl World {
             lent: BTreeMap::new(),
             mapped: None,
             open: false,
+            learnt: None,
             under: None,
             since: 0,
             broke: false,
@@ -1064,6 +1078,7 @@ impl World {
             claim: None,
             names_ended: 0,
             vanished: false,
+            away: false,
             asked_vanished: false,
             swapped: false,
             again: false,

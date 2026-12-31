@@ -1041,6 +1041,10 @@ impl Model for Owned {
         {
             out.push(Action::Vanish);
         }
+        if self.0.moves_away.is_some() && !w.away {
+            out.push(Action::MoveAway(false));
+            out.push(Action::MoveAway(true));
+        }
         if (w.delegated.is_some() || w.plain_locked || w.plain_open.is_some())
             && w.plain_owed.is_empty()
         {
@@ -1302,6 +1306,9 @@ impl Model for Owned {
             Property::sometimes(LINKED_BACK, |m: &Owned, w: &World| {
                 m.0.linked && w.instance > 0 && w.opened[0] && w.holders[0].half.is_empty()
             }),
+            Property::sometimes(MOVED_AWAY, |_, w: &World| {
+                w.away && w.holders[0].open && !w.holders[0].h.grants.is_empty()
+            }),
             Property::sometimes(DISK_FILLED, |_, w: &World| {
                 w.filled && w.server.grants.is_empty()
             }),
@@ -1382,6 +1389,7 @@ const ADOPT_IN_GRACE: &str = "an ADOPT refused during grace is made after it";
 const TABLE_GONE: &str = "a folder is lent by a server that found no table";
 const WALKED: &str = "a reclaim waits until an index is walked";
 const LINKED_BACK: &str = "a file with two names is given back after a restart";
+const MOVED_AWAY: &str = "a folder is lent again after its open file moved";
 const DISK_FILLED: &str = "a log disk fills and every folder goes back";
 const UNTOLD: &str = "a grant nobody could be told of is lent again";
 const STOPPED_LENDING: &str = "a restart that lends no more, and its holder told";

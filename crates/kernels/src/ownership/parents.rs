@@ -390,6 +390,21 @@ pub fn claim_stands(claimed: Option<u64>, shows: Option<u64>) -> (stands: bool)
     }
 }
 
+/// Whether a holder may claim a change by the names it has of a node under
+/// `grant`: only if it has looked at them under that very grant. While a
+/// folder is not lent, others may move what is below it, and the server refuses
+/// a change claimed by a name the file no longer has ([`reach`]), which ends
+/// the log.
+pub fn may_claim(seen: Option<GrantId>, grant: GrantId) -> (result: bool)
+    ensures
+        result == (seen == Some(grant)),
+{
+    match seen {
+        Some(seen) => seen.0 == grant.0,
+        None => false,
+    }
+}
+
 /// What becomes of an owner's change of a file.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Reach {
