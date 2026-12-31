@@ -1264,8 +1264,8 @@ fn one_folder_too_large_to_index() {
     check(scenario, &[SERVED, ADOPT_WAITED]);
 }
 
-/// Known: with both folders too large to index, each ADOPT waits for the other
-/// grant, and only the end of an overdue owner frees them, with its loss.
+/// With both folders too large to index, each ADOPT waits for the other grant:
+/// the one lent first goes past the other, which waits too.
 #[test]
 fn two_folders_too_large_to_index() {
     let scenario = Scenario {
@@ -1282,7 +1282,7 @@ fn two_folders_too_large_to_index() {
         eager: true,
         ..NOTHING
     };
-    check_but(scenario, &[], &["every waiter is served"]);
+    check(scenario, &[SERVED, ADOPT_WAITED]);
 }
 
 /// The server restarts with a file open at it on each of two machines, neither
@@ -1322,4 +1322,26 @@ fn two_reclaim_in_folders_too_large_to_index() {
         ..NOTHING
     };
     check_but(scenario, &[], &["every waiter is served"]);
+}
+
+/// A holder with two grants to give back, lent after the other holder's one,
+/// none indexed: the first ADOPT waits for the other grant, whose ADOPT waits
+/// for the second, until that one has its turn.
+#[test]
+fn two_grants_to_give_back() {
+    let scenario = Scenario {
+        asks: [&[At::E, At::H], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        lent: &[(1, At::X), (0, At::E), (0, At::H)],
+        opens_of: [Some(At::G), Some(At::Link)],
+        refused: [true, true],
+        plain: &[Use::Write(At::G)],
+        unplaced_opens: true,
+        opens: true,
+        room: 4,
+        calm: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SERVED, ADOPT_WAITED]);
 }

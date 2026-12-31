@@ -61,13 +61,15 @@ pub enum At {
     G,
     X,
     Link,
+    /// A second folder beside `E`.
+    H,
 }
 
 impl At {
-    pub const ALL: [At; 6] = [At::D, At::F, At::E, At::G, At::X, At::Link];
+    pub const ALL: [At; 7] = [At::D, At::F, At::E, At::G, At::X, At::Link, At::H];
 
     pub fn folder(self) -> bool {
-        matches!(self, At::D | At::E | At::X)
+        matches!(self, At::D | At::E | At::X | At::H)
     }
 
     pub fn node(self) -> Node {
@@ -78,6 +80,7 @@ impl At {
             At::G => &[0, 1, 3, 4],
             At::X => &[0, 5],
             At::Link => &[0, 5, 2],
+            At::H => &[0, 1, 6],
         };
         chain.iter().map(|&n| NodeId(n)).collect()
     }
@@ -222,6 +225,10 @@ pub struct Scenario {
     pub keeps_most: u64,
     /// The file each holder's program opens, where [`Scenario::opens`].
     pub opens_of: [Option<At>; 2],
+    /// Folders lent before anything else happens, in this order, each as
+    /// asked: a plain client has been in the folder above them, so none is
+    /// lent higher.
+    pub lent: &'static [(usize, At)],
     /// The server cannot place the files the programs open (hard links),
     /// while it places the plain client's.
     pub unplaced_opens: bool,
@@ -291,6 +298,7 @@ pub const NOTHING: Scenario = Scenario {
     shuts: false,
     keeps_most: 0,
     opens_of: [Some(At::F), Some(At::F)],
+    lent: &[],
     unplaced_opens: false,
     refused: [false, false],
 };
@@ -421,6 +429,11 @@ pub enum Msg {
     Failed {
         h: usize,
     },
+    /// An ADOPT answered DELAY.
+    PutOff {
+        h: usize,
+        number: u64,
+    },
     /// The answer to HELLO, with every grant the server has of the owner.
     Greeted {
         h: usize,
@@ -543,6 +556,8 @@ pub struct Side {
     /// The restarted server does not yet have the opens and locks its NFS
     /// client had there: no other call of it goes until they are reclaimed.
     pub half: bool,
+    /// The grant whose ADOPT this connection was last refused.
+    pub adopt_refused: Option<u64>,
     /// A new process took that over and reclaims before its link runs.
     pub connecting: bool,
     /// Positions a new log at the server started past, none of them ours.
@@ -736,6 +751,8 @@ pub struct World {
     pub held_ids: [BTreeSet<u64>; 2],
     /// A change that named a create by its id ran.
     pub named_by_id: bool,
+    /// Grants whose ADOPT the server told to wait (`Table::waiting`).
+    pub put_off_grants: BTreeSet<u64>,
     /// An unplaced file was adopted while two folders were lent.
     pub adopted_beside: bool,
     /// An ADOPT, and a reclaim, was told to wait.
@@ -900,6 +917,7 @@ impl World {
             greet: false,
             half: false,
             connecting: false,
+            adopt_refused: None,
             skipped: 0,
             want: 0,
             paused: Paused::No,
@@ -932,6 +950,7 @@ impl World {
             answered: [None; 2],
             held_ids: [BTreeSet::new(), BTreeSet::new()],
             named_by_id: false,
+            put_off_grants: BTreeSet::new(),
             adopted_beside: false,
             adopt_waited: false,
             reclaim_waited: false,

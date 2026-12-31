@@ -16,6 +16,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+use super::GrantId;
 use super::Node;
 #[cfg(verus_keep_ghost)]
 use super::NodeId;
@@ -25,7 +26,6 @@ use super::OwnerId;
 use super::covers;
 #[cfg(verus_keep_ghost)]
 use super::overlapping;
-use super::GrantId;
 use super::server::{Grant, prefix};
 #[cfg(verus_keep_ghost)]
 use super::server::{disjoint, in_the_way};

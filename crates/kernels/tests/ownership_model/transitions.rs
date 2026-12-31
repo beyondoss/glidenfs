@@ -11,7 +11,7 @@ use glidenfs_kernels::ownership::{
     forgets,
     holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, WriteBack, connect_reclaims},
     is_covered, keeps_left, may_keep,
-    parents::{self, Indexed, Since, answer, places, running_at},
+    parents::{self, Indexed, Since, answer, passes, places, running_at},
     redo::{self, Batch, Class, Mark, Redo, Replay},
     server::{self, Reply},
     window::{self, Naming},
@@ -151,6 +151,9 @@ impl World {
         }
         w.unblock(s);
         w.trim();
+        let grants = &w.server.grants;
+        w.put_off_grants
+            .retain(|&n| grants.iter().any(|g| g.number.0 == n));
         if s.alone && w.holders.iter().any(|side| side.h.given.opens_room > 0) {
             w.broken = Some("a client alone ran out of places for opens");
         }
@@ -567,6 +570,7 @@ impl World {
         let flushes = self.flushes.iter().filter(|f| theirs(f.0));
         self.deaf_flushes.extend(flushes.copied());
         self.holders[h].greet = true;
+        self.holders[h].adopt_refused = None;
     }
 
     /// It has a new client and session. What the old one still carries is
@@ -586,6 +590,7 @@ impl World {
         if !self.holders[h].anew || self.holders[h].greet {
             return;
         }
+        self.holders[h].adopt_refused = None;
         self.net.retain(|m| {
             matches!(m, Msg::Release { .. })
                 || m.sender().is_none_or(|o| World::holder_of(o) != h)
@@ -679,6 +684,7 @@ impl World {
         side.under = None;
         side.half = false;
         side.connecting = false;
+        side.adopt_refused = None;
         side.greet = true;
         side.lent.clear();
         side.locked = false;
@@ -1039,6 +1045,7 @@ impl World {
                 self.broken = Some("a restarted server keeps more than its mark listed");
             }
         }
+        self.put_off_grants.clear();
         self.serve(server::Event::Restarted);
     }
 
@@ -1285,8 +1292,9 @@ impl World {
     }
 
     /// Where the server asks an access to an open's file: at its folder, or,
-    /// with no known folder, where the grants' indexes say.
-    fn asked(&self, s: &Scenario, at: At) -> Vec<Node> {
+    /// with no known folder, where the grants' indexes say. `giving`: the
+    /// grant an ADOPT gives back, which goes past some that wait too.
+    fn asked(&self, s: &Scenario, at: At, giving: Option<u64>) -> Vec<Node> {
         if !self.unplaced(s) {
             return vec![at.node()];
         }
@@ -1295,6 +1303,10 @@ impl World {
             .grants
             .iter()
             .map(|g| {
+                let waits = self.put_off_grants.contains(&g.number.0);
+                if giving.is_some_and(|mine| passes(GrantId(mine), g.number, waits)) {
+                    return answer(true, false);
+                }
                 let whole = !s.refused[World::holder_of(id_of(g.owner))];
                 answer(whole, is_covered(&g.node, &at.node()))
             })
@@ -1303,8 +1315,8 @@ impl World {
     }
 
     /// An access to an open's file by `who`, as the server's table asks it.
-    fn admitted(&mut self, s: &Scenario, who: u64, at: At) -> bool {
-        let touched = self.asked(s, at);
+    fn admitted(&mut self, s: &Scenario, who: u64, at: At, giving: Option<u64>) -> bool {
+        let touched = self.asked(s, at, giving);
         touched.is_empty()
             || self.serve(server::Event::Access {
                 who: oid(who),
@@ -1333,7 +1345,7 @@ impl World {
         } else {
             At::F
         };
-        if self.admitted(s, who, at) {
+        if self.admitted(s, who, at, None) {
             self.reclaimed_late |= self.ended.contains(&owner);
             self.holders[h].half = false;
             self.holders[h].connecting = false;
@@ -1347,7 +1359,7 @@ impl World {
         if self.holders[h].no_session || self.holders[h].half {
             return;
         }
-        if self.admitted(s, self.owner(h), s.opened_by(h)) {
+        if self.admitted(s, self.owner(h), s.opened_by(h), None) {
             self.opened_here(h);
             self.holders[h].under = None;
             self.opened[h] = true;
@@ -1960,8 +1972,11 @@ impl World {
             number: GrantId(number),
         }) {
             Reply::Adopted { .. } => {
-                if open && self.unplaced(s) && !self.admitted(s, owner, s.opened_by(h)) {
+                let at = s.opened_by(h);
+                if open && self.unplaced(s) && !self.admitted(s, owner, at, Some(number)) {
                     self.adopt_waited = true;
+                    self.put_off_grants.insert(number);
+                    self.reply(owner, Msg::PutOff { h, number });
                     return;
                 }
                 self.adopted_beside |= open && self.unplaced(s) && self.server.grants.len() == 2;
@@ -2018,6 +2033,11 @@ impl World {
                 | Msg::Change { owner: o, boot: b, .. }
                 | Msg::Hello { owner: o, boot: b, .. } if *o == owner && *b < boot)
         });
+        // It says again what it is ready to give back.
+        let theirs = self.server.grants.iter().filter(|g| g.owner == oid(owner));
+        for g in theirs {
+            self.put_off_grants.remove(&g.number.0);
+        }
         let h = World::holder_of(owner);
         match self.serve(server::Event::Hello {
             owner: oid(owner),
@@ -2291,6 +2311,10 @@ impl World {
                 self.hear_all(s, h, events);
                 return;
             }
+            Msg::PutOff { number, .. } => {
+                self.holders[h].adopt_refused = Some(number);
+                return;
+            }
             Msg::Unheard { .. } => {
                 // STALE_CLIENT.
                 if holder::hello_again(0, 0, Some(10022)) {
@@ -2483,6 +2507,7 @@ impl Msg {
                 | Msg::Unknown { .. }
                 | Msg::Gone { .. }
                 | Msg::Adopted { .. }
+                | Msg::PutOff { .. }
         )
     }
 
@@ -2514,6 +2539,7 @@ impl Msg {
             | Msg::Unknown { h }
             | Msg::Gone { h }
             | Msg::Adopted { h, .. }
+            | Msg::PutOff { h, .. }
             | Msg::Recall { h, .. } => Some(h),
             _ => None,
         }

@@ -39,10 +39,11 @@ mod transitions;
 mod world;
 
 use glidenfs_kernels::ownership::{
-    LockId, Position,
+    COOL_MS, GrantId, LockId, Millis, NodeId, Position,
     asks::Asks,
-    holder::{self, Answer, Clock, Due, Holder, Kind, Saved, link_sends},
+    holder::{self, Answer, Clock, Due, Holder, Kind, Saved, adopt_turn, link_sends},
     room::Takes,
+    server,
 };
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
@@ -61,6 +62,41 @@ impl Owned {
     /// The second holder of a copy scenario does not run before the copy.
     fn unborn(&self, w: &World, h: usize) -> bool {
         h == 1 && self.0.copies > 0 && w.left.copies == self.0.copies
+    }
+
+    /// The world with [`Scenario::lent`] lent, and each holder's file opened.
+    fn start(&self) -> World {
+        let s = &self.0;
+        let mut w = World::new(s);
+        if s.lent.is_empty() {
+            return w;
+        }
+        // Somebody lately used a file in `D` which no scenario names.
+        w.server.cooled.push(server::Cooled {
+            node: [0, 1, 9].into_iter().map(NodeId).collect(),
+            whole: false,
+            until: Millis(COOL_MS),
+        });
+        let go = |w: &mut World, action: Action| {
+            if let Some(next) = w.apply(s, action) {
+                *w = next;
+            }
+        };
+        for &(h, at) in s.lent {
+            w.holders[h].asked = 1;
+            go(&mut w, Action::Ask(h, at));
+            while let Some(msg) = w.net.first().cloned() {
+                go(&mut w, Action::Deliver(msg));
+            }
+        }
+        assert_eq!(w.server.grants.len(), s.lent.len(), "not all were lent");
+        for h in 0..2 {
+            if s.opens && s.opens_of[h].is_some() {
+                go(&mut w, Action::Open(h));
+                assert!(w.holders[h].under.is_some(), "not opened under a grant");
+            }
+        }
+        w
     }
 
     fn holder_actions(&self, w: &World, h: usize, out: &mut Vec<Action>) {
@@ -387,13 +423,17 @@ impl Owned {
     /// and there are three times the rounds: what a holder left under an
     /// owner it gave up still has to come back.
     fn eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
-        // Where one take back waits for another's, the two take twice as long.
-        let slow = match (self.0.calm, self.0.unplaced_opens) {
+        self.run(from, self.slow(), |w| done(w))
+    }
+
+    /// Every how many rounds of the fair run time passes. Where one take back
+    /// waits for another's, the two take twice as long.
+    fn slow(&self) -> usize {
+        match (self.0.calm, self.0.unplaced_opens) {
             (false, _) => 1,
             (true, false) => 3,
             (true, true) => 6,
-        };
-        self.run(from, slow, |w| done(w))
+        }
     }
 
     /// Whether holder `h`, told to wait, is answered when its program asks
@@ -408,7 +448,7 @@ impl Owned {
     /// does. Production renews with a third of the lease left and hears back
     /// well inside it.
     fn retried(&self, from: &World, h: usize, at: At, kind: Kind) -> bool {
-        self.run(from, 3, |w| {
+        self.run(from, self.slow().max(3), |w| {
             let (next, answer) = w.answer(&self.0, h, at, kind);
             w.holders[h].h = next;
             answer != Answer::Wait || w.holders[h].no_session
@@ -516,8 +556,12 @@ fn asks_for_folders(side: &Side) -> bool {
 /// What the holder's link sends now: nothing while its process has yet to
 /// start it.
 fn sends(side: &Side, clock: Clock) -> Vec<Due> {
-    let due = owed(&side.h, side.greet, clock).into_iter();
-    due.filter(|&d| !side.connecting && link_sends(!side.half, Some(d)))
+    let due = owed(&side.h, side.greet, clock);
+    // One ADOPT at a time, by turns.
+    let turn = adopt_turn(&due, side.adopt_refused.map(GrantId));
+    due.into_iter()
+        .filter(|&d| !side.connecting && link_sends(!side.half, Some(d)))
+        .filter(|&d| !matches!(d, Due::Adopt { number } if turn != Some(number)))
         .collect()
 }
 
@@ -706,6 +750,18 @@ fn calm(m: &Owned, w: &World) -> bool {
     !m.0.calm || w.holders.iter().all(|side| !side.h.lost)
 }
 
+/// Every give-back ends, where no holder is silent: without the server ending
+/// an owner as overdue.
+fn given_back(m: &Owned, w: &World) -> bool {
+    !m.0.calm
+        || w.server.recalled.iter().all(|&number| {
+            let lent = |w: &World| w.server.grants.iter().find(|g| g.number == number).cloned();
+            let Some(grant) = lent(w) else { return true };
+            let side = &w.holders[World::holder_of(id_of(grant.owner))];
+            side.dead || side.paused != Paused::No || m.eventually(w, |w| lent(w).is_none())
+        })
+}
+
 /// Every waiter is served.
 fn served(m: &Owned, w: &World) -> bool {
     let plain = w.waiting.is_none() || m.eventually(w, |w| w.waiting.is_none());
@@ -819,7 +875,7 @@ impl Model for Owned {
     type Action = Action;
 
     fn init_states(&self) -> Vec<World> {
-        vec![World::new(&self.0)]
+        vec![self.start()]
     }
 
     fn actions(&self, w: &World, out: &mut Vec<Action>) {
@@ -964,6 +1020,7 @@ impl Model for Owned {
             Property::always("nothing is lost without a cause", calm),
             Property::always("a file open and deleted keeps its name", open_kept),
             Property::always("every waiter is served", served),
+            Property::always(GIVE_BACKS_END, given_back),
             Property::always(
                 "an ADOPT waits only for a folder too large to index",
                 |m: &Owned, w: &World| !w.adopt_waited || m.0.refused != [false, false],
@@ -1126,6 +1183,7 @@ impl Model for Owned {
 const LAPSED_AFTER: u8 = 1;
 const RECLAIMED_LENT: &str = "a reclaim under its own lent folder waits and is made";
 const TAKEN_HALF: &str = "a new process takes up a session half reclaimed";
+const GIVE_BACKS_END: &str = "every give-back ends";
 const ADOPTED_BESIDE: &str = "an unplaced file is handed over beside another's folder";
 const ADOPT_WAITED: &str = "a grant goes back after its ADOPT was told to wait";
 const RESTART_ACROSS: u8 = 2;
