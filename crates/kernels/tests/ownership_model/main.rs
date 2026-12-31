@@ -1282,7 +1282,7 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
 /// Scenarios explored at once. Each already works on every core, and holds its
 /// states until it ends: without a bound the test threads explore as many as
 /// there are cores, and together they do not fit a 32 GiB machine.
-const AT_ONCE: usize = 4;
+const AT_ONCE: usize = 2;
 
 /// One of the [`AT_ONCE`] places, given back when dropped.
 struct Turn;
