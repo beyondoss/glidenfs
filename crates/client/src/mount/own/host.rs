@@ -28,7 +28,7 @@ use std::{
     sync::{
         Arc, Weak,
         atomic::Ordering,
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     },
     time::{Duration, Instant},
 };
@@ -81,6 +81,12 @@ fn next_link(mount: Weak<Mount>, route: Route, spent: ownership::OwnerId, pause:
         next_link(mount, route, spent, RENEWAL);
     });
 }
+
+/// How long the link waits for a file to be looked up before it goes on.
+const SOON: Duration = Duration::from_millis(100);
+
+/// The change whose file is being looked up, and what will be said of it.
+pub(in crate::mount) type Looking = (Position, Receiver<io::Result<Placed>>);
 
 /// The server did not say.
 struct Unanswered;
@@ -401,16 +407,49 @@ impl Mount {
 
     /// Look for the file of the change at `at`, and where the server no
     /// longer has it, fail every open of it: that change is not made.
-    fn place(&self, at: Position) -> io::Result<Placed> {
+    fn place(self: &Arc<Self>, at: Position) -> io::Result<Placed> {
         let Some(entry) = self.owner.entry(at)? else {
             return Ok(Placed::Later);
         };
         let node = entry.stamp.node;
-        let placed = self.look(at, node)?;
+        let placed = self.look_apart(at, node)?;
         if placed == Placed::Nowhere {
             self.lose_file(at, node)?;
         }
         Ok(placed)
+    }
+
+    /// [`Mount::look`] on a thread of its own, one at a time: a lookup may find
+    /// the session gone, and what is reclaimed under the next may wait until
+    /// the link has said HELLO. One that takes longer is answered when the
+    /// server asks about the change again.
+    fn look_apart(self: &Arc<Self>, at: Position, node: NodeId) -> io::Result<Placed> {
+        let mut looking = lock(&self.looking);
+        let said = match looking.take() {
+            Some((of, said)) if of == at => said,
+            Some((of, said)) if matches!(said.try_recv(), Err(TryRecvError::Empty)) => {
+                *looking = Some((of, said));
+                return Ok(Placed::Later);
+            }
+            _ => {
+                let (tell, said) = mpsc::channel();
+                let mount = Arc::clone(self);
+                pool::pool()?.run(move || {
+                    // Nobody hears it where the link has ended.
+                    let _ = tell.send(mount.look(at, node));
+                    mount.owner.poke();
+                });
+                said
+            }
+        };
+        match said.recv_timeout(SOON) {
+            Ok(placed) => placed,
+            Err(RecvTimeoutError::Timeout) => {
+                *looking = Some((at, said));
+                Ok(Placed::Later)
+            }
+            Err(RecvTimeoutError::Disconnected) => Ok(Placed::Later),
+        }
     }
 
     /// The server no longer has `node`, so its change at `at` cannot be made:
@@ -597,7 +636,8 @@ impl Mount {
         adoption
     }
 
-    fn adopted(&self, page: &Adopted) -> io::Result<()> {
+    fn adopted(self: &Arc<Self>, page: &Adopted) -> io::Result<()> {
+        let mut nodes = Vec::new();
         for open in page.opens.iter() {
             let id = OpenId(open.id);
             let Some(local) = self.client.local(id) else {
@@ -610,6 +650,7 @@ impl Mount {
                 .adopted_open(id, open.stateid, &handle.0)
                 .map_err(io::Error::other)?;
             lock(&self.opens).insert(open.id, Served::of(local.node));
+            nodes.push(local.node);
         }
         for locks in page.locks.iter() {
             self.client
@@ -620,6 +661,31 @@ impl Mount {
                 )
                 .map_err(io::Error::other)?;
         }
+        self.show(nodes);
         Ok(())
+    }
+
+    /// Look each of `nodes` up by a name, on a thread of its own: only a LOOKUP
+    /// makes the server remember the folder of a file, and while it has a file
+    /// open whose folder it does not know it lends nobody anything. Nothing
+    /// waits for it, and one that fails is only not known.
+    fn show(self: &Arc<Self>, nodes: Vec<NodeId>) {
+        if nodes.is_empty() {
+            return;
+        }
+        let mount = Arc::downgrade(self);
+        let show = move || {
+            for node in nodes {
+                let Some(mount) = mount.upgrade() else { return };
+                let (names, _) = mount.owner.state().tree.seen_at(node);
+                if let Some((folder, name)) = names.first() {
+                    let _ = mount.client.lookup(&nfs::Cred::default(), &folder.0, name);
+                }
+            }
+        };
+        match pool::pool() {
+            Ok(pool) => pool.run(show),
+            Err(e) => log(format_args!("lent: no thread to show opened files: {e}")),
+        }
     }
 }

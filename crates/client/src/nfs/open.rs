@@ -2,11 +2,12 @@
 //! opening again of one that could not be. Each open is an open-owner of its
 //! own, so closing one leaves the others.
 use super::{
-    Client, ClientId, Cred, Error, Node, Of, OpenId, OpenState, Opened, Request, Result, Session,
-    SetAttr, Stateid, Unique, attr,
+    Client, ClientId, Cred, Error, Node, Of, OpenId, OpenState, Opened, Request, Result, SetAttr,
+    Stateid, Unique, attr,
     compound::{Ops, Results},
     counted,
     decide::Class,
+    establish::Half,
     files::{describe, described, skip_change},
     locks,
 };
@@ -161,7 +162,7 @@ pub(super) fn opened(results: &mut Results<'_>) -> Result<(Stateid, Node)> {
 
 /// The stateid of an OPEN; what [`describe`](super::files::describe) asked for
 /// follows.
-fn given(results: &mut Results<'_>) -> Result<Stateid> {
+pub(super) fn given(results: &mut Results<'_>) -> Result<Stateid> {
     let x = results.on(OpCode::Open)?;
     let stateid = stateid(x)?;
     skip_change(x)?;
@@ -498,7 +499,7 @@ impl Client {
     /// OPEN with CLAIM_PREVIOUS, then each lock with the reclaim flag: `open`
     /// gets the new instance's stateids. An owner that holds nothing now has no
     /// stateid there: it is left out, and its next LOCK is its first.
-    pub(super) fn reclaim_open(&self, session: Session, open: &mut Opened) -> Result<()> {
+    pub(super) fn reclaim_open(&self, session: Half, open: &mut Opened) -> Result<()> {
         let answer = self.on_new_session(session, &open.cred, Class::Once, || {
             open_ops(
                 session.client,
@@ -564,9 +565,11 @@ impl Request<'_> {
         let answer = self.once(cred, || {
             open_ops(client.session()?.client, id, access, how, claim)
         });
-        let result = answer.and_then(|answer| {
+        let result = answer.and_then(|ran| {
+            let (answer, getattr) = ran.with_attributes();
             let mut results = answer.results();
-            Ok((given(&mut results)?, self.described(cred, &mut results)?))
+            let stateid = given(&mut results)?;
+            Ok((stateid, self.described(cred, getattr, &mut results)?))
         });
         let (stateid, node) = match result {
             Ok(done) => done,
@@ -626,9 +629,11 @@ impl Request<'_> {
         }
         let open = client.target_any(id)?;
         self.unlock_all(id)?;
-        let answer = self.once(&open.cred, || {
-            close_ops(&open.handle, client.view_any(id, |_, stateid| stateid)?)
-        })?;
+        let answer = self
+            .once(&open.cred, || {
+                close_ops(&open.handle, client.view_any(id, |_, stateid| stateid)?)
+            })?
+            .without_attributes();
         answer.results().on(OpCode::Close)?;
         Ok(())
     }

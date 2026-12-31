@@ -257,15 +257,17 @@ impl Request<'_> {
     pub fn lock(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
         let client = self.client;
         let held = client.target(open)?;
-        let answer = self.once(&held.cred, || {
-            let (stateid, existing) =
-                client.view(open, |now, stateid| (stateid, now.lock_stateid(owner)))?;
-            let locker = match existing? {
-                Some(lock) => Locker::Existing(lock),
-                None => Locker::New(stateid, client.session()?.client, owner),
-            };
-            lock_ops(&held.handle, range, false, locker)
-        })?;
+        let answer = self
+            .once(&held.cred, || {
+                let (stateid, existing) =
+                    client.view(open, |now, stateid| (stateid, now.lock_stateid(owner)))?;
+                let locker = match existing? {
+                    Some(lock) => Locker::Existing(lock),
+                    None => Locker::New(stateid, client.session()?.client, owner),
+                };
+                lock_ops(&held.handle, range, false, locker)
+            })?
+            .without_attributes();
         let id = stateid(answer.results().on(OpCode::Lock)?)?;
         let recorded = client.store.change_open(open, &mut |now| {
             now.locked(owner, LockState::Server(id), range)
@@ -311,11 +313,13 @@ impl Request<'_> {
             return Ok(());
         }
         let held = client.target_any(open)?;
-        let answer = self.once(&held.cred, || {
-            let lock = client.view_any(open, |now, _| now.lock_stateid(owner))??;
-            let lock = lock.ok_or(Error::NotOpen)?;
-            locku_ops(&held.handle, lock, range)
-        })?;
+        let answer = self
+            .once(&held.cred, || {
+                let lock = client.view_any(open, |now, _| now.lock_stateid(owner))??;
+                let lock = lock.ok_or(Error::NotOpen)?;
+                locku_ops(&held.handle, lock, range)
+            })?
+            .without_attributes();
         let answered = answer.results().on(OpCode::Locku).and_then(stateid);
         let id = match answered {
             Ok(id) => id,

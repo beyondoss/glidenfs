@@ -13,7 +13,7 @@ use crate::{
     nfs::{self, OpenId},
     owner::State,
     privileges::{self, SET_ID, SetId},
-    tree::Find,
+    tree::{Find, Naming},
 };
 use glidenfs_kernels::ownership::{
     CrossId, GrantId, NodeId,
@@ -341,11 +341,7 @@ impl Mount {
         let unnamed = state.tree.closed(node, open.id.0)?;
         // The server keeps what had this open's name aside, and drops it now.
         if unnamed && held_still(&state, open) {
-            let named = Named {
-                names: Vec::new(),
-                links: 0,
-                opened: Some(open.grant),
-            };
+            let named = Named::of(Naming::Deleted, Some(open.grant));
             let change = Change::Drop { id: Made(node.0) };
             // Not what answers this request.
             let said = Said {

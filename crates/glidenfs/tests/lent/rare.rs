@@ -868,10 +868,9 @@ const GIVEN_BACK: Duration = Duration::from_secs(15);
 /// that waits must not hold the folder it waits for.
 fn renamed_above(dir: &Path, other: &Path, export: &Path) -> io::Result<()> {
     let holder = dir.join("v").join("above");
-    let deep = export.join("s-above").join("t");
-    fs::create_dir_all(&deep)?;
+    // Opened under what the other was lent, which it then gives back: the server
+    // is to know the folder the file is in, or it lends nothing at all.
     // Another holds a file open beside: no folder above `t` is lent here.
-    fs::write(export.join("s-above").join("pin"), b"pin")?;
     let pinned = File::open(other.join("s-above").join("pin"))?;
     let unlent = dir.join("unlent");
     fs::write(&unlent, b"")?;
@@ -1469,11 +1468,15 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "putoff" => {
-            linked_once(dir, &in_b("linking"), &export.join("linking"))?;
-            renamed_above(dir, &in_b("above"), &export.join("above"))?;
-            let across = export.join("across");
+            // All of it before anything is lent: a mount lent the root is not
+            // told of what is made at the server behind it.
+            let (above, across) = (export.join("above"), export.join("across"));
+            fs::create_dir_all(above.join("s-above").join("t"))?;
+            fs::write(above.join("s-above").join("pin"), b"pin")?;
             fs::create_dir_all(across.join("one"))?;
             fs::create_dir_all(across.join("two"))?;
+            linked_once(dir, &in_b("linking"), &export.join("linking"))?;
+            renamed_above(dir, &in_b("above"), &above)?;
             renamed_across(&dir.join("v").join("across"), &in_b("across"), &across)
         }
         "answerable" => only_what_runs(&in_a("answerable"), &export.join("answerable")),

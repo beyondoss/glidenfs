@@ -571,6 +571,7 @@ fn taken_table(
         touched,
         kept: Kept::default(),
         indexes: Indexes::charged(Arc::clone(account)),
+        waiting: HashSet::new(),
         flushes: carried
             .flushes
             .into_iter()

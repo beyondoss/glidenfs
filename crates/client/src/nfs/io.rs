@@ -4,8 +4,9 @@
 //! Every WRITE is stable: on the server's disk when it is answered. Nothing
 //! written is kept, and nothing is read ahead: the guest's kernel does that.
 use super::{
-    Class, Client, Cred, Error, OpenId, Result, Session, SessionId, Stateid,
+    Class, Client, Cred, Error, OpenId, Result, SessionId, Stateid,
     compound::Ops,
+    establish::Whole,
     open::Target,
     session::{Answer, Backoff, Finished, Patience, Pending},
 };
@@ -166,7 +167,7 @@ impl Client {
             let finished = self.finish_waiting(&mut pending)?;
             drop(pending);
             match finished {
-                Finished::Reply(answer) => {
+                Finished::Reply(answer) | Finished::Unasked(answer) => {
                     let count = write_result(&answer, OpCode::Append)?;
                     if count == 0 && !rest.is_empty() {
                         return Err(Error::Protocol("a WRITE that took nothing"));
@@ -178,15 +179,15 @@ impl Client {
                     }
                     continue;
                 }
-                Finished::Gone { old, repeatable } => {
+                Finished::Gone { old, again } => {
                     self.recover(old)?;
-                    if !repeatable {
+                    if again.is_none() {
                         return Err(Error::Indeterminate);
                     }
                 }
                 Finished::Later(_) if rest.len() == data.len() => return Err(Error::Later),
                 // Part of it is written: the rest is waited for here.
-                Finished::Later(_) | Finished::Again => {}
+                Finished::Later(_) | Finished::Again(_) => {}
             }
             // Every way here, the part just sent did not run.
             if !backoff.wait() {
@@ -201,13 +202,7 @@ impl Client {
     /// The parts of `data`, several in flight. However it ends, no part is
     /// still on its way to the server when it returns, so that it cannot land
     /// on a later write.
-    fn write_round(
-        &self,
-        session: Session,
-        open: OpenId,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Round> {
+    fn write_round(&self, session: Whole, open: OpenId, offset: u64, data: &[u8]) -> Result<Round> {
         let mut out = VecDeque::new();
         let round = self.write_parts(&mut out, session, open, offset, data);
         for (_, mut pending) in out {
@@ -220,7 +215,7 @@ impl Client {
     fn write_parts<'a>(
         &self,
         out: &mut VecDeque<(Part<'a>, Pending)>,
-        session: Session,
+        session: Whole,
         open: OpenId,
         offset: u64,
         data: &'a [u8],
@@ -264,8 +259,8 @@ impl Client {
             let finished = self.finish(&mut pending)?;
             drop(pending);
             let answer = match finished {
-                Finished::Reply(answer) => answer,
-                Finished::Again => return Ok(Round::Again(None)),
+                Finished::Reply(answer) | Finished::Unasked(answer) => answer,
+                Finished::Again(_) => return Ok(Round::Again(None)),
                 Finished::Later(_) => return Err(Error::Later),
                 Finished::Gone { old, .. } => return Ok(Round::Again(Some(old))),
             };

@@ -99,6 +99,28 @@ impl Refreshed {
     }
 }
 
+/// What is known of the names of a node, made by [`Tree::naming`]. A count of
+/// links alone does not say it: a file whose names are not known here has no
+/// name here and is not deleted, and the server counts the hidden name it
+/// keeps a deleted file under for its opens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Naming {
+    /// No name is left and none is given again: only its opens keep it.
+    Deleted,
+    /// Every name it has is known.
+    Named {
+        /// The chain of each, as [`Tree::named_chains`] gives them.
+        names: Vec<Chain>,
+        /// How many the file system says it has; a folder has one.
+        links: u32,
+    },
+    /// It has names that are not known here: these are the ones that are.
+    NamesUnknown {
+        /// The chain of each that is.
+        names: Vec<Chain>,
+    },
+}
+
 #[derive(Default)]
 struct Names {
     by_name: BTreeMap<Arc<[u8]>, NodeId>,
@@ -544,6 +566,31 @@ impl Tree {
         all
     }
 
+    /// Whether `node` is [`Naming::Deleted`], for who needs no more: its names
+    /// are not looked at.
+    pub fn deleted(&self, node: NodeId) -> Option<bool> {
+        self.nodes.get(&node).map(|known| known.now.links == 0)
+    }
+
+    /// What is known of the names of `node`; none for a node not known.
+    pub fn naming(&self, node: NodeId) -> Option<Naming> {
+        if self.deleted(node)? {
+            return Some(Naming::Deleted);
+        }
+        let attr = self.nodes.get(&node)?.now;
+        // A folder's other links are the folders in it, not names of it.
+        let links = match attr.kind {
+            FileType::Directory => 1,
+            _ => attr.links,
+        };
+        let names = self.named_chains(node);
+        Some(if (names.len() as u64) < u64::from(links) {
+            Naming::NamesUnknown { names }
+        } else {
+            Naming::Named { names, links }
+        })
+    }
+
     /// What `node` shows now.
     pub fn attr(&self, node: NodeId) -> Option<Attr> {
         self.nodes.get(&node).map(|known| known.now)
@@ -676,16 +723,16 @@ impl Tree {
         let held_open = server.fileid != ours
             && server.kind != FileType::Directory
             && (!known.opens.is_empty() || open());
+        // A file without a name never has one again. The server keeps one
+        // that is open here under a name of its own, and counts that.
+        let links = match self.deleted(node) {
+            Some(true) => 0,
+            Some(false) | None => server.links,
+        };
         let shown = Attr {
             fileid: if held_open { ours } else { server.fileid },
             modified: cache::shown(before, told(&server)).mtime,
-            // A file without a name never has one again. The server keeps one
-            // that is open here under a name of its own, and counts that.
-            links: if known.now.links == 0 {
-                0
-            } else {
-                server.links
-            },
+            links,
             ..server
         };
         if known.record.base != shown {
@@ -846,8 +893,8 @@ impl Tree {
     /// looked in.
     pub fn keep_forgotten(&mut self, node: NodeId) -> Result<()> {
         let known = self.nodes.get(&node);
-        if let Some(known) = known.filter(|known| self.unused(node, known)) {
-            if known.now.links == 0 {
+        if known.is_some_and(|known| self.unused(node, known)) {
+            if self.deleted(node) == Some(true) {
                 self.evict(node)?;
                 return Ok(());
             }
@@ -1039,7 +1086,8 @@ impl Tree {
     pub fn closed(&mut self, node: NodeId, id: u64) -> Result<bool> {
         let known = self.known(node)?;
         known.opens.remove(&id);
-        Ok(known.opens.is_empty() && known.now.links == 0)
+        let last = known.opens.is_empty();
+        Ok(last && self.deleted(node) == Some(true))
     }
 
     /// Whether a change that takes `node`'s last name must have it kept.
