@@ -50,13 +50,18 @@ pub fn answer(whole: bool, listed: bool) -> (result: Indexed)
     Indexed { complete: whole, holds: whole && listed }
 }
 
+/// What [`passes`] answers: only past one that waits, and was lent later.
+pub open spec fn goes_past(mine: GrantId, other: GrantId, waits: bool) -> bool {
+    waits && mine.0 < other.0
+}
+
 /// Whether the give-back of grant `mine`, of a file with no known folder,
 /// goes past the grant `other`. Only where that one `waits` too: its holder
 /// told the server that it is ready to give it back, so nothing more is
 /// answered under it. Of two that wait, the one lent first goes.
 pub fn passes(mine: GrantId, other: GrantId, waits: bool) -> (result: bool)
     ensures
-        result <==> waits && mine.0 < other.0,
+        result == goes_past(mine, other, waits),
 {
     waits && mine.0 < other.0
 }
@@ -71,8 +76,11 @@ pub proof fn one_goes(waiting: Seq<GrantId>) -> (first: int)
     ensures
         0 <= first < waiting.len(),
         forall|other: int|
-            0 <= other < waiting.len() && other != first ==> waiting[first].0 < (
-            #[trigger] waiting[other]).0,
+            0 <= other < waiting.len() && other != first ==> goes_past(
+                waiting[first],
+                #[trigger] waiting[other],
+                true,
+            ),
     decreases waiting.len(),
 {
     if waiting.len() == 1 {
