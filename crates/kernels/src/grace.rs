@@ -267,6 +267,12 @@ pub enum Request {
     Reclaim,
     /// Any other state-changing request.
     New,
+    /// An open or lock the client's mount already holds under a lent folder,
+    /// given to the server while it waits for reclaims. Nothing is lent in
+    /// that time, so the loan stood before the restart and has kept every
+    /// other client out: it is no new claim on the file, and it waits for
+    /// nobody, or a reclaim waiting for that folder would wait for it.
+    Held,
 }
 
 /// Whether SEQUENCE reports SEQ4_STATUS_RESTART_RECLAIM_NEEDED to this client
@@ -305,7 +311,8 @@ pub enum Io {
 /// done safely". `admit` gives no new state while any client is waited for,
 /// so every open held then was reclaimed in this instance, and granted beside
 /// every other reclaim: a reclaim that would forbid its I/O already conflicts
-/// with the open. Byte-range locks do not block I/O on this server.
+/// with the open. One given under a lent folder (`Request::Held`) was held
+/// before the restart, as a reclaimed one was. Byte-range locks do not block I/O on this server.
 pub fn io(waiting: bool, under: Under) -> (result: Io)
     ensures
         result is Wait <==> (waiting && under is NoState),
@@ -325,12 +332,12 @@ pub fn admit(who: Standing, request: Request) -> (result: Admission)
         result is NoGrace <==> (request is Reclaim && (who.complete || !who.pending
             || who.record != Some(Kind::Eligible))),
         result is Wait <==> (request is New && (!who.complete || who.waiting)),
-        result is First <==> (request is New && who.complete && !who.waiting
+        result is First <==> ((request is Held || request is New && who.complete && !who.waiting)
             && who.record == Some(Kind::Participant)),
-        result is Ordinary <==> (request is New && who.complete && !who.waiting
-            && who.record == Some(Kind::Eligible)),
-        result is Inconsistent <==> (request is New && who.complete && !who.waiting
-            && who.record is None),
+        result is Ordinary <==> ((request is Held || request is New && who.complete
+            && !who.waiting) && who.record == Some(Kind::Eligible)),
+        result is Inconsistent <==> ((request is Held || request is New && who.complete
+            && !who.waiting) && who.record is None),
 {
     let open = !who.complete;
     match request {
@@ -341,14 +348,11 @@ pub fn admit(who: Standing, request: Request) -> (result: Admission)
                 Admission::NoGrace
             }
         },
-        Request::New => if !who.complete || who.waiting {
-            Admission::Wait
-        } else {
-            match who.record {
-                Some(Kind::Eligible) => Admission::Ordinary,
-                Some(Kind::Participant) => Admission::First,
-                None => Admission::Inconsistent,
-            }
+        Request::New if !who.complete || who.waiting => Admission::Wait,
+        Request::New | Request::Held => match who.record {
+            Some(Kind::Eligible) => Admission::Ordinary,
+            Some(Kind::Participant) => Admission::First,
+            None => Admission::Inconsistent,
         },
     }
 }

@@ -268,7 +268,8 @@ impl<T: Types> State<T> {
                 owner,
                 share,
                 reclaim,
-            } => self.open_by_handle(ctx, key, &owner, share, reclaim),
+                held,
+            } => self.open_by_handle(ctx, key, &owner, share, reclaim, held),
             Op::Close { stateid, .. } => self.close(ctx, key, stateid),
             Op::Downgrade { stateid, share, .. } => self.downgrade(key, stateid, share),
             op @ (Op::Lock { .. } | Op::LockTest { .. } | Op::Unlock { .. }) => {
@@ -349,6 +350,7 @@ impl<T: Types> State<T> {
                 length,
                 write,
                 reclaim,
+                held,
             } => {
                 let wanted = Wanted {
                     locker: &locker,
@@ -356,6 +358,7 @@ impl<T: Types> State<T> {
                     length,
                     write,
                     reclaim,
+                    held,
                 };
                 self.lock(ctx, key, wanted)
             }
@@ -376,6 +379,7 @@ impl<T: Types> State<T> {
                     length,
                     write,
                     reclaim: false,
+                    held: false,
                 };
                 self.lock_test(ctx, key, wanted)
             }

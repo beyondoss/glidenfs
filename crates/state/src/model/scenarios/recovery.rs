@@ -54,6 +54,7 @@ pub fn scenarios() -> Vec<Scenario> {
                         length: 4,
                         write: true,
                         reclaim: true,
+                        held: false,
                     },
                     Op::ReclaimComplete,
                 ],
@@ -101,6 +102,7 @@ pub fn scenarios() -> Vec<Scenario> {
                         length: 4,
                         write: true,
                         reclaim: true,
+                        held: false,
                     },
                     read(StateId::CURRENT),
                 ],
@@ -308,6 +310,7 @@ fn resumes() -> Vec<Scenario> {
         length: 4,
         write: true,
         reclaim: true,
+        held: false,
     };
     let reclaim = [PF0, reclaim_open(BOTH, 0), relock, Op::ReclaimComplete];
     let mut s = base(

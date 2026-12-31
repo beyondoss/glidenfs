@@ -1307,7 +1307,10 @@ impl Model for Owned {
                 },
             ),
             Property::sometimes(CIRCLE, |_, w: &World| {
-                w.adopt_refused_by_grace && w.waited_for_other && w.ran_out & RAN_OUT_HOLDER != 0
+                w.adopted_in_grace
+                    && w.waited_for_other
+                    && w.ran_out == 0
+                    && w.holders.iter().all(|s| s.half.is_empty())
             }),
             Property::sometimes(LINKED_BACK, |m: &Owned, w: &World| {
                 m.0.linked && w.instance > 0 && w.opened[0] && w.holders[0].half.is_empty()
@@ -1358,7 +1361,7 @@ impl Model for Owned {
                     && w.holders.iter().all(|s| s.half.is_empty())
             }),
             Property::sometimes(ADOPT_IN_GRACE, |_, w: &World| {
-                w.adopt_refused_by_grace && !w.grace && w.server.grants.is_empty()
+                w.adopted_in_grace && w.server.grants.is_empty()
             }),
             Property::sometimes(TABLE_GONE, |m: &Owned, w: &World| {
                 m.0.forgets_table && w.instance > 0 && !w.grace && w.owns(w.owner(0))
@@ -1391,7 +1394,7 @@ const PLAIN_RAN_OUT: &str = "grace ends on the plain client's reclaim";
 const PLAIN_WAITED: &str = "a plain client's reclaim waits for a grant and is made";
 const KEPT_WAITED: &str = "a reclaim waits beside a deleted file";
 const KEPT_RECLAIMED: &str = "a deleted file still open is reclaimed";
-const ADOPT_IN_GRACE: &str = "an ADOPT refused during grace is made after it";
+const ADOPT_IN_GRACE: &str = "a folder is handed back while reclaims are waited for";
 const TABLE_GONE: &str = "a folder is lent by a server that found no table";
 const WALKED: &str = "a reclaim waits until an index is walked";
 const LINKED_BACK: &str = "a file with two names is given back after a restart";
@@ -1399,7 +1402,7 @@ const MOVED_AWAY: &str = "a folder is lent again after its open file moved";
 const DISK_FILLED: &str = "a log disk fills and every folder goes back";
 const UNTOLD: &str = "a grant nobody could be told of is lent again";
 const STOPPED_LENDING: &str = "a restart that lends no more, and its grants come back";
-const CIRCLE: &str = "a reclaim and an ADOPT wait for one another until grace ends";
+const CIRCLE: &str = "a reclaim that waits for a folder is made once it is handed back";
 const SPOILED: &str = "an index is given up after it was wanted";
 
 /// The bits of [`World::together`].

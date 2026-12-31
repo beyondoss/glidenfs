@@ -5,6 +5,7 @@ use super::{Claimants, Held, Holding, Kind, Named, Wants};
 use crate::bounded::Weigh;
 use crate::op::{Locker, MAX_OWNER, StateId};
 use crate::plan::Table;
+use crate::recovery::asked;
 use crate::reply::{Res, Status};
 use crate::room::Room;
 use crate::session::Next;
@@ -92,6 +93,7 @@ pub(crate) struct Wanted<'a> {
     pub length: u64,
     pub write: bool,
     pub reclaim: bool,
+    pub held: bool,
 }
 
 impl<T: Types> State<T> {
@@ -250,7 +252,9 @@ impl<T: Types> State<T> {
         let (Some(file), Some(client)) = (self.current(key), self.client_of(key)) else {
             return Next::fail(Status::NoFileHandle);
         };
-        if let Some(next) = self.refused_by_grace(ctx.now, client, wanted.reclaim) {
+        if let Some(next) =
+            self.refused_by_grace(ctx.now, client, asked(wanted.reclaim, wanted.held))
+        {
             return next;
         }
         let Some(want) = range(wanted.offset, wanted.length, wanted.write) else {
@@ -272,7 +276,9 @@ impl<T: Types> State<T> {
             }
             return self.denial(id, held, want);
         }
-        if let Some(next) = self.record_eligible(ctx, key, client, wanted.reclaim) {
+        if let Some(next) =
+            self.record_eligible(ctx, key, client, asked(wanted.reclaim, wanted.held))
+        {
             return next;
         }
         match claimants {
