@@ -37,7 +37,7 @@ use glidenfs_kernels::{
 };
 use glidenfs_state::ClientId;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io,
     sync::{
@@ -571,6 +571,7 @@ fn taken_table(
         touched,
         kept: Kept::default(),
         indexes: Indexes::charged(Arc::clone(account)),
+        waiting: HashSet::new(),
         flushes: carried
             .flushes
             .into_iter()

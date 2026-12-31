@@ -643,6 +643,11 @@ impl super::Table {
         let conn = peer.conn;
         self.clients.insert(owner, peer.client);
         self.heard.insert(owner, now);
+        // It says again what it is ready to give back.
+        let theirs = self.server.grants.iter().filter(|g| g.owner == owner);
+        for grant in theirs {
+            self.waiting.remove(&grant.number);
+        }
         let old = self.peers.insert(owner, peer).filter(|o| o.conn != conn);
         self.peers
             .retain(|other, peer| *other == owner || peer.conn != conn);

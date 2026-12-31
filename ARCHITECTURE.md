@@ -2469,8 +2469,16 @@ until a name in the folder moves or goes or the grant ends.
   other owner may hold a grant it may lie under, as the indexes tell. Without
   them every other grant was in the way, and two holders that gave back a hard
   link each waited for one another until both were ended and their locks lost.
-  That can still happen where a folder is too large to index
-  (`index_refused`). A page asked again changes nothing.
+  A folder too large to index (`index_refused`) is still in the way, so of
+  give-backs that wait here at once the one lent first goes past the others
+  ([`passes`](crates/kernels/src/ownership/parents.rs), Verus: one of any that
+  wait can go). Nothing changes under them meanwhile: a holder answers nothing
+  under a grant it is giving back. A holder with several to give back asks for
+  each in turn. A page asked again changes nothing. A wait that does not go
+  through ADOPT is not reached: after a server restart a holder hands nothing
+  over before its client has reclaimed, and a reclaim of a file whose folder is
+  not known waits for another's grant like any plain request. Where folders are
+  too large to index, two holders can then still wait until their grants end.
   The holder then looks each file it handed over up by name, on a thread
   nothing waits for: a listing does not tell the server which folder a file is
   in, and beside an open file it cannot place it lends nobody anything.

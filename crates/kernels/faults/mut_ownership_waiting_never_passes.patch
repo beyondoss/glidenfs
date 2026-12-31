@@ -1,0 +1,12 @@
+verus: refused
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -63,7 +63,7 @@
+     ensures
+         result == goes_past(mine, other, waits),
+ {
+-    waits && mine.0 < other.0
++    false
+ }
+ 
+ /// Give-backs never all wait for one another: of any that wait, one goes past

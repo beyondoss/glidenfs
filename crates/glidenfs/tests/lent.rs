@@ -165,7 +165,7 @@ fn mount_of(dir: &Path, folder: &Path) -> io::Result<String> {
 /// need not be lent to this mount, and a path through one that is not asks the
 /// server. The path holds while the descriptor is open.
 fn within(folder: &Path) -> io::Result<(File, PathBuf)> {
-    let held = File::open(folder)?;
+    let held = File::open(folder).map_err(at(folder))?;
     let path = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
     Ok((held, path))
 }
@@ -184,12 +184,13 @@ fn borrow(folder: &Path) -> io::Result<()> {
         let probe = folder.join(format!("probe{attempt}"));
         let (_held, path) = within(folder)?;
         let made = path.join(format!("probe{attempt}"));
-        let alone = without_server(move || fs::write(made, b"probe"))?;
-        fs::remove_file(&probe)?;
+        let alone = without_server(move || fs::write(made, b"probe")).map_err(at(&probe))?;
+        fs::remove_file(&probe).map_err(at(&probe))?;
         if alone.is_some() {
             let before = counts::read(&dir, &mount)?;
-            fs::File::create(&probe)?.sync_all()?;
-            fs::remove_file(&probe)?;
+            let made = fs::File::create(&probe).map_err(at(&probe))?;
+            made.sync_all().map_err(at(&probe))?;
+            fs::remove_file(&probe).map_err(at(&probe))?;
             let after = counts::read(&dir, &mount)?;
             if after.0 > before.0 && after.1 == before.1 {
                 return Ok(());
@@ -940,6 +941,7 @@ fn parent() -> io::Result<()> {
         dir.join("export"),
         server.root().as_os_str().as_encoded_bytes(),
     )?;
+    rare::unplaced_made(&server.root().join("v000"))?;
     let a = mounted(&dir, "a", server.address())?;
     let b = mounted(&dir, "b", server.address())?;
     // First: it makes its folders behind the server's back, which is sound only

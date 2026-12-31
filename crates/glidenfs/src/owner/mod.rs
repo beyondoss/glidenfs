@@ -158,6 +158,9 @@ pub(crate) struct Table {
     touched: HashMap<OwnerId, Touched>,
     kept: Kept,
     pub(crate) indexes: Indexes,
+    /// Grants whose ADOPT was told to wait: their holders answer nothing more
+    /// under them.
+    waiting: HashSet<GrantId>,
     /// What the kernel asked to have made durable and nobody has taken yet.
     flushes: Vec<(OwnerId, Position)>,
     /// The mark HELLO answers each owner whose log was read from disk: read
@@ -287,6 +290,7 @@ impl Ownership {
             touched: HashMap::new(),
             kept: Kept::default(),
             indexes: Indexes::charged(Arc::clone(&account)),
+            waiting: HashSet::new(),
             flushes: Vec::new(),
             marks: HashMap::new(),
             sleepers: HashMap::new(),

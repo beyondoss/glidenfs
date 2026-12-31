@@ -17,7 +17,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     GrantId, Node, OwnerId, Principal, is_covered,
-    parents::{Indexed, answer, index_room, places},
+    parents::{Indexed, answer, index_room, passes, places},
     server::Grant,
 };
 use std::{
@@ -168,12 +168,26 @@ impl Indexes {
 
 impl Table {
     /// Where a request of `who` on `nodes` is asked, `lost` being the inodes of
-    /// those with an empty chain.
-    pub(super) fn asked_at(&mut self, who: OwnerId, nodes: &[Node], lost: &[u64]) -> Vec<Node> {
+    /// those with an empty chain. `giving`: it gives this grant back, and
+    /// need not wait for one it goes past.
+    pub(super) fn asked_at(
+        &mut self,
+        who: OwnerId,
+        nodes: &[Node],
+        lost: &[u64],
+        giving: Option<GrantId>,
+    ) -> Vec<Node> {
         let grants = &self.server.grants;
         let index: Vec<Indexed> = grants
             .iter()
-            .map(|g| self.indexes.of(g.number, lost))
+            .map(|g| {
+                let waits = self.waiting.contains(&g.number);
+                if giving.is_some_and(|mine| passes(mine, g.number, waits)) {
+                    answer(true, false)
+                } else {
+                    self.indexes.of(g.number, lost)
+                }
+            })
             .collect();
         let mut asked: Vec<Node> = nodes
             .iter()
