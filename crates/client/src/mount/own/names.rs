@@ -110,7 +110,7 @@ impl Mount {
             grant_over(&state, &rule::chain(&state, folder))
         };
         let Some(grant) = grant else { return Ok(None) };
-        if !self.fill(asked, folder, grant)? {
+        if !self.vouched(asked, folder, grant)? || !self.fill(asked, folder, grant)? {
             return Ok(None);
         }
         self.freshen(asked, folder, grant)?;
@@ -137,8 +137,17 @@ impl Mount {
         let Some(grant) = held else {
             return Ok(None);
         };
+        if !self.vouched(asked, asked.node, grant)? {
+            return Ok(None);
+        }
         self.freshen(asked, asked.node, grant)?;
         Ok(Some(grant))
+    }
+
+    /// [`Mount::vouch`], once a grant: what is fresh under it was looked at
+    /// through names listed or made under it.
+    fn vouched(&self, asked: &Asked<'_, '_>, node: NodeId, grant: GrantId) -> Result<bool, Step> {
+        Ok(self.owner.state().tree.is_fresh(node, grant) || self.vouch(asked, node, grant)?)
     }
 
     pub(super) fn own_lookup(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Owned {
@@ -476,6 +485,10 @@ impl Mount {
         let Some(grant) = self.filled(asked, folder)? else {
             return self.to_server_after_all(asked, subject);
         };
+        // Its other names, which the folder's listing says nothing of.
+        if !self.vouched(asked, node, grant)? {
+            return self.to_server_after_all(asked, subject);
+        }
         self.freshen(asked, node, grant)?;
         let mut state = self.owner.state();
         let attr = state

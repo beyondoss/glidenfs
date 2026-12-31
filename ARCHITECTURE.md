@@ -2184,6 +2184,15 @@ reply, the grant over the node is still held, the node was taken under it, and
 the holder has recorded the lend under every grant over a name of the node
 (none of them going back).
 
+**A name learnt under an earlier grant claims nothing.** While a folder was
+not lent, others may have moved a file this mount has open out of it, and a
+program goes on using the open without looking the name up. So before a node
+is answered for under a grant it was not taken under, every folder from the
+lent one down to it is listed again (`Mount::vouch`); a node the listings no
+longer name goes to the server. Claimed by the old name, its change would be
+refused (`Reach::Refuse`) and end the log, and every open under the folder
+would answer EIO.
+
 **Nothing holds a lent folder while it waits for the server to be ready.** A
 request the server puts off ends its crossing and is made again as a new one,
 decided again: what it waits for may be a folder lent to the holder itself,
