@@ -112,7 +112,7 @@ impl Mount {
         owner: u64,
         lock: Lock,
     ) -> Owned {
-        if self.client.local(OpenId(file)).is_none() || self.current(asked)?.is_none() {
+        if self.client.local(OpenId(file)).is_none() {
             return self.to_server_after_all(asked, Subject::Object(asked.node));
         }
         let closing = self.closing(asked);
@@ -157,9 +157,6 @@ impl Mount {
         if lock.kind == LockKind::Unlock {
             self.release_of(node, owner, range(lock))?;
             return Ok(Some(Reply::Data(Vec::new())));
-        }
-        if self.current(asked)?.is_none() {
-            return self.to_server_after_all(asked, Subject::Object(node));
         }
         let closing = self.closing(asked);
         // Checked and recorded under one lock, so that two owners cannot both
