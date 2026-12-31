@@ -119,7 +119,6 @@ fn open_fh(access: u32, deny: u32) -> Op {
         owner: owner(),
         share: Share { access, deny },
         reclaim: false,
-        held: false,
     }
 }
 
@@ -128,7 +127,6 @@ fn reclaim_open(access: u32, deny: u32) -> Op {
         owner: owner(),
         share: Share { access, deny },
         reclaim: true,
-        held: false,
     }
 }
 
@@ -154,7 +152,6 @@ fn lock(open: StateId, offset: u64, length: u64) -> Op {
         length,
         write: true,
         reclaim: false,
-        held: false,
     }
 }
 

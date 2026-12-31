@@ -1,7 +1,7 @@
 //! Stateright drives `ownership::server::step`, `ownership::holder::call` and
-//! `ownership::holder::step` against two holders, one plain NFS client, a server disk, a network that
-//! loses, repeats and reorders, and a platform that pauses, resumes, copies
-//! and stops.
+//! `ownership::holder::step` against two or three holders, one plain NFS
+//! client, a server disk, a network that loses, repeats and reorders, and a
+//! platform that pauses, resumes, copies and stops.
 //!
 //! The tree is the folder `d` with the file `f` and the folder `e` with the
 //! file `g`, and a second folder for another name of `f`. Each scenario
@@ -17,16 +17,16 @@
 //! Two take backs may wait for one another. A restarted server's holders
 //! reclaim their opens and locks as any client's request, and an ADOPT of a
 //! file it cannot place asks as one does: each may be told to wait for the
-//! other's grant. The liveness rule finds a circle of them. Known to be left:
-//! an ADOPT refused during grace, while a reclaim of a file with no name waits
-//! for that holder's grant, its index given up. Grace's deadline ends it, and
-//! the reclaimer loses, told.
+//! other's grant. The liveness rule finds a circle of them. During grace an
+//! ADOPT is no new state and waits for no other grant, or a reclaim that waits
+//! for its grant would wait for it.
 //!
 //! What each transition stands for in the code is in `INVENTORY.md`, and what
-//! is left out of the kernels in `ownership`'s header. Also left out: a third
-//! holder; a sandbox's death closing what it had open; the order in which the
-//! server's sweep reads the grants and the opens (one step here, as under the
-//! owner's log); which names a walk puts in an index (here all of them); the
+//! is left out of the kernels in `ownership`'s header. A third holder is in
+//! two scenarios. Also left out: a sandbox's death closing what it had open;
+//! the order in which the server's sweep reads the grants and the opens (one
+//! step here, as under the owner's log); which names a walk puts in an index
+//! (here all of them; `index_model.rs` has a change beside a walk); the
 //! holder's lookup after the server cannot place its change; and the waits for
 //! a grant since gone, which run out by themselves.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
@@ -52,8 +52,8 @@ use glidenfs_kernels::ownership::{
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
 use world::{
-    Action, At, Change, Claim, Flight, IDS, Item, Keep, Msg, Paused, Scenario, Side, World, id_of,
-    oid,
+    Action, At, Change, Claim, Flight, HOLDERS, IDS, Item, Keep, Msg, Paused, Scenario, Side,
+    World, id_of, oid,
 };
 
 struct Owned(Scenario);
@@ -66,7 +66,7 @@ const ROUNDS: usize = 10;
 impl Owned {
     /// The second holder of a copy scenario does not run before the copy.
     fn unborn(&self, w: &World, h: usize) -> bool {
-        h == 1 && self.0.copies > 0 && w.left.copies == self.0.copies
+        h >= self.0.holders() || h == 1 && self.0.copies > 0 && w.left.copies == self.0.copies
     }
 
     /// The world with [`Scenario::lent`] lent, and each holder's file opened.
@@ -98,8 +98,8 @@ impl Owned {
             lend(&mut w, h, at);
         }
         assert_eq!(w.server.grants.len(), s.lent.len(), "not all were lent");
-        for h in 0..2 {
-            if s.opens && s.opens_of[h].is_some() {
+        for h in 0..s.holders() {
+            if s.opens && s.opens_of(h).is_some() {
                 go(&mut w, Action::Open(h));
                 assert!(w.holders[h].under.is_some(), "not opened under a grant");
             }
@@ -107,7 +107,7 @@ impl Owned {
         // The file is deleted while open, and the server takes it over as the
         // grant goes back: then it is lent again.
         for &(h, at) in s.lent {
-            if !s.deleted[h] {
+            if !s.deleted(h) {
                 continue;
             }
             go(&mut w, Action::Unlink(h, s.opened_by(h)));
@@ -159,13 +159,13 @@ impl Owned {
         // Nothing is borrowed before HELLO is answered.
         if side.asked > 0 && !side.announced && !side.greet && asks_for_folders(side) {
             out.extend(
-                s.asks[h]
+                s.asks(h)
                     .iter()
                     .filter(|at| holder::may_ask(&side.h, &at.node()))
                     .map(|&at| Action::Ask(h, at)),
             );
         }
-        for &at in s.files[h] {
+        for &at in s.files(h) {
             if w.left.writes > 0 {
                 out.push(Action::Write(h, at));
                 if s.borders && side.blocked.is_none() {
@@ -188,7 +188,7 @@ impl Owned {
         {
             out.push(Action::ShutHanded(h));
         }
-        for &at in s.files[h] {
+        for &at in s.files(h) {
             // A store is through a mapping, which holds its file open, under
             // a grant that is not yet asked back. Only `f` is opened.
             let mapped = at == At::F
@@ -205,7 +205,7 @@ impl Owned {
         if side.mapped.is_some() {
             out.push(Action::Back(h));
         }
-        for &at in s.files[h] {
+        for &at in s.files(h) {
             if s.looks {
                 out.push(Action::Look(h, at));
             }
@@ -222,7 +222,7 @@ impl Owned {
         if side.reopen && side.half.is_empty() {
             out.push(Action::Reopen(h));
         }
-        if s.opens && s.opens_of[h].is_some() && !side.open && !side.announced {
+        if s.opens && s.opens_of(h).is_some() && !side.open && !side.announced {
             out.push(Action::Open(h));
         }
         if s.reopens && side.open && side.mapped.is_none() && !side.announced {
@@ -231,7 +231,7 @@ impl Owned {
         if w.left.fsyncs > 0 && side.want < holder::log_end(&side.h).0 {
             out.push(Action::Fsync(h));
         }
-        if !side.locked && !side.announced && side.taken < s.locks[h] {
+        if !side.locked && !side.announced && side.taken < s.locks(h) {
             out.push(Action::Lock(h));
         }
         if side.locked && !side.no_session && (side.half.is_empty() || w.lock != Some(h)) {
@@ -290,7 +290,7 @@ impl Owned {
 
     fn platform_actions(&self, w: &World, h: usize, out: &mut Vec<Action>) {
         let side = &w.holders[h];
-        let present = !self.0.asks[h].is_empty() && !self.unborn(w, h);
+        let present = !self.0.asks(h).is_empty() && !self.unborn(w, h);
         if w.left.deaths > 0 && present && !side.dead {
             out.push(Action::Die(h));
         }
@@ -328,24 +328,24 @@ impl Owned {
     }
 
     /// One round of a fair run.
-    fn round(&self, w: &mut World, asks: &mut [Asks<Duration>; 2], tick: bool) {
+    fn round(&self, w: &mut World, asks: &mut [Asks<Duration>; HOLDERS], tick: bool) {
         let s = &self.0;
         let go = |w: &mut World, action: Action| {
             if let Some(next) = w.apply(s, action) {
                 *w = next;
             }
             // A writer that never stops never leaves its log empty.
-            for h in 0..2 {
+            for h in 0..w.holders.len() {
                 if s.nonstop
-                    && !s.files[h].is_empty()
+                    && !s.files(h).is_empty()
                     && w.holders[h].h.entries.is_empty()
-                    && let Some(next) = w.apply(s, Action::Write(h, s.files[h][0]))
+                    && let Some(next) = w.apply(s, Action::Write(h, s.files(h)[0]))
                 {
                     *w = next;
                 }
             }
         };
-        for h in 0..2 {
+        for h in 0..w.holders.len() {
             if w.holders[h].paused != Paused::No || self.unborn(w, h) {
                 continue;
             }
@@ -397,7 +397,7 @@ impl Owned {
                 }
             }
         }
-        for h in 0..2 {
+        for h in 0..w.holders.len() {
             if w.holders[h].paused == Paused::No {
                 go(w, Action::Replay(h));
                 if s.unanswered && w.ready(h) && w.holders[h].flight == Flight::Unsent {
@@ -436,7 +436,7 @@ impl Owned {
         }
         // A greedy holder asks again as soon as it has given back, ahead of
         // the waiter's retry.
-        for (h, ask) in asks.iter_mut().enumerate() {
+        for (h, ask) in asks.iter_mut().enumerate().take(w.holders.len()) {
             let side = &w.holders[h];
             if side.paused != Paused::No
                 || self.unborn(w, h)
@@ -447,7 +447,7 @@ impl Owned {
                 continue;
             }
             if side.h.grants.is_empty() {
-                for &at in s.asks[h] {
+                for &at in s.asks(h) {
                     // Its programs want the folder whether or not it is due.
                     w.holders[h].asked = w.holders[h].asked.max(1);
                     // As the client: the kernel says it may, then `Asks`.
@@ -571,7 +571,7 @@ fn exclusive(m: &Owned, w: &World) -> bool {
         let shared = used.into_iter().any(|b| w.file(b) == file && alone(1, b));
         let delegated = w.delegated.is_some_and(|d| w.file(d) == file);
         !(alone(0, at) && shared)
-            && (0..2).all(|h| {
+            && (0..w.holders.len()).all(|h| {
                 if !alone(h, at) {
                     return true;
                 }
@@ -693,7 +693,7 @@ fn running_owned(m: &Owned, w: &World) -> bool {
 /// R1 and R4: what a holder counts as saved is durable, and the server has a
 /// prefix of the holder's changes, in order.
 fn saved_and_ordered(_: &Owned, w: &World) -> bool {
-    (0..2).all(|h| {
+    (0..w.holders.len()).all(|h| {
         let side = &w.holders[h];
         let by = h as u64;
         let mine = |c: &&Change| c.by == by && c.epoch == side.epoch;
@@ -769,9 +769,11 @@ fn acts_locked(m: &Owned, w: &World, h: usize) -> bool {
 /// R5: one party can act under the lock, and a holder whose lock was given to
 /// another meanwhile never acts under it again.
 fn one_lock(m: &Owned, w: &World) -> bool {
-    let holding = (0..2).filter(|&h| acts_locked(m, w, h)).count();
+    let holding = (0..w.holders.len())
+        .filter(|&h| acts_locked(m, w, h))
+        .count();
     holding + usize::from(w.plain_locked) <= 1
-        && (0..2).all(|h| !(w.holders[h].stolen && acts_locked(m, w, h)))
+        && (0..w.holders.len()).all(|h| !(w.holders[h].stolen && acts_locked(m, w, h)))
 }
 
 /// A lock a program holds is at the server, or listed by its holder, or the
@@ -819,7 +821,7 @@ fn kept_within(m: &Owned, w: &World) -> bool {
 /// A deleted file a program still has open keeps its name, unless the program
 /// has been told it lost it.
 fn open_kept(_: &Owned, w: &World) -> bool {
-    (0..2).all(|h| {
+    (0..w.holders.len()).all(|h| {
         let side = &w.holders[h];
         let owner = w.owner(h);
         side.h.lost
@@ -861,7 +863,7 @@ fn given_back(m: &Owned, w: &World) -> bool {
 /// Every waiter is served.
 fn served(m: &Owned, w: &World) -> bool {
     let plain = w.waiting.is_none() || m.eventually(w, |w| w.waiting.is_none());
-    let fsyncs = (0..2).all(|h| {
+    let fsyncs = (0..w.holders.len()).all(|h| {
         let side = &w.holders[h];
         side.paused != Paused::No
             || holder::saved(&side.h, Position(side.want)) != Saved::NotYet
@@ -869,14 +871,14 @@ fn served(m: &Owned, w: &World) -> bool {
                 holder::saved(&w.holders[h].h, Position(w.holders[h].want)) != Saved::NotYet
             })
     });
-    let renames = (0..2).all(|h| {
+    let renames = (0..w.holders.len()).all(|h| {
         w.holders[h].paused != Paused::No
             || w.holders[h].blocked.is_none()
             || m.eventually(w, |w| w.holders[h].blocked.is_none())
     });
     // One that has a new NFS client and still wants or holds a folder is
     // known to the server again.
-    let known = (0..2).all(|h| {
+    let known = (0..w.holders.len()).all(|h| {
         let side = &w.holders[h];
         let wants = !side.h.grants.is_empty() || side.asked > 0;
         side.paused != Paused::No
@@ -885,7 +887,7 @@ fn served(m: &Owned, w: &World) -> bool {
             || m.eventually(w, |w| !w.holders[h].anew || w.holders[h].h.lost)
     });
     // A holder's own read, write or lock that was told to wait is answered.
-    let calls = (0..2).all(|h| {
+    let calls = (0..w.holders.len()).all(|h| {
         let kinds = [
             Kind::Read,
             Kind::Change {
@@ -901,7 +903,7 @@ fn served(m: &Owned, w: &World) -> bool {
         side.paused != Paused::No
             || side.dead
             || side.no_session
-            || m.0.files[h].iter().all(|&at| {
+            || m.0.files(h).iter().all(|&at| {
                 kinds.iter().all(|&kind| {
                     w.answer(&m.0, h, at, kind).1 != Answer::Wait || m.retried(w, h, at, kind)
                 })
@@ -920,7 +922,7 @@ fn served(m: &Owned, w: &World) -> bool {
             && side.blocked.is_none()
             && side.asked > 0
             // A folder with no name is never lent again.
-            && m.0.asks[h]
+            && m.0.asks(h)
                 .iter()
                 .any(|&at| !(w.vanished && m.0.vanishes == Some(at)))
             && side.h.seen.0 > 0
@@ -929,10 +931,10 @@ fn served(m: &Owned, w: &World) -> bool {
             && w.delegated.is_none()
             && !w.plain_locked
             && w.plain_open.is_none()
-            && !w.opened[1 - h]
+            && (0..w.holders.len()).all(|o| o == h || !w.opened[o])
             && side.half.is_empty()
             && w.moving.is_none()
-            && w.holders[1 - h].h.grants.is_empty()
+            && (0..w.holders.len()).all(|o| o == h || w.holders[o].h.grants.is_empty())
             && !w.ended.contains(&owner)
             && !w.failed.contains(&owner)
             // A log that takes nothing more is never granted on.
@@ -941,12 +943,12 @@ fn served(m: &Owned, w: &World) -> bool {
                     && (l.failed.is_some() || l.unsaved || l.ending || l.fenced.is_some())
             })
     };
-    let again = (0..2).all(|h| {
+    let again = (0..w.holders.len()).all(|h| {
         !wanted(w, h) || m.eventually(w, |w| !w.holders[h].h.grants.is_empty() || !wanted(w, h))
     });
     // A restarted server is given back every open and lock it is owed, before
     // it has ended any loan over the waiting.
-    let reclaimed = (0..2).all(|h| {
+    let reclaimed = (0..w.holders.len()).all(|h| {
         let side = &w.holders[h];
         let owner = w.owner(h);
         side.paused != Paused::No
@@ -960,7 +962,7 @@ fn served(m: &Owned, w: &World) -> bool {
 
 /// An announced pause completes without the bound while nothing fails.
 fn gives_back(m: &Owned, w: &World) -> bool {
-    (0..2).all(|h| {
+    (0..w.holders.len()).all(|h| {
         let side = &w.holders[h];
         !side.announced
             || side.paused != Paused::No
@@ -977,7 +979,7 @@ impl Model for Owned {
     }
 
     fn actions(&self, w: &World, out: &mut Vec<Action>) {
-        for h in 0..2 {
+        for h in 0..self.0.holders() {
             self.holder_actions(w, h, out);
             self.platform_actions(w, h, out);
         }
@@ -1196,7 +1198,7 @@ impl Model for Owned {
                 w.holders.iter().any(|side| side.again)
             }),
             Property::sometimes(CROSSED, |_, w: &World| {
-                (0..2).any(|h| w.ready(h)) && !w.holders[0].h.entries.is_empty()
+                (0..w.holders.len()).any(|h| w.ready(h)) && !w.holders[0].h.entries.is_empty()
             }),
             Property::sometimes(REOPENED, |_, w: &World| {
                 w.closed && w.holders[0].under.is_some()
@@ -1237,7 +1239,7 @@ impl Model for Owned {
                 w.claim == Some(Claim::Again) && lent
             }),
             Property::sometimes(ACROSS, |_, w: &World| {
-                (0..2).any(|h| {
+                (0..w.holders.len()).any(|h| {
                     w.ready(h)
                         && matches!(w.holders[h].blocked, Some((At::F, _)))
                         && w.owns(w.owner(h))
