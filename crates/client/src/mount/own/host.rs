@@ -689,4 +689,14 @@ impl Mount {
         let served = lock(&self.opens).values().any(|open| open.node == node);
         served || !self.client.locals_of(|of| of == node.0).is_empty()
     }
+
+    /// Whether a file has an open besides one, which a mapping can be of.
+    pub(in crate::mount) fn opened_twice(&self, node: NodeId) -> bool {
+        // As in `is_open`.
+        let served = lock(&self.opens)
+            .values()
+            .filter(|open| open.node == node)
+            .count();
+        served > 1 || served + self.client.locals_of(|of| of == node.0).len() > 1
+    }
 }

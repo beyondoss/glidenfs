@@ -39,11 +39,11 @@ impl Notifier {
         self.send(abi::NOTIFY_INVAL_INODE, &body)
     }
 
-    /// Forget `node`'s attributes, and its pages from the one holding byte
-    /// `from` to the end.
-    pub fn from(&self, node: u64, from: u64) -> io::Result<()> {
-        // ino, off and len: a len of 0 is to the end.
-        let body: [u8; 24] = abi::packed(&[&node.to_ne_bytes(), &from.to_ne_bytes(), &[0; 8]]);
+    /// Forget `node`'s attributes, and its pages over the `len` bytes from
+    /// `from`: every one from there with a `len` of 0.
+    pub fn range(&self, node: u64, from: u64, len: u64) -> io::Result<()> {
+        let body: [u8; 24] =
+            abi::packed(&[&node.to_ne_bytes(), &from.to_ne_bytes(), &len.to_ne_bytes()]);
         self.send(abi::NOTIFY_INVAL_INODE, &body)
     }
 

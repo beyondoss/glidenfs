@@ -60,6 +60,8 @@ pub(super) struct State {
     pub(super) asked: BTreeMap<u32, u64>,
     /// Files opened with `FOPEN_DIRECT_IO`.
     pub(super) direct: HashSet<u64>,
+    /// Each direct write whose pages were dropped before it was made.
+    pub(super) flushed: HashSet<(usize, u64)>,
     /// Files whose next READ is answered late.
     pub(super) slow: HashSet<u64>,
     /// Files whose every READ for mount `a` takes a moment.
