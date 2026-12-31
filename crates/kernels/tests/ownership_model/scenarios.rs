@@ -1321,7 +1321,7 @@ fn two_reclaim_in_folders_too_large_to_index() {
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[SERVED]);
+    check(scenario, &[TWO]);
 }
 
 /// A holder with two grants to give back, lent after the other holder's one,

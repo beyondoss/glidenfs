@@ -1984,9 +1984,9 @@ for a grant whose index may hold it is proven
 
 Where files cannot be placed, the model also asks that every give-back ends
 without an overdue owner being ended. The server's rule for which may go past
-another is the kernel's (`parents::passes`). The client's turn is
-`holder::adopt_turn`: the link writes the same rule out itself and does not call
-it yet.
+another is the kernel's (`parents::passes`), and the client's turn is
+`holder::adopt_turn`. A reclaim's LOOKUP is a step of its own, and what it
+places is `parents::touched`.
 
 A client process's link dies with it, so its successor learns what was lent from the
 answer to its HELLO. What that answer means is the kernel's
@@ -2492,11 +2492,13 @@ until a name in the folder moves or goes or the grant ends.
   wait can go). Nothing changes under them meanwhile: a holder answers nothing
   under a grant it is giving back. A holder with several to give back asks for
   each in turn. A page asked again changes nothing. A wait that does not go
-  through ADOPT is not reached: after a server restart a holder hands nothing
-  over before its client has reclaimed, and a reclaim of a file whose folder is
-  not known waits for another's grant like any plain request. Where folders are
-  too large to index, two holders can then still wait until their grants end. The model
-  keeps that as a known fault.
+  through ADOPT cannot go past: a reclaim of a file whose folder is not known
+  waits for another's grant like any plain request, and after a server restart
+  no file's folder is known. So before a file is reclaimed the client looks it
+  up by a name, which makes the server remember its folder; without that, two
+  holders whose folders are too large to index would wait for each other until
+  their grants ended. A file with more names than one, one with no name left and
+  one the mount knows no name of are not placed this way, and can still wait so.
   The holder then looks each file it handed over up by name, on a thread
   nothing waits for: a listing does not tell the server which folder a file is
   in, and beside an open file it cannot place it lends nobody anything.

@@ -1,0 +1,15 @@
+A file looked up by its one name is not placed: after a restart each reclaim of
+one waits for every folder lent that might hold it.
+verus: refused
+tests: two_reclaim_in_folders_too_large_to_index
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -310,7 +310,7 @@
+         !(links == 1 && remembered is Some) ==> result@.len() == 0,
+ {
+     match remembered {
+-        Some(chain) => if links == 1 {
++        Some(chain) => if links > 1 {
+             chain
+         } else {
+             Vec::new()
