@@ -61,6 +61,30 @@ pub enum Due {
     Renew,
 }
 
+/// Whether the owner link sends `due`, or with `None` asks for a folder, of a
+/// session whose opens and locks are `reclaimed` or not all yet. Before they
+/// are it says who this is and that it lives, and nothing more. HELLO is never
+/// held back: a reclaim of a file in a folder lent to this mount waits until
+/// the server has heard it.
+pub fn link_sends(reclaimed: bool, due: Option<Due>) -> (sends: bool)
+    ensures
+        sends <==> reclaimed || due matches Some(Due::Hello { .. }) || due matches Some(
+            Due::Renew,
+        ),
+{
+    reclaimed || matches!(due, Some(Due::Hello { .. }) | Some(Due::Renew))
+}
+
+/// Whether a process that starts reclaims before it lets its owner link run.
+/// Only with no session `held` by an earlier one, when there is nothing to
+/// reclaim: one left half reclaimed waits for the link, or the first call.
+pub fn connect_reclaims(held: bool) -> (first: bool)
+    ensures
+        first <==> !held,
+{
+    !held
+}
+
 /// `a + b`, or the last millisecond there is.
 pub open spec fn later(a: u64, b: u64) -> int {
     if a + b > u64::MAX {

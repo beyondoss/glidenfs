@@ -1,12 +1,12 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, BACK, BY_ID, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT,
-    DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED, HANDED_KEPT, KEPT, LAPSED,
-    LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST, MADE_UNDER, OPEN,
-    PAST, RACED, REBOOTED, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED,
-    REPLY_LOST, RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED,
-    SERVED, STREAMED, TWO, VANISHED, check,
+    ACROSS, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CLOSED, CRASH_AND_DROP,
+    CRASH_AND_DUP, CROSSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED, HANDED_KEPT,
+    KEPT, LAPSED, LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST,
+    MADE_UNDER, OPEN, PAST, RACED, REBOOTED, RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE,
+    REOPENED, REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN,
+    RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TAKEN_HALF, TWO, VANISHED, check, check_but,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -1184,4 +1184,142 @@ fn write_beside_a_rename() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, CROSSED]);
+}
+
+/// A program has a file open at the server when its folder is lent to the same
+/// mount, and the server restarts: the reclaim waits until the server has
+/// heard the mount's HELLO, which its link says meanwhile. Nothing is lost.
+#[test]
+fn a_reclaim_in_a_lent_folder() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 1,
+        opens: true,
+        opens_of: [Some(At::F), None],
+        restarts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, RECLAIMED_LENT]);
+}
+
+/// The same with the client's process dying before all is reclaimed: its
+/// successor runs its link and leaves the reclaim for after.
+#[test]
+fn a_reclaim_taken_over() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 1,
+        opens: true,
+        opens_of: [Some(At::F), None],
+        restarts: 1,
+        crashes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, TAKEN_HALF]);
+}
+
+/// Two holders, each with an open file the server cannot place, give their
+/// folders back: the indexes tell that neither may hold the other's.
+#[test]
+fn two_give_back_unplaced_files() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        plain: &[Use::Write(At::F), Use::Write(At::G)],
+        unplaced_opens: true,
+        indexed: true,
+        opens: true,
+        asked: 2,
+        calm: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SERVED, ADOPTED_BESIDE]);
+}
+
+/// The same with one folder too large to index: the other gives back after it.
+#[test]
+fn one_folder_too_large_to_index() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        refused: [false, true],
+        plain: &[Use::Write(At::F), Use::Write(At::G)],
+        unplaced_opens: true,
+        indexed: true,
+        opens: true,
+        asked: 2,
+        calm: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SERVED, ADOPT_WAITED]);
+}
+
+/// Known: with both folders too large to index, each ADOPT waits for the other
+/// grant, and only the end of an overdue owner frees them, with its loss.
+#[test]
+fn two_folders_too_large_to_index() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        refused: [true, true],
+        plain: &[Use::Write(At::F), Use::Write(At::G)],
+        unplaced_opens: true,
+        indexed: true,
+        opens: true,
+        asked: 2,
+        calm: true,
+        eager: true,
+        ..NOTHING
+    };
+    check_but(scenario, &[], &["every waiter is served"]);
+}
+
+/// The server restarts with a file open at it on each of two machines, neither
+/// open placed any more: each reclaim waits for the other's grant only until
+/// its index is walked.
+#[test]
+fn two_reclaim_after_a_restart() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        indexed: true,
+        opens: true,
+        restarts: 1,
+        asked: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[TWO]);
+}
+
+/// Known: the same with both folders too large to index. A restarted server
+/// places no open file, hard linked or not, so each reclaim waits for the
+/// other's grant, whose link gives nothing back until its own is reclaimed.
+#[test]
+fn two_reclaim_in_folders_too_large_to_index() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        refused: [true, true],
+        indexed: true,
+        opens: true,
+        restarts: 1,
+        asked: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check_but(scenario, &[], &["every waiter is served"]);
 }

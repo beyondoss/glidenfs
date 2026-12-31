@@ -108,7 +108,7 @@ use super::covers;
 pub use answers::{gone_there, has_grant, unheard_of};
 pub use answers::{hello_again, renewal, synced_events, welcome};
 pub use call::{Answer, CROSSINGS, Call, Kind, WriteBack, call, changing};
-pub use due::{Due, Why, due, next_due};
+pub use due::{Due, Why, connect_reclaims, due, link_sends, next_due};
 pub use keep::{heard, leaves, never_named, rolled_back, sets_aside, waits};
 #[cfg(verus_keep_ghost)]
 pub use log::owed;

@@ -220,6 +220,14 @@ pub struct Scenario {
     pub shuts: bool,
     /// The most of them the server keeps for one owner.
     pub keeps_most: u64,
+    /// The file each holder's program opens, where [`Scenario::opens`].
+    pub opens_of: [Option<At>; 2],
+    /// The server cannot place the files the programs open (hard links),
+    /// while it places the plain client's.
+    pub unplaced_opens: bool,
+    /// The folder lent to each holder is too large to index: its grant may
+    /// hold any file with no known folder.
+    pub refused: [bool; 2],
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -282,6 +290,9 @@ pub const NOTHING: Scenario = Scenario {
     unlinks: 0,
     shuts: false,
     keeps_most: 0,
+    opens_of: [Some(At::F), Some(At::F)],
+    unplaced_opens: false,
+    refused: [false, false],
 };
 
 /// What the plain client does.
@@ -529,6 +540,11 @@ pub struct Side {
     pub broke: bool,
     /// The server restarted: HELLO comes before anything else.
     pub greet: bool,
+    /// The restarted server does not yet have the opens and locks its NFS
+    /// client had there: no other call of it goes until they are reclaimed.
+    pub half: bool,
+    /// A new process took that over and reclaims before its link runs.
+    pub connecting: bool,
     /// Positions a new log at the server started past, none of them ours.
     pub skipped: u64,
     /// The largest position an fsync asked for.
@@ -720,6 +736,16 @@ pub struct World {
     pub held_ids: [BTreeSet<u64>; 2],
     /// A change that named a create by its id ran.
     pub named_by_id: bool,
+    /// An unplaced file was adopted while two folders were lent.
+    pub adopted_beside: bool,
+    /// An ADOPT, and a reclaim, was told to wait.
+    pub adopt_waited: bool,
+    pub reclaim_waited: bool,
+    /// A reclaim was made only after the server had ended the loan it was
+    /// under.
+    pub reclaimed_late: bool,
+    /// A new process took up a session half reclaimed.
+    pub taken_half: bool,
     /// The scenario's [`Scenario::window`].
     pub window: u64,
     pub broken: Option<&'static str>,
@@ -766,6 +792,8 @@ pub enum Action {
     Look(usize, At),
     /// A program opens `f`.
     Open(usize),
+    /// The NFS client asks for an open or lock it had again.
+    GiveAgain(usize),
     /// A program closes `f`.
     Close(usize),
     /// Another client renames `E` onto the name the plain client moves, or
@@ -832,6 +860,13 @@ pub enum Action {
     Copy,
 }
 
+impl Scenario {
+    /// The file holder `h`'s program opens, `f` where it opens none.
+    pub fn opened_by(&self, h: usize) -> At {
+        self.opens_of[h].unwrap_or(At::F)
+    }
+}
+
 impl World {
     pub fn new(s: &Scenario) -> World {
         // What lets [`World::apply`] drop what is spent of a grant's room
@@ -863,6 +898,8 @@ impl World {
             since: 0,
             broke: false,
             greet: false,
+            half: false,
+            connecting: false,
             skipped: 0,
             want: 0,
             paused: Paused::No,
@@ -895,6 +932,11 @@ impl World {
             answered: [None; 2],
             held_ids: [BTreeSet::new(), BTreeSet::new()],
             named_by_id: false,
+            adopted_beside: false,
+            adopt_waited: false,
+            reclaim_waited: false,
+            reclaimed_late: false,
+            taken_half: false,
             window: s.window,
             server: Server::new(LEASE),
             table_rooms: Vec::new(),

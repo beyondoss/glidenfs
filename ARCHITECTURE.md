@@ -1971,6 +1971,17 @@ change counts as applied only once it has run and as saved only once it is
 durable. The [model](crates/kernels/tests/ownership_model/main.rs) runs these
 functions; what it leaves out is listed in the module's header.
 
+The model also looks for takes back that wait for one another. A restarted
+server has its holders' opens and locks still to be reclaimed; a reclaim is
+asked like any request, at the folders the indexes tell, as a stranger's until
+the HELLO, and a new process may take over before it is made. An ADOPT of a
+file the server cannot place is asked the same way, and unanswered while another
+grant may hold it. What the link sends before all is reclaimed is the kernel's
+(`holder::link_sends`), and so is whether a process reclaims before its link
+runs (`holder::connect_reclaims`). That an access to an unplaced file waits only
+for a grant whose index may hold it is proven
+(`parents::waits_for_what_may_hold_it`).
+
 A client process's link dies with it, so its successor learns what was lent from the
 answer to its HELLO. What that answer means is the kernel's
 (`holder::welcome`): a server short of what was saved there is a loss;
@@ -2469,8 +2480,13 @@ until a name in the folder moves or goes or the grant ends.
   other owner may hold a grant it may lie under, as the indexes tell. Without
   them every other grant was in the way, and two holders that gave back a hard
   link each waited for one another until both were ended and their locks lost.
-  That can still happen where a folder is too large to index
-  (`index_refused`). A page asked again changes nothing.
+  That can still happen where two folders are too large to index
+  (`index_refused`), and after a crash of the server it takes no hard link: it
+  places no open file then, so each ADOPT, and each reclaim, waits for the
+  other's grant. A link with its own opens still to reclaim gives nothing back,
+  so the two reclaims wait for one another too. Only the end of an overdue
+  owner, with its loss, or a program closing the file ends these. The model
+  keeps both as known faults. A page asked again changes nothing.
 * RENEW keeps the owner known and names the grants wanted back and the gone.
   It takes one step of the table for the whole list, and none where no number
   in it is live.

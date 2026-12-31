@@ -17,8 +17,8 @@ use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
-        Clock, Due, Event, Room, Tell, Times, hello_again, log_end, never_named, next_due, renewal,
-        rolled_back, synced_events, welcome,
+        Clock, Due, Event, Room, Tell, Times, hello_again, link_sends, log_end, never_named,
+        next_due, renewal, rolled_back, synced_events, welcome,
     },
     room::Disk,
 };
@@ -569,7 +569,7 @@ impl Talk {
         let reclaimed = host.reclaimed();
         for due in owner.due(clock) {
             // The lease runs meanwhile.
-            if !reclaimed && !matches!(due, Due::Renew) {
+            if !link_sends(reclaimed, Some(due)) {
                 continue;
             }
             match due {
@@ -602,7 +602,7 @@ impl Talk {
                 Due::Renew => {}
             }
         }
-        if reclaimed {
+        if link_sends(reclaimed, None) {
             self.asks(&mut out, host, session, clock, base)?;
         }
         Ok(Turn::Send(out))
