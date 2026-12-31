@@ -1,13 +1,13 @@
 //! Names, attributes and folders. A node is named by its filehandle, which
 //! stays good across a server restart.
 use super::{
-    Client, Cred, Error, Limits, Request, Result, SetAttr, attr,
+    Client, Cred, Limits, Request, Result, SetAttr, attr,
     compound::{Ops, Results},
+    session::Getattr,
 };
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
     attr::{Attr, FileType},
-    status::{DELAY, GRACE},
     xdr::{Input, Output},
 };
 use std::time::Duration;
@@ -255,27 +255,38 @@ impl Client {
 }
 
 impl Request<'_> {
-    /// What [`describe`] asked for after a change that ran. The attributes may
-    /// have been put off: they are then waited for here, holding no lent
-    /// folder, for the change is not made again.
-    pub(super) fn described(&self, cred: &Cred, results: &mut Results<'_>) -> Result<Node> {
+    /// What [`describe`] asked for after a change that ran.
+    pub(super) fn described(
+        &self,
+        cred: &Cred,
+        getattr: Getattr,
+        results: &mut Results<'_>,
+    ) -> Result<Node> {
         let handle = results.ok(OpCode::Getfh)?.opaque(128)?.to_vec();
-        let attr = self.attributes(cred, &handle, results)?;
+        let attr = self.attributes(cred, &handle, getattr, results)?;
         Ok(Node { handle, attr })
     }
 
-    /// The same of GETATTR alone.
-    fn attributes(&self, cred: &Cred, handle: &[u8], results: &mut Results<'_>) -> Result<Attr> {
-        match results.ok(OpCode::Getattr) {
-            Ok(x) => return attr::read(x),
-            Err(Error::Status { status, .. }) if [DELAY, GRACE].contains(&status) => {}
-            Err(e) => return Err(e),
+    /// The same of GETATTR alone. One put off is waited for here, holding no
+    /// lent folder, for the change is not made again.
+    fn attributes(
+        &self,
+        cred: &Cred,
+        handle: &[u8],
+        getattr: Getattr,
+        results: &mut Results<'_>,
+    ) -> Result<Attr> {
+        match getattr {
+            Getattr::Answered => return attr::read(results.ok(OpCode::Getattr)?),
+            Getattr::PutOff => {}
         }
-        let answer = self.following().once(cred, || {
+        let asked = self.following().once(cred, || {
             let mut ops = Ops::on(handle, OpCode::Getattr)?;
             attr::wanted(&mut ops.bytes);
             Ok(ops)
         })?;
+        // GETATTR is all of it: nothing follows to be put off.
+        let answer = asked.without_attributes();
         attr::read(answer.results().on(OpCode::Getattr)?)
     }
 
@@ -305,11 +316,12 @@ impl Request<'_> {
             describe(&mut ops);
             Ok(ops)
         })?;
+        let (answer, getattr) = answer.with_attributes();
         let mut results = answer.results();
         let x = results.on(OpCode::Create)?;
         skip_change(x)?;
         attr::read_bitmap(x)?;
-        self.described(cred, &mut results)
+        self.described(cred, getattr, &mut results)
     }
 
     /// Set attributes. A size is set as `open` when the file is open.
@@ -329,9 +341,10 @@ impl Request<'_> {
             attr::wanted(ops.op(OpCode::Getattr));
             Ok(ops)
         })?;
+        let (answer, getattr) = answer.with_attributes();
         let mut results = answer.results();
         attr::read_bitmap(results.on(OpCode::Setattr)?)?;
-        self.attributes(cred, handle, &mut results)
+        self.attributes(cred, handle, getattr, &mut results)
     }
 
     /// Move `old` of `from` to `new` of `to`, over what had that name.
@@ -343,14 +356,16 @@ impl Request<'_> {
         to: &[u8],
         new: &[u8],
     ) -> Result<()> {
-        let answer = self.once(cred, || {
-            let mut ops = Ops::on(from, OpCode::Savefh)?;
-            ops.put_handle(to)?;
-            let out = ops.op(OpCode::Rename);
-            out.opaque(old)?;
-            out.opaque(new)?;
-            Ok(ops)
-        })?;
+        let answer = self
+            .once(cred, || {
+                let mut ops = Ops::on(from, OpCode::Savefh)?;
+                ops.put_handle(to)?;
+                let out = ops.op(OpCode::Rename);
+                out.opaque(old)?;
+                out.opaque(new)?;
+                Ok(ops)
+            })?
+            .without_attributes();
         let mut results = answer.results();
         results.on(OpCode::Savefh)?;
         results.on(OpCode::Rename)?;
@@ -369,20 +384,23 @@ impl Request<'_> {
             describe(&mut ops);
             Ok(ops)
         })?;
+        let (answer, getattr) = answer.with_attributes();
         let mut results = answer.results();
         results.on(OpCode::Savefh)?;
         skip_change(results.on(OpCode::Link)?)?;
         results.ok(OpCode::Restorefh)?;
-        self.described(cred, &mut results)
+        self.described(cred, getattr, &mut results)
     }
 
     /// Remove `name` of `folder`: a file or an empty directory.
     pub fn remove(&mut self, cred: &Cred, folder: &[u8], name: &[u8]) -> Result<()> {
-        let answer = self.once(cred, || {
-            let mut ops = Ops::on(folder, OpCode::Remove)?;
-            ops.bytes.opaque(name)?;
-            Ok(ops)
-        })?;
+        let answer = self
+            .once(cred, || {
+                let mut ops = Ops::on(folder, OpCode::Remove)?;
+                ops.bytes.opaque(name)?;
+                Ok(ops)
+            })?
+            .without_attributes();
         answer.results().on(OpCode::Remove)?;
         Ok(())
     }

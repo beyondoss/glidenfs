@@ -3056,6 +3056,9 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
 * **A change whose trailing GETATTR is put off** (DELAY, GRACE) was made. It is
   finished and the attributes asked for again by a new request: the same one
   sent again under a new sequence made a hard link twice and answered EEXIST.
+  The types keep the two apart for a program's call (`Request::once`): it goes
+  around again only with leave to send (`Unrun`), which a change that ran does
+  not carry, and it answers `Ran`, which says whether the attributes are there.
 * **A deleted file that is still open** is under a hidden name at the server,
   for the opens. LINK gives it no other name: ENOENT where it was deleted,
   ESTALE from another machine.

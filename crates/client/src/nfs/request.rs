@@ -16,7 +16,7 @@ use super::{
     compound::Ops,
     counted,
     open::{close_ops, opened},
-    session::{Answer, Backoff, Finished, Later, Patience, Pending},
+    session::{Backoff, Finished, Later, Patience, Pending, Ran, Unrun},
 };
 use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
@@ -29,6 +29,14 @@ pub(super) struct Resumed {
     kept: Vec<Pending>,
     /// Requests whose session is gone, so that whether they ran is unknown.
     doubtful: HashSet<Unique>,
+}
+
+/// What the next turn of [`Request::once`] sends.
+enum Turn {
+    /// A new request.
+    New(Unrun),
+    /// The one the server still runs.
+    Same(Pending),
 }
 
 /// One request of the program.
@@ -80,13 +88,13 @@ impl<'a> Request<'a> {
 
     /// Make one call that must not run twice, or finish the one already made
     /// for this request, by this process or an earlier one.
-    pub(super) fn once(&mut self, cred: &Cred, build: impl Fn() -> Result<Ops>) -> Result<Answer> {
+    pub(super) fn once(&mut self, cred: &Cred, build: impl Fn() -> Result<Ops>) -> Result<Ran> {
         let client = self.client;
         // Give the slot back before waiting for one.
         self.answered = None;
         client.check_revoked();
-        // The request the server still runs.
-        let mut running: Option<Pending> = None;
+        // Every way around the loop says what is sent next.
+        let mut next = Turn::New(Unrun::FIRST);
         let mut patience = Patience::new(client.patience);
         let mut backoff = Backoff::new(client.patience);
         // Since when the server has only said to ask again, and whether that
@@ -94,12 +102,18 @@ impl<'a> Request<'a> {
         let (mut put_off, mut told) = (None, false);
         loop {
             let ops = build()?;
-            let mut pending = match running.take().filter(|p| p.sent.request.asks(&ops)) {
-                Some(mut pending) => {
+            // One whose operations are others now is let go, and its slot,
+            // before another is waited for.
+            let turn = match next {
+                Turn::Same(pending) if !pending.sent.request.asks(&ops) => Turn::New(Unrun::FIRST),
+                turn => turn,
+            };
+            let mut pending = match turn {
+                Turn::Same(mut pending) => {
                     client.transmit(&mut pending);
                     pending
                 }
-                None => match client.claim(self.unique, &ops)? {
+                Turn::New(_) => match client.claim(self.unique, &ops)? {
                     Some(resumed) => resumed,
                     None => {
                         let session = client.session()?;
@@ -109,15 +123,20 @@ impl<'a> Request<'a> {
                     }
                 },
             };
-            match client.finish(&mut pending)? {
+            next = match client.finish(&mut pending)? {
                 Finished::Reply(answer) => {
                     self.answered = Some(pending);
                     self.ran = true;
-                    return Ok(answer);
+                    return Ok(Ran::Told(answer));
+                }
+                Finished::Unasked(answer) => {
+                    self.answered = Some(pending);
+                    self.ran = true;
+                    return Ok(Ran::Unasked(answer));
                 }
                 // It did not run and nothing before it did: the request
                 // starts again, and nothing is left for a successor to send.
-                Finished::Later(Later::Rebuild) if !self.ran => {
+                Finished::Later(Later::Rebuild(_)) if !self.ran => {
                     let (slot, sequence) = pending.used();
                     client.store.set_slot(slot, sequence, None)?;
                     let gave_up = self.waiter.as_ref().is_some_and(Waiter::gave_up);
@@ -135,26 +154,30 @@ impl<'a> Request<'a> {
                     // Did not run, after a call that did: waited for here,
                     // holding no lent folder. One the server still runs keeps
                     // what it holds until its answer is known.
-                    if matches!(later, Later::Rebuild) {
+                    if matches!(later, Later::Rebuild(_)) {
                         (self.let_go)();
                     }
                     backoff.put_off();
                     // An answer to ask again is an answer: the time for none
                     // starts anew.
                     patience.renew();
-                    // Rebuilt: it did not run, and its slot is free again.
-                    running = matches!(later, Later::Resend).then_some(pending);
+                    match later {
+                        Later::Resend => Turn::Same(pending),
+                        // It did not run, and its slot is free again.
+                        Later::Rebuild(unrun) => Turn::New(unrun),
+                    }
                 }
-                Finished::Gone { old, repeatable } => {
+                Finished::Gone { old, again } => {
                     put_off = None;
                     drop(pending);
                     client.recover(old)?;
-                    if !repeatable {
-                        return Err(Error::Indeterminate);
-                    }
+                    Turn::New(again.ok_or(Error::Indeterminate)?)
                 }
-                Finished::Again => put_off = None,
-            }
+                Finished::Again(unrun) => {
+                    put_off = None;
+                    Turn::New(unrun)
+                }
+            };
             if patience.out() {
                 return Err(Error::Unreachable(None));
             }
@@ -266,12 +289,13 @@ impl Client {
         let finished = self.finish_waiting(&mut pending)?;
         drop(pending);
         let answer = match finished {
-            Finished::Reply(answer) => answer,
+            // Attributes put off fail `opened` below.
+            Finished::Reply(answer) | Finished::Unasked(answer) => answer,
             Finished::Gone { old, .. } => {
                 self.recover(old)?;
                 return Err(Error::Indeterminate);
             }
-            Finished::Again | Finished::Later(_) => return Err(Error::Indeterminate),
+            Finished::Again(_) | Finished::Later(_) => return Err(Error::Indeterminate),
         };
         let (stateid, node) = opened(&mut answer.results())?;
         let session = self.session()?;
