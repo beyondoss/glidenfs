@@ -439,14 +439,17 @@ pub(super) fn unplaced_made(export: &Path) -> io::Result<()> {
 fn unplaced(holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
     let others: Vec<String> = (0..SIBLINGS).map(|i| format!("sibling{i}")).collect();
     borrow(holder)?;
-    let held = OpenOptions::new().write(true).open(holder.join("held"))?;
+    let held = OpenOptions::new()
+        .write(true)
+        .open(holder.join("held"))
+        .map_err(super::at(&holder.join("held")))?;
     for name in &others {
-        fs::metadata(holder.join(name))?;
+        fs::metadata(holder.join(name)).map_err(super::at(&holder.join(name)))?;
     }
     fs::write("/proc/sys/vm/drop_caches", "3")?;
     thread::sleep(Duration::from_secs(1));
     // Names alone: the server is asked for none of them.
-    let listed = fs::read_dir(other)?.count();
+    let listed = fs::read_dir(other).map_err(super::at(other))?.count();
     check(|| format!("{listed} listed"), listed == others.len() + 1)?;
     // Until a write is answered with the server stopped: it is then in the
     // log. A write alone asks for the folder and lists nothing.
