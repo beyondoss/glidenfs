@@ -53,6 +53,13 @@ impl Store {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// [`cache::dropped_from`], as the client has it done.
+    fn dropped(&self, mount: usize, node: u64, from: u64) {
+        if let Err(e) = self.notify[mount].from(node, from) {
+            eprintln!("inval inode {node} from {from}: {e}");
+        }
+    }
+
     fn forget(&self, mount: usize, node: u64) {
         if let Err(e) = self.notify[mount].inode(node) {
             eprintln!("inval inode {node}: {e}");
@@ -113,6 +120,9 @@ impl Store {
             b"found" => self.state().lost = false,
             b"direct" => {
                 self.state().direct.insert(node);
+            }
+            b"lag" => {
+                self.state().lagging.insert(node);
             }
             b"slow" => {
                 self.state().slow.insert(node);
@@ -263,6 +273,10 @@ impl Store {
                 }
             });
             return;
+        }
+        if mount == 0 && self.state().lagging.contains(&node) {
+            // Its pages stay locked in the kernel meanwhile.
+            std::thread::sleep(Duration::from_millis(1));
         }
         let data = {
             let mut state = self.state();

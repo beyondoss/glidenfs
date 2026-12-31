@@ -28,11 +28,14 @@ pub(super) struct Note {
     pub(super) told: bool,
     /// The last time the kernel forgot the file's pages for this call.
     pub(super) forgotten: Option<Forgotten>,
+    /// The answer of a direct `O_APPEND` write, while the kernel drops the
+    /// pages it did not ([`Forgotten::Appended`]).
+    pub(super) appended: Option<[u8; 8]>,
     /// The call is a write back, or holds some back ([`WriteBack`]).
     pub(super) write_back: Option<WriteBack>,
 }
 
-/// Why a lock call had the kernel forget a file's pages.
+/// Why a call had the kernel forget a file's pages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Forgotten {
     /// Every write of the file is answered: the lock may be said gone, or
@@ -40,6 +43,8 @@ pub(super) enum Forgotten {
     Written,
     /// The lock is had: the program may be told.
     Locked,
+    /// The server has a direct `O_APPEND` write: the program may be told.
+    Appended,
 }
 
 /// Ids in chains that stand for a name, which is what a change of names is

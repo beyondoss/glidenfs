@@ -42,6 +42,8 @@ pub(super) struct Last {
 /// One file to wait for and forget, and the call that waits for it.
 pub(super) struct Forget {
     pub(super) node: NodeId,
+    /// The first byte whose page is dropped.
+    pub(super) from: u64,
     pub(super) grown: Option<Last>,
     /// With [`Forgotten::Written`], every write of the file is waited for.
     pub(super) then: Forgotten,
@@ -151,6 +153,7 @@ impl Pages {
         self.lane.run(move || {
             let Forget {
                 node,
+                from,
                 grown,
                 then,
                 drop_pages,
@@ -162,7 +165,7 @@ impl Pages {
                 log(format_args!("writes of {} are not waited for: {e}", node.0));
                 lock(&unsynced).insert(waiting.unique());
             } else if drop_pages {
-                let told = notifier.inode(node.0).and_then(|()| match grown {
+                let told = notifier.from(node.0, from).and_then(|()| match grown {
                     Some(last) => notifier.store(node.0, last.at, &[last.byte]),
                     None => Ok(()),
                 });

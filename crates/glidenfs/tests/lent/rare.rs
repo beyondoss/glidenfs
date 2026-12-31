@@ -11,7 +11,6 @@ use rustix::{
     process::Signal,
 };
 use std::{
-    cell::Cell,
     fs::{self, File, FileTimes, OpenOptions},
     io::{self, Write},
     os::fd::AsRawFd,
@@ -45,18 +44,22 @@ pub(crate) fn watch() {
             return;
         };
         counts::note(Path::new(&dir), &mount, point);
-        // The request whose entry this thread logged last, 0 for an entry
-        // that answers none (a DROP): then it is the next reply's.
-        thread_local!(static LOGGING: Cell<Option<u64>> = const { Cell::new(None) });
-        if point == Point::Logged {
-            LOGGING.set(Some(unique));
-        }
-        let logged = LOGGING.get();
-        if point == Point::Replied {
-            LOGGING.set(None);
-        }
-        if !logged.is_some_and(|logged| logged == unique || logged == 0) {
-            return;
+        // The requests whose entries are logged and not yet answered, 0 for
+        // an entry that answers none (a DROP): then it is the next reply's. A
+        // request may be answered on another thread than logged it.
+        static LOGGED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        {
+            let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+            if point == Point::Logged {
+                logged.push(unique);
+            }
+            let of = |entry: &u64| *entry == unique || *entry == 0;
+            if !logged.iter().any(of) {
+                return;
+            }
+            if point == Point::Replied {
+                logged.retain(|entry| !of(entry));
+            }
         }
         let armed = Path::new(&dir).join(format!("kill-{mount}"));
         if armed.exists() {

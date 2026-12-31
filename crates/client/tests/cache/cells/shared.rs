@@ -1,5 +1,6 @@
 //! Files nobody owns.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Not owned: names and attributes are asked every time.
 pub(super) fn shared_names_and_attributes(m: &Mounts) -> io::Result<()> {
@@ -130,6 +131,72 @@ pub(super) fn append_with_an_old_size(m: &Mounts) -> io::Result<()> {
         want.len()
     );
     Ok(())
+}
+
+/// What a mapping read at the old end holds after an `O_APPEND` write of the
+/// same program: the bytes, with no request for attributes in between.
+pub(super) fn append_into_a_read_page(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("read-page", &[b'x'; 100])?;
+    let reader = File::open(&a)?;
+    all(&reader)?;
+    let map = Map::new(&reader, 4096, false)?;
+    let mut file = OpenOptions::new().append(true).open(&a)?;
+    same("first", &map.read(0, 4), b"xxxx")?;
+    file.write_all(&[b'c'; 100])?;
+    same("appended", &map.read(100, 100), &[b'c'; 100])?;
+    same("server", &server(&b, "user.server")?[100..], &[b'c'; 100])
+}
+
+/// `O_APPEND` writes while the other sandbox appends and this one is told of
+/// each new length: the server gets every byte as written. A cached write can be
+/// zeroed by the kernel before it is sent ([`open_flags`]).
+pub(super) fn append_beside_a_growth(m: &Mounts) -> io::Result<()> {
+    const RECORD: usize = 64;
+    const ROUNDS: usize = 40;
+    let mut zeroed = 0;
+    for round in 0..ROUNDS {
+        let (a, b) = m.file(&format!("growing-{round}"), &[b'o'; RECORD])?;
+        // So that a truncate finds pages locked, and runs late.
+        control(&b, "lag")?;
+        let stop = AtomicBool::new(false);
+        let append = |path: &Path, byte: u8| -> io::Result<()> {
+            let mut file = OpenOptions::new().append(true).open(path)?;
+            file.write_all(&[byte; RECORD])
+        };
+        thread::scope(|s| -> io::Result<()> {
+            let reads = s.spawn(|| -> io::Result<()> {
+                while !stop.load(Ordering::Relaxed) {
+                    all(&File::open(&a)?)?;
+                }
+                Ok(())
+            });
+            let looks = s.spawn(|| -> io::Result<()> {
+                while !stop.load(Ordering::Relaxed) {
+                    std::fs::metadata(&a)?;
+                }
+                Ok(())
+            });
+            let theirs = s.spawn(|| (0..300).try_for_each(|_| append(&b, b'b')));
+            let mine = (0..300).try_for_each(|_| append(&a, b'a'));
+            let theirs = theirs.join();
+            stop.store(true, Ordering::Relaxed);
+            mine?;
+            theirs.map_err(|_| io::Error::other("appender panicked"))??;
+            for reader in [reads, looks] {
+                reader
+                    .join()
+                    .map_err(|_| io::Error::other("reader panicked"))??;
+            }
+            Ok(())
+        })?;
+        let held = server(&b, "user.server")?;
+        check("appends are missing", held.len() == 601 * RECORD)?;
+        zeroed += held.iter().filter(|byte| **byte == 0).count();
+    }
+    check(
+        &format!("the server appended {zeroed} zeros no program wrote"),
+        zeroed == 0,
+    )
 }
 
 /// A shared mapping that is only read follows once the program asks for the

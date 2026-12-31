@@ -39,7 +39,7 @@ impl Filesystem for Served {
                 }
             }
             Call::Setattr { changes, .. } => store.set_attributes(mount, node, changes, request),
-            Call::Create { name, mode, .. } => {
+            Call::Create { name, mode, flags } => {
                 let mut state = store.state();
                 let made = state
                     .child(node, name)
@@ -47,18 +47,21 @@ impl Filesystem for Served {
                 match made.and_then(|c| state.entry(mount, c)) {
                     Some(entry) => {
                         let mut out = entry.to_vec();
-                        out.extend_from_slice(&reply::opened(1, cache::OPEN_FLAGS));
+                        out.extend_from_slice(&reply::opened(1, cache::open_flags(flags)));
                         request.reply(&out);
                     }
                     None => request.fail(Errno::IO),
                 }
             }
-            Call::Open { directory, .. } => {
+            Call::Open {
+                directory,
+                flags: opened,
+            } => {
                 let direct = store.state().direct.contains(&node);
                 let flags = match (directory, direct) {
                     (true, _) => 0,
                     (false, true) => fopen::DIRECT_IO,
-                    (false, false) => cache::OPEN_FLAGS,
+                    (false, false) => cache::open_flags(opened),
                 };
                 request.reply(&reply::opened(1, flags));
             }
@@ -69,6 +72,7 @@ impl Filesystem for Served {
                 append,
                 writeback,
                 kill,
+                direct,
                 ..
             } => {
                 let mut state = store.state();
@@ -99,6 +103,9 @@ impl Filesystem for Served {
                 };
                 state.changed_privileges(node, set_id);
                 drop(state);
+                if let Some(from) = cache::dropped_from(offset, append, direct) {
+                    store.dropped(mount, node, from);
+                }
                 request.reply(&reply::size(taken));
             }
             Call::Readdir { offset, size, .. } => store.list(node, offset, size, request),

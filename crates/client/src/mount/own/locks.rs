@@ -150,6 +150,7 @@ impl Mount {
                 node,
                 grown: None,
                 then: Forgotten::Written,
+                from: 0,
                 drop_pages: false,
             });
         }

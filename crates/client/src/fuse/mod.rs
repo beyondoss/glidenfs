@@ -33,7 +33,7 @@ mod signals;
 mod slots;
 
 pub use abi::{Header, flag, fopen, opcode};
-pub use call::{Call, Changes, Lock, LockKind};
+pub use call::{APPEND, Call, Changes, Lock, LockKind};
 pub use mount::{Device, attach, detach};
 pub(crate) use mount::{device_at, listed};
 pub use notify::Notifier;
@@ -51,7 +51,7 @@ pub struct Config {
     /// The largest WRITE and READ, at most 1 MiB.
     pub max_write: u32,
     /// The [`flag`]s asked of the kernel.
-    pub flags: u32,
+    pub flags: u64,
 }
 
 /// What answers requests.

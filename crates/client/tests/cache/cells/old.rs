@@ -176,5 +176,17 @@ pub(super) fn direct_mapping(m: &Mounts) -> io::Result<()> {
     let (a, b) = m.file("direct", &BEFORE)?;
     control(&b, "direct")?;
     let file = open(&a)?;
-    Map::new(&file, 100, true).map(drop)
+    let release = rustix::system::uname()
+        .release()
+        .to_string_lossy()
+        .into_owned();
+    let mut parts = release
+        .split(['.', '-'])
+        .map_while(|n| n.parse::<u32>().ok());
+    let from_6_6 = (parts.next(), parts.next()) >= (Some(6), Some(6));
+    let mapped = Map::new(&file, 100, true).is_ok();
+    check(
+        &format!("on {release}: mapped {mapped}"),
+        mapped == from_6_6,
+    )
 }

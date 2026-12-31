@@ -213,6 +213,9 @@ impl Shared {
         let mut room = self.room();
         let signalled = slot.notes().interrupted.load(Ordering::Relaxed);
         let bound = slot.notes().bound.load(Ordering::Relaxed);
+        // An append the server has, waiting for the kernel to drop pages:
+        // a successor must not send it again.
+        let in_flight = slot.notes().in_flight.load(Ordering::Acquire);
         if signalled != 0 && ends(&slot) {
             return Err(slot);
         }
@@ -235,6 +238,7 @@ impl Shared {
         // A parked copy starts with notes of its own.
         kept.notes().interrupted.store(signalled, Ordering::Relaxed);
         kept.notes().bound.store(bound, Ordering::Relaxed);
+        kept.notes().in_flight.store(in_flight, Ordering::Release);
         room.live.insert(unique, Live::Waiting(kept));
         if signalled != 0 {
             self.watch(&mut room);

@@ -21,6 +21,7 @@ pub(crate) use worker::{spec_at, work};
 use caller::Caller;
 
 use crate::{
+    cache,
     fuse::{self, Call, Device, Header, LockKind, Notifier, Request, reply},
     log,
     nfs::{self, Client, Cred, OpenId, Unique},
@@ -71,6 +72,8 @@ enum Step {
     /// pages, first; `grown` moves its length up. The call is made again after.
     Pages {
         node: NodeId,
+        /// The first byte whose page the kernel drops.
+        from: u64,
         grown: Option<pages::Last>,
         then: rule::Forgotten,
         drop_pages: bool,
@@ -368,9 +371,22 @@ impl Mount {
         if write_back.is_some() {
             self.remember(unique, |note| note.write_back = write_back);
         }
+        // Where the kernel believes a direct `O_APPEND` write lands.
+        let appends_at = match &call {
+            Call::Write {
+                offset,
+                append,
+                direct,
+                ..
+            } => cache::dropped_from(*offset, *append, *direct),
+            _ => None,
+        };
         // Before anything is sent: a PROCEED from here on is for this call too.
         let told = self.later.get().map(later::Later::told).unwrap_or_default();
-        let handled = match self.replayed(&asked, &call) {
+        // Done already, and waited since for the kernel to drop pages.
+        let appended = appends_at.and_then(|_| self.note(unique).appended);
+        let done = appended.map(|written| Ok(Reply::Data(written.to_vec())));
+        let handled = match done.or_else(|| self.replayed(&asked, &call)) {
             Some(handled) => handled,
             None if self.unsynced(unique) => Ok(Reply::Fail(Errno::IO)),
             None => self.dispatch(&mut asked, call),
@@ -378,6 +394,26 @@ impl Mount {
         let step = match handled {
             Ok(reply) => Step::Done(reply),
             Err(step) => step,
+        };
+        // [`cache::dropped_from`]: the pages go before the kernel hears of
+        // the write.
+        let step = match (step, appends_at) {
+            (Step::Done(Reply::Data(data)), Some(from)) if appended.is_none() => {
+                match data.first_chunk().copied() {
+                    Some(written) => {
+                        self.remember(unique, |note| note.appended = Some(written));
+                        Step::Pages {
+                            node: asked.node,
+                            from,
+                            grown: None,
+                            then: rule::Forgotten::Appended,
+                            drop_pages: true,
+                        }
+                    }
+                    None => Step::Done(Reply::Data(data)),
+                }
+            }
+            (step, _) => step,
         };
         let pause = |tries: u32| PAUSE.saturating_mul(1 << tries.min(7)).min(LONGEST_PAUSE);
         match step {
@@ -404,6 +440,7 @@ impl Mount {
             }
             Step::Pages {
                 node,
+                from,
                 grown,
                 then,
                 drop_pages,
@@ -422,6 +459,7 @@ impl Mount {
                 match self.pages.get() {
                     Some(pages) => pages.forget(pages::Forget {
                         node,
+                        from,
                         grown,
                         then,
                         drop_pages,
