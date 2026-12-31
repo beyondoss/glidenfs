@@ -458,7 +458,7 @@ impl Client {
         let Pending { slot, sent } = pending;
         // Sent again, a request of the original's session would be answered
         // from its reply cache.
-        let done = if !self.worded() {
+        let done = if !self.worded_or_stopped() {
             Err(Lost {
                 error: io::ErrorKind::TimedOut.into(),
                 first: false,

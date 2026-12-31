@@ -3085,8 +3085,13 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   reclaimed leaves the rest to the link or the first call, for the same reason.
   A program's request goes on a `Whole` session and the reclaim on a `Half`
   one; a bare `Session`, as it is kept, carries no request. The link is told
-  the id of either (`Made`). That none of its thread's calls waits for the
-  session is not something the types hold.
+  the id of either (`Made`). What the link asks of the mount is
+  answered through a `Side`
+  ([`side.rs`](crates/client/src/mount/own/side.rs)), which holds no `Mount` and
+  no client that sends a call, so such a call does not compile; a call goes to
+  a thread of the pool (`Side::apart`). The types do not hold that no lock the
+  link takes is held over a call: a copy takes the session's lock once it has
+  stopped whoever makes a session.
 * **A change whose trailing GETATTR is put off** (DELAY, GRACE) was made. It is
   finished and the attributes asked for again by a new request: the same one
   sent again under a new sequence made a hard link twice and answered EEXIST.

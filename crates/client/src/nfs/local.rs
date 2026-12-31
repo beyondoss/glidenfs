@@ -265,6 +265,70 @@ impl Client {
     }
 }
 
+/// The client's records, for a thread that must not wait for the server:
+/// nothing here sends a call.
+pub(crate) struct Books<'a>(&'a Client);
+
+impl Client {
+    /// Its records alone.
+    pub(crate) fn books(&self) -> Books<'_> {
+        Books(self)
+    }
+}
+
+impl Books<'_> {
+    pub(crate) fn made(&self) -> Option<Made> {
+        self.0.made()
+    }
+
+    pub(crate) fn local(&self, id: OpenId) -> Option<Local> {
+        self.0.local(id)
+    }
+
+    pub(crate) fn locals(&self) -> Vec<Local> {
+        self.0.locals()
+    }
+
+    pub(crate) fn locals_of(&self, wanted: impl Fn(u64) -> bool) -> Vec<Local> {
+        self.0.locals_of(wanted)
+    }
+
+    pub(crate) fn lost(&self, id: OpenId) -> bool {
+        self.0.lost(id)
+    }
+
+    pub(crate) fn lose_open(&self, id: OpenId) {
+        self.0.lose_open(id);
+    }
+
+    pub(crate) fn adopted_open(
+        &self,
+        open: OpenId,
+        stateid: [u8; 16],
+        handle: &[u8],
+    ) -> Result<()> {
+        self.0.adopted_open(open, stateid, handle)
+    }
+
+    pub(crate) fn adopted_lock(
+        &self,
+        open: OpenId,
+        owner: LockOwner,
+        stateid: [u8; 16],
+    ) -> Result<()> {
+        self.0.adopted_lock(open, owner, stateid)
+    }
+
+    pub(crate) fn rehandle(&self, old: &[u8], new: &[u8]) -> Result<()> {
+        self.0.rehandle(old, new)
+    }
+
+    /// It takes the session's lock, once it has stopped whoever makes one.
+    pub(crate) fn copied(&self, owner: Vec<u8>) -> Result<()> {
+        self.0.copied(owner)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
