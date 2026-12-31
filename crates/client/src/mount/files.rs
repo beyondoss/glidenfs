@@ -136,6 +136,19 @@ impl Mount {
         Ok(done?)
     }
 
+    /// The kernel writes its pages out: all of them or an error. It does not
+    /// read the count of such a write, so a short one would drop the rest
+    /// unsaid. The call for the rest meets the server's refusal again.
+    fn write_back(&self, file: u64, offset: u64, data: &[u8]) -> Result<usize, Step> {
+        let mut done = 0;
+        while let Some(rest) = data.get(done..).filter(|rest| !rest.is_empty()) {
+            done += self
+                .client
+                .write(OpenId(file), offset + done as u64, rest)?;
+        }
+        Ok(done)
+    }
+
     /// The set-id bits are the server's to take: its file system does, on a
     /// write by one without `CAP_FSETID`. A chmod of them from here would be
     /// refused to a writer who does not own the file.
@@ -145,13 +158,14 @@ impl Mount {
         file: u64,
         offset: u64,
         data: &[u8],
-        append: bool,
+        (append, writeback): (bool, bool),
     ) -> Handled {
         let written = if append {
             self.append_at_end(asked, file, data)?
+        } else if writeback {
+            self.write_back(file, offset, data)?
         } else {
-            self.client.write(OpenId(file), offset, data)?;
-            data.len()
+            self.client.write(OpenId(file), offset, data)?
         };
         let written = u32::try_from(written).unwrap_or(u32::MAX);
         Ok(Reply::Data(reply::size(written).to_vec()))

@@ -36,6 +36,11 @@ const NO_FSETID: &[&str] = &[
     "--bounding-set=-fsetid",
 ];
 
+/// The most bytes a file of [`Server::file_limited`] holds.
+#[allow(dead_code, reason = "not every test fills a file")]
+pub(crate) const FILE_LIMIT: u64 = 1 << 20;
+const FILE_LIMITED: &[&str] = &["prlimit", "--fsize=1048576", "--"];
+
 fn start(
     root: &std::path::Path,
     port: u16,
@@ -134,6 +139,13 @@ impl Server {
     #[allow(dead_code, reason = "only the mount test needs it")]
     pub(crate) fn without_fsetid(name: &str) -> Result<Self> {
         Self::launched(fresh_root(name)?, false, None, NO_FSETID)
+    }
+
+    /// A server that can grow no file past [`FILE_LIMIT`]: a write that
+    /// crosses it is taken in part and then refused, as on a full disk.
+    #[allow(dead_code, reason = "not every test fills a file")]
+    pub(crate) fn file_limited(name: &str) -> Result<Self> {
+        Self::launched(fresh_root(name)?, false, None, FILE_LIMITED)
     }
 
     /// A server that lends folders.

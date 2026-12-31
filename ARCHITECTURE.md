@@ -3127,8 +3127,15 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   repeatable: a lost session with no reply, or a process that died with one on
   the way, fails it with `Indeterminate` rather than add the bytes twice. In a
   lent folder the holder is the only writer and picks the offset itself. One
-  append over the server's `maxwrite` goes in parts; if the server takes one and
-  will not take the rest in time, the write is short, not failed.
+  append over the server's `maxwrite` goes in parts. A WRITE or APPEND whose
+  start the server took and whose rest it then refused, or would not take in
+  time (a full disk, a quota, a file size limit), is a short write of what was
+  taken, never a failure: Linux sends one `write(2)` as several requests and
+  tells the program of those that succeeded, so a failure here would have it
+  send stored bytes again, twice over at the end of a file. An end that leaves
+  unknown whether a part ran (`Indeterminate`, a garbled reply) stays a failure. A page writeback is
+  the exception at the mount: Linux does not read its count, so the client sends
+  the rest itself and answers all of it or the refusal.
 
 ## What would qualify a release?
 

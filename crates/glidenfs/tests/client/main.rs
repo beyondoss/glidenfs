@@ -13,10 +13,10 @@ mod server;
 use glidenfs_client::nfs::{Access, Error, How, LockOwner, Range, SetAttr, Special};
 use glidenfs_wire::{
     attr::FileType,
-    status::{EXIST, NOENT},
+    status::{EXIST, FBIG, NOENT},
     xdr::Status,
 };
-use rig::{Ask, Server, client, me, relay, settled, volume};
+use rig::{Ask, FILE_LIMIT, Server, client, me, relay, settled, volume};
 use std::{
     error::Error as Failure,
     path::PathBuf,
@@ -156,6 +156,49 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
     assert!(refused(&one.lookup(&me, &root, b"d").err(), NOENT));
     one.ask().close(open)?;
     one.renew()?;
+    Ok(())
+}
+
+// The server takes the start of a write and refuses the rest, as on a full
+// disk. Told of the refusal alone, a program would send the stored bytes
+// again, and at the end of a file they would be there twice.
+#[test]
+fn a_write_refused_partway_counts_what_was_stored() -> Outcome {
+    let server = Server::file_limited("limited")?;
+    let one = client(server.address(), "one")?;
+    let me = me();
+    let root = volume(&one)?;
+    let (open, file) = one
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o600))?;
+    const ROOM: usize = 5_000;
+    let before = pattern(usize::try_from(FILE_LIMIT)? - ROOM, 1);
+    let data = pattern(3 * ROOM, 2);
+    let (fits, over) = data.split_at(ROOM);
+    let expected: Vec<u8> = [&before[..], fits].concat();
+    let holds = || -> Outcome {
+        let mut back = vec![0; expected.len() + 1];
+        let mut got = 0;
+        while let n @ 1.. = one.read(open, got as u64, back.get_mut(got..).unwrap_or_default())? {
+            got += n;
+        }
+        assert!(back.get(..got) == Some(&expected[..]), "{got} bytes held");
+        Ok(())
+    };
+    assert_eq!(one.write(open, 0, &before)?, before.len());
+
+    assert_eq!(one.append(open, &data)?, ROOM);
+    assert!(refused(&one.append(open, over).err(), FBIG));
+    holds()?;
+
+    let shorter = SetAttr {
+        size: Some(before.len() as u64),
+        ..SetAttr::default()
+    };
+    one.ask().setattr(&me, &file.handle, Some(open), &shorter)?;
+    assert_eq!(one.write(open, before.len() as u64, &data)?, ROOM);
+    holds()?;
+    one.ask().close(open)?;
     Ok(())
 }
 

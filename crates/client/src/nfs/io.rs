@@ -123,11 +123,28 @@ impl Client {
 
     /// Write `data` at `offset`; on the server's disk when this returns.
     /// [`Error::Later`]: write it all again after a pause.
-    pub fn write(&self, open: OpenId, offset: u64, data: &[u8]) -> Result<()> {
+    ///
+    /// Answers how much was written: less than all of `data` when the server
+    /// took the start of it and then refused the rest, as a full disk does.
+    pub fn write(&self, open: OpenId, offset: u64, data: &[u8]) -> Result<usize> {
+        let mut stored = 0;
+        let done = self.write_rounds(open, offset, data, &mut stored);
+        counted(done.map(|()| data.len()), stored)
+    }
+
+    /// [`Client::write`], with what is known stored from the start of `data`
+    /// left in `stored`.
+    fn write_rounds(
+        &self,
+        open: OpenId,
+        offset: u64,
+        data: &[u8],
+        stored: &mut usize,
+    ) -> Result<()> {
         let mut patience = Patience::new(self.patience);
         loop {
             let session = self.session()?;
-            match self.write_round(session, open, offset, data)? {
+            match self.write_round(session, open, offset, data, stored)? {
                 Round::Done => {
                     self.check_revoked();
                     return Ok(());
@@ -153,8 +170,18 @@ impl Client {
     /// [`Error::Later`]: nothing of it ran; append it again after a pause.
     ///
     /// Answers how much was appended: less than all of `data` when the server
-    /// took some parts and would not take the rest in time.
+    /// took the start of it and then refused the rest, as a full disk does,
+    /// or would not take it in time. A caller told of none of it would append
+    /// those bytes a second time.
     pub fn append(&self, open: OpenId, data: &[u8]) -> Result<usize> {
+        let mut appended = 0;
+        let done = self.append_parts(open, data, &mut appended);
+        counted(done, appended)
+    }
+
+    /// [`Client::append`], with how much the server has taken left in
+    /// `appended`.
+    fn append_parts(&self, open: OpenId, data: &[u8], appended: &mut usize) -> Result<usize> {
         let most = self.limits()?.write as usize;
         let mut backoff = Backoff::new(self.patience);
         let mut rest = data;
@@ -173,6 +200,7 @@ impl Client {
                         return Err(Error::Protocol("a WRITE that took nothing"));
                     }
                     rest = rest.get(count..).unwrap_or_default();
+                    *appended = data.len() - rest.len();
                     if rest.is_empty() {
                         self.check_revoked();
                         return Ok(data.len());
@@ -185,13 +213,13 @@ impl Client {
                         return Err(Error::Indeterminate);
                     }
                 }
-                Finished::Later(_) if rest.len() == data.len() => return Err(Error::Later),
+                Finished::Later(_) if *appended == 0 => return Err(Error::Later),
                 // Part of it is written: the rest is waited for here.
                 Finished::Later(_) | Finished::Again(_) => {}
             }
             // Every way here, the part just sent did not run.
             if !backoff.wait() {
-                return match data.len() - rest.len() {
+                return match *appended {
                     0 => Err(Error::Unreachable(None)),
                     appended => Ok(appended),
                 };
@@ -202,9 +230,16 @@ impl Client {
     /// The parts of `data`, several in flight. However it ends, no part is
     /// still on its way to the server when it returns, so that it cannot land
     /// on a later write.
-    fn write_round(&self, session: Whole, open: OpenId, offset: u64, data: &[u8]) -> Result<Round> {
+    fn write_round(
+        &self,
+        session: Whole,
+        open: OpenId,
+        offset: u64,
+        data: &[u8],
+        stored: &mut usize,
+    ) -> Result<Round> {
         let mut out = VecDeque::new();
-        let round = self.write_parts(&mut out, session, open, offset, data);
+        let round = self.write_parts(&mut out, session, open, offset, data, stored);
         for (_, mut pending) in out {
             // What it answers no longer matters.
             drop(self.finish(&mut pending));
@@ -219,6 +254,7 @@ impl Client {
         open: OpenId,
         offset: u64,
         data: &'a [u8],
+        stored: &mut usize,
     ) -> Result<Round> {
         let open = self.target(open)?;
         let most = self.limits()?.write as usize;
@@ -256,6 +292,16 @@ impl Client {
             let Some((part, mut pending)) = out.pop_front() else {
                 break;
             };
+            // Nothing before the first byte not yet answered for is in doubt.
+            let unanswered = out
+                .iter()
+                .map(|(part, _)| part)
+                .chain(&parts)
+                .chain([&part])
+                .map(|part| part.offset)
+                .min()
+                .unwrap_or(offset);
+            *stored = (*stored).max(usize::try_from(unanswered - offset).unwrap_or(0));
             let finished = self.finish(&mut pending)?;
             drop(pending);
             let answer = match finished {
@@ -276,6 +322,23 @@ impl Client {
             }
         }
         Ok(Round::Done)
+    }
+}
+
+/// What to tell of a write that ended in `done` after the server took `taken`
+/// bytes from its start. A refusal then is told as the shorter count: the
+/// caller's next write meets it again. An end that leaves unknown whether
+/// more ran is told as it is.
+fn counted(done: Result<usize>, taken: usize) -> Result<usize> {
+    match done {
+        Err(
+            Error::Status { .. }
+            | Error::Interrupted
+            | Error::Lost
+            | Error::NotOpen
+            | Error::Unkept(_),
+        ) if taken > 0 => Ok(taken),
+        done => done,
     }
 }
 

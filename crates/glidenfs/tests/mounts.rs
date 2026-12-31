@@ -23,7 +23,7 @@ use rustix::{
     mount::{UnmountFlags, unmount},
     process::{Pid, Signal, kill_process},
 };
-use server::{Server, ShortLease};
+use server::{FILE_LIMIT, Server, ShortLease};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -469,6 +469,46 @@ fn idle_lock(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Dirty the pages of a mapping of `argv[1]` from two below `argv[2]` to two
+/// above it, and `msync` them.
+const MAPPED_ACROSS: &str = "
+import mmap, sys
+with open(sys.argv[1], 'r+b') as f, mmap.mmap(f.fileno(), 0) as m:
+    at = int(sys.argv[2])
+    m[at - 8192:at + 8192] = b'w' * 16384
+    m.flush()
+";
+
+/// A mapped write the server takes only the start of: `msync` says so. The
+/// kernel does not read the count of a writeback, so a short one would drop
+/// the rest in silence.
+fn refused_writeback(dir: &Path) -> io::Result<()> {
+    let server = Server::file_limited("mounts-limit")?;
+    folders(dir, 1)?;
+    // Longer than the server can write already: no write through the mount
+    // could make it so.
+    File::create(server.root().join("v000/big"))?.set_len(2 * FILE_LIMIT)?;
+    let mut process = client_command(dir, server.address(), 1)?.spawn()?;
+    until("mounted", || mounted(dir, 1))?;
+    let done = Command::new("python3")
+        .args(["-I", "-c", MAPPED_ACROSS])
+        .arg(target(dir, 0).join("big"))
+        .arg(FILE_LIMIT.to_string())
+        .output()?;
+    let said = String::from_utf8_lossy(&done.stderr);
+    check(
+        || format!("msync of bytes the server refused: {}, {said}", done.status),
+        !done.status.success() && said.contains("OSError"),
+    )?;
+    unmount_all(dir, 1)?;
+    check(
+        || "the client did not end".into(),
+        process.wait()?.success(),
+    )?;
+    println!("MOUNTS a writeback the server took part of: msync said so");
+    Ok(())
+}
+
 fn parent() -> io::Result<()> {
     let server = Server::lending("mounts")?;
     let base = server.root().with_extension("mounts");
@@ -476,6 +516,7 @@ fn parent() -> io::Result<()> {
         let dir = base.join(name);
         fs::create_dir_all(&dir).map(|()| dir)
     };
+    refused_writeback(&each("limit")?)?;
     idle_lock(&each("lease")?)?;
     killed_with_a_store(&each("store")?, &server)?;
     killed_without_a_store(&each("bare")?, &server)?;

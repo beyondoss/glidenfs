@@ -1,6 +1,6 @@
 //! The real server binary as its own process, and a TCP relay that drops
 //! replies, so that a request has run and its answer is lost.
-pub(crate) use crate::server::{Server, ShortLease};
+pub(crate) use crate::server::{FILE_LIMIT, Server, ShortLease};
 #[path = "../../../client/tests/memory/mod.rs"]
 mod memory;
 
