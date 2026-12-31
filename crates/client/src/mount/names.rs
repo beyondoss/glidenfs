@@ -7,7 +7,7 @@ use crate::{
     nfs::{self, OpenId, Special},
     owner::State,
     privileges::{self, SET_ID, SetId},
-    tree::{self, Handle, Mark, Naming, ROOT},
+    tree::{self, Handle, Mark, ROOT},
 };
 use glidenfs_kernels::ownership::NodeId;
 use glidenfs_wire::{attr::FileType, owner::SetAttr};
@@ -92,9 +92,8 @@ impl Mount {
             return Ok(Reply::Fail(error));
         }
         let mut state = self.owner.state();
-        match state.tree.naming(node) {
-            Some(Naming::Named { .. } | Naming::NamesUnknown { .. }) => {}
-            Some(Naming::Deleted) | None => return Ok(Reply::Fail(Errno::STALE)),
+        if state.tree.deleted(node) != Some(false) {
+            return Ok(Reply::Fail(Errno::STALE));
         }
         Ok(Reply::Data(self.entry(&mut state, node)?.to_vec()))
     }
@@ -317,11 +316,10 @@ impl Mount {
         let folder = asked.node;
         let (object, into) = {
             let state = self.owner.state();
-            match state.tree.naming(node) {
-                // Deleted here while it was lent: the server has it under a
-                // name of its own, for the opens.
-                Some(Naming::Deleted) => return Ok(Reply::Fail(Errno::NOENT)),
-                Some(Naming::Named { .. } | Naming::NamesUnknown { .. }) | None => {}
+            // Deleted here while it was lent: the server has it under a name
+            // of its own, for the opens.
+            if state.tree.deleted(node) == Some(true) {
+                return Ok(Reply::Fail(Errno::NOENT));
             }
             (held(&state, node)?, held(&state, folder)?)
         };

@@ -566,12 +566,18 @@ impl Tree {
         all
     }
 
+    /// Whether `node` is [`Naming::Deleted`], for who needs no more: its names
+    /// are not looked at.
+    pub fn deleted(&self, node: NodeId) -> Option<bool> {
+        self.nodes.get(&node).map(|known| known.now.links == 0)
+    }
+
     /// What is known of the names of `node`; none for a node not known.
     pub fn naming(&self, node: NodeId) -> Option<Naming> {
-        let attr = self.nodes.get(&node)?.now;
-        if attr.links == 0 {
+        if self.deleted(node)? {
             return Some(Naming::Deleted);
         }
+        let attr = self.nodes.get(&node)?.now;
         // A folder's other links are the folders in it, not names of it.
         let links = match attr.kind {
             FileType::Directory => 1,
@@ -719,9 +725,9 @@ impl Tree {
             && (!known.opens.is_empty() || open());
         // A file without a name never has one again. The server keeps one
         // that is open here under a name of its own, and counts that.
-        let links = match self.naming(node) {
-            Some(Naming::Deleted) => 0,
-            Some(Naming::Named { .. } | Naming::NamesUnknown { .. }) | None => server.links,
+        let links = match self.deleted(node) {
+            Some(true) => 0,
+            Some(false) | None => server.links,
         };
         let shown = Attr {
             fileid: if held_open { ours } else { server.fileid },
@@ -888,16 +894,13 @@ impl Tree {
     pub fn keep_forgotten(&mut self, node: NodeId) -> Result<()> {
         let known = self.nodes.get(&node);
         if known.is_some_and(|known| self.unused(node, known)) {
-            match self.naming(node) {
-                Some(Naming::Deleted) => {
-                    self.evict(node)?;
-                }
-                Some(Naming::Named { .. } | Naming::NamesUnknown { .. }) | None => {
-                    self.kept.insert(node);
-                    if self.kept.len() > KEPT_MOST {
-                        self.sweep(None)?;
-                    }
-                }
+            if self.deleted(node) == Some(true) {
+                self.evict(node)?;
+                return Ok(());
+            }
+            self.kept.insert(node);
+            if self.kept.len() > KEPT_MOST {
+                self.sweep(None)?;
             }
         }
         Ok(())
@@ -1084,10 +1087,7 @@ impl Tree {
         let known = self.known(node)?;
         known.opens.remove(&id);
         let last = known.opens.is_empty();
-        Ok(match self.naming(node) {
-            Some(Naming::Deleted) => last,
-            Some(Naming::Named { .. } | Naming::NamesUnknown { .. }) | None => false,
-        })
+        Ok(last && self.deleted(node) == Some(true))
     }
 
     /// Whether a change that takes `node`'s last name must have it kept.
