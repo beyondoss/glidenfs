@@ -26,11 +26,11 @@ use rustix::{
 use server::{FILE_LIMIT, Server, ShortLease};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     net::SocketAddr,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -41,6 +41,7 @@ const SERVER: &str = "GNFS_MOUNTS_SERVER";
 const COUNT: &str = "GNFS_MOUNTS_COUNT";
 const WRITER: &str = "GNFS_MOUNTS_WRITER";
 const TAKE: &str = "GNFS_MOUNTS_TAKE";
+const CROSS: &str = "GNFS_MOUNTS_CROSS";
 const KILLS: u32 = 20;
 /// Mounts of one server: each has two connections, and a server takes 32 from
 /// one address (`CONNECTIONS_PER_SOURCE`).
@@ -377,6 +378,100 @@ fn frozen(dir: &Path, stuck: &Server, other: &Server) -> io::Result<()> {
     Ok(())
 }
 
+/// Dirty a mapped page of `argv[1]`, say so, and `msync` it once told.
+const DIRTIED: &str = "
+import mmap, sys
+with open(sys.argv[1], 'r+b') as f, mmap.mmap(f.fileno(), 0) as m:
+    m[:] = b'd' * len(m)
+    print(flush=True)
+    sys.stdin.readline()
+    m.flush()
+";
+
+/// A record unlock while a mapped write of its mount cannot be answered waits
+/// for it, in the client, and goes once it is answered.
+///
+/// With `GNFS_MOUNTS_CROSS` set, also: an unlock of another mount, of another
+/// server, is not held. Linux 6.1 to 6.15 cannot say which mount a write
+/// belongs to (ARCHITECTURE.md), and there that fails.
+fn held(dir: &Path, stuck: &Server, other: &Server, cross: bool) -> io::Result<()> {
+    folders(dir, 2)?;
+    let socket = dir.join("control");
+    let said = dir.join("said");
+    let mut process = again("controlled", dir)?
+        .stderr(File::create(&said)?)
+        .spawn()?;
+    until("listening", || socket.exists())?;
+    for (n, server) in [(0, stuck), (1, other)] {
+        control::ask(&socket, &Ask::Add(Box::new(spec(dir, server.address(), n))))?;
+    }
+    let locked = |n: usize| -> io::Result<File> {
+        let mut how = OpenOptions::new();
+        how.read(true).write(true).create(true).truncate(false);
+        let file = how.open(target(dir, n).join("locked"))?;
+        fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        Ok(file)
+    };
+    let (own, others) = (locked(0)?, locked(1)?);
+    let mapped = target(dir, 0).join("mapped");
+    fs::write(&mapped, [0; 4096])?;
+    let mut dirtied = Command::new("python3")
+        .args(["-I", "-c", DIRTIED])
+        .arg(&mapped)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let ready = dirtied.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    BufReader::new(ready).read_line(&mut String::new())?;
+    // By a call of its own: a child started now would close the files it
+    // inherits, and wait on the frozen server to flush them.
+    let signal = |signal| -> io::Result<()> {
+        let server = i32::try_from(stuck.id()).ok().and_then(Pid::from_raw);
+        let server = server.ok_or(io::ErrorKind::InvalidData)?;
+        Ok(kill_process(server, signal)?)
+    };
+    signal(Signal::STOP)?;
+    let mut told = dirtied.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    told.write_all(b"\n")?;
+    thread::sleep(Duration::from_millis(500));
+
+    let unlock = |file: File| {
+        let (done, ended) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let began = Instant::now();
+            let unlocked = fcntl_lock(&file, FlockOperation::NonBlockingUnlock);
+            let _ = done.send((unlocked, began.elapsed()));
+            drop(file);
+        });
+        ended
+    };
+    let others = cross.then(|| unlock(others).recv_timeout(Duration::from_secs(1)));
+    let own = unlock(own);
+    // Said by the client after 10 s of waiting: the wait is its own, not the
+    // frozen server's answer to the unlock.
+    let waited = until("the unlock said it waits", || {
+        fs::read_to_string(&said).is_ok_and(|s| s.contains("waits: writes are still out"))
+    });
+    let early = own.try_recv().is_ok();
+    signal(Signal::CONT)?;
+    waited?;
+    check(|| "unlocked with a write out".into(), !early)?;
+    let (unlocked, _) = own.recv_timeout(PATIENCE).map_err(io::Error::other)?;
+    unlocked?;
+    check(|| "msync failed".into(), dirtied.wait()?.success())?;
+    check(
+        || "the unlock of a healthy mount waited for another's write".into(),
+        !matches!(others, Some(Err(_))),
+    )?;
+    for n in 0..2 {
+        control::ask(&socket, &Ask::Remove(target(dir, n)))?;
+    }
+    process.kill()?;
+    process.wait()?;
+    println!("MOUNTS a held write: its mount's unlock waited for it");
+    Ok(())
+}
+
 /// What `count` idle mounts cost the one process.
 fn idle(dir: &Path, count: usize) -> io::Result<()> {
     let servers = (0..count.div_ceil(PER_SERVER))
@@ -546,6 +641,10 @@ fn parent() -> io::Result<()> {
     upgraded(&each("upgrade")?, &server)?;
     let stuck = Server::lending("mounts-stuck")?;
     frozen(&each("frozen")?, &stuck, &server)?;
+    let cross = std::env::var_os(CROSS).is_some();
+    // Servers that lend nothing: a lent file's write is answered from the log.
+    let (stuck, other) = (Server::new("mounts-held")?, Server::new("mounts-by")?);
+    held(&each("held")?, &stuck, &other, cross)?;
     for count in [1, 10, 100] {
         idle(&each(&format!("idle{count}"))?, count)?;
     }
@@ -564,7 +663,7 @@ fn main() -> io::Result<()> {
         Ok("parent") => parent(),
         _ => {
             // Fails, never skips, where there is no sudo.
-            let kept = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME"]
+            let kept = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", CROSS]
                 .into_iter()
                 .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
             let status = Command::new("sudo")
