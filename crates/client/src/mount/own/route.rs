@@ -4,7 +4,7 @@ use crate::{
     fuse::{Call, LockKind},
     mount::rule,
     owner::State,
-    tree,
+    tree::{self, Naming},
 };
 use glidenfs_kernels::ownership::{GrantId, Node, NodeId, is_covered};
 use glidenfs_wire::attr::FileType;
@@ -91,6 +91,27 @@ pub(in crate::mount) struct Named {
     pub(in crate::mount) opened: Option<GrantId>,
 }
 
+impl Named {
+    /// `naming` as the kernel is told it, by a count of links: none for a file
+    /// that is deleted, and more than the names given when some are not known,
+    /// so that it is not held.
+    pub(in crate::mount) fn of(naming: Naming, opened: Option<GrantId>) -> Self {
+        let (names, links) = match naming {
+            Naming::Deleted => (Vec::new(), 0),
+            Naming::Named { names, links } => (names, u64::from(links)),
+            Naming::NamesUnknown { names } => {
+                let links = names.len() as u64 + 1;
+                (names, links)
+            }
+        };
+        Self {
+            names,
+            links,
+            opened,
+        }
+    }
+}
+
 /// The grant under which `chain` is held and not going back.
 pub(super) fn grant_over(state: &State, chain: &Node) -> Option<GrantId> {
     let grants = &state.owned.holder().grants;
@@ -126,39 +147,46 @@ impl State {
 }
 
 impl Mount {
-    /// The object `node` with all its names.
-    pub(super) fn object_named(&self, state: &State, node: NodeId) -> Named {
-        let attr = state.tree.attr(node);
-        if attr.is_some_and(|a| a.kind == FileType::Directory) {
-            return Named {
+    /// What is known of the names of `node`, for a call about it.
+    fn object_naming(state: &State, node: NodeId) -> Naming {
+        let kind = state.tree.attr(node).map(|attr| attr.kind);
+        // A folder is called about by its one chain, also one removed here.
+        if kind == Some(FileType::Directory) {
+            return Naming::Named {
                 names: vec![rule::chain(state, node)],
                 links: 1,
-                opened: None,
             };
         }
-        let links = attr.map_or(1, |a| u64::from(a.links));
-        if links == 0 {
-            let open = self.client.locals_of(|of| of == node.0).into_iter().next();
-            return Named {
-                names: Vec::new(),
-                links,
-                opened: open.map(|open| open.grant),
-            };
+        match state.tree.naming(node) {
+            Some(Naming::Deleted) => Naming::Deleted,
+            Some(Naming::Named { names, links }) => Naming::Named { names, links },
+            Some(Naming::NamesUnknown { mut names }) => {
+                // Another machine moved it. It is somewhere, under whatever is
+                // lent if that is all there is, but the server could not be
+                // told where.
+                if names.is_empty() {
+                    names.push(rule::chain(state, node));
+                }
+                Naming::NamesUnknown { names }
+            }
+            // Not known at all: nor are its names.
+            None => Naming::NamesUnknown {
+                names: vec![rule::chain(state, node)],
+            },
         }
-        let mut names = state.tree.named_chains(node);
-        let mut links = links;
-        if names.is_empty() {
-            // Another machine moved it. It is somewhere, under whatever is
-            // lent if that is all there is, but the server could not be told
-            // where: with one name more than is known it is not held.
-            names.push(rule::chain(state, node));
-            links = links.saturating_add(1);
-        }
-        Named {
-            names,
-            links,
-            opened: None,
-        }
+    }
+
+    /// The object `node` with all its names.
+    pub(super) fn object_named(&self, state: &State, node: NodeId) -> Named {
+        let naming = Self::object_naming(state, node);
+        let opened = match naming {
+            Naming::Deleted => {
+                let open = self.client.locals_of(|of| of == node.0).into_iter().next();
+                open.map(|open| open.grant)
+            }
+            Naming::Named { .. } | Naming::NamesUnknown { .. } => None,
+        };
+        Named::of(naming, opened)
     }
 
     /// Every chain a call about `subject` touches.
@@ -173,19 +201,21 @@ impl Mount {
             let Some(object) = object else {
                 return one(names);
             };
-            let theirs = self.object_named(state, object);
-            let unknown = (theirs.names.len() as u64) < theirs.links;
-            names.extend(theirs.names);
-            let links = if unknown {
-                names.len() as u64 + 1
-            } else {
-                theirs.links.max(1)
+            let naming = match Self::object_naming(state, object) {
+                Naming::Deleted => return one(names),
+                Naming::Named {
+                    names: theirs,
+                    links,
+                } => {
+                    names.extend(theirs);
+                    Naming::Named { names, links }
+                }
+                Naming::NamesUnknown { names: theirs } => {
+                    names.extend(theirs);
+                    Naming::NamesUnknown { names }
+                }
             };
-            Named {
-                names,
-                links,
-                opened: None,
-            }
+            Named::of(naming, None)
         };
         let found = |folder, name| match state.tree.find(folder, name) {
             crate::tree::Find::Node(node) => Some(node),

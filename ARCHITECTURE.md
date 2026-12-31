@@ -3059,9 +3059,11 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
 * **A deleted file that is still open** is under a hidden name at the server,
   for the opens. LINK gives it no other name: ENOENT where it was deleted,
   ESTALE from another machine.
-* **A file open under a name the mount no longer knows** (another machine
-  renamed it) counts one link more than the names known when its folder is
-  adopted, so it is never taken for a deleted file only its opens keep.
+* **Deleted, named, or names unknown** is one type (`tree::Naming`), made by
+  the tree: a count of links alone does not tell them apart. A file open under
+  a name the mount no longer knows (another machine renamed it) is told to the
+  kernel as one link more than the names given (`Named::of`), so it is never
+  taken for a deleted file only its opens keep.
 * **What a program may see of a death.** A call that changes something and must
   not run twice, out when the server died or sent before the client could know
   that it had, may answer EIO and have been done or not. So may an append whose

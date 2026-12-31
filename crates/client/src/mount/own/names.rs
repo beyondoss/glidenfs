@@ -14,7 +14,7 @@ use crate::{
     mount::{attr::stat, names::UNSUPPORTED_RENAME, rule},
     owner::State,
     privileges::{self, SET_ID, SetId},
-    tree::{self, Tree},
+    tree::{self, Naming, Tree},
 };
 use glidenfs_kernels::ownership::{GrantId, Millis, NodeId, holder::Times};
 use glidenfs_wire::{
@@ -171,10 +171,16 @@ impl Mount {
     pub(super) fn removed_folder(&self, node: NodeId) -> Option<Reply> {
         let state = self.owner.state();
         let attr = state.tree.attr(node)?;
-        (attr.kind == FileType::Directory && attr.links == 0).then(|| {
-            let reply = reply::attributes(cache::valid(None), &stat(&attr));
-            Reply::Data(reply.to_vec())
-        })
+        if attr.kind != FileType::Directory {
+            return None;
+        }
+        match state.tree.naming(node)? {
+            Naming::Deleted => {
+                let reply = reply::attributes(cache::valid(None), &stat(&attr));
+                Some(Reply::Data(reply.to_vec()))
+            }
+            Naming::Named { .. } | Naming::NamesUnknown { .. } => None,
+        }
     }
 
     pub(super) fn own_getattr(&self, asked: &mut Asked<'_, '_>) -> Owned {
@@ -485,9 +491,10 @@ impl Mount {
         if attr.kind == FileType::Directory {
             return fail(Errno::PERM);
         }
-        // Deleted, and only its opens keep it: it has no name to give another.
-        if attr.links == 0 {
-            return fail(Errno::NOENT);
+        match state.tree.naming(node) {
+            // Only its opens keep it: it has no name to give another.
+            Some(Naming::Deleted) => return fail(Errno::NOENT),
+            Some(Naming::Named { .. } | Naming::NamesUnknown { .. }) | None => {}
         }
         if attr.links >= LINKS_MOST {
             return fail(Errno::MLINK);
@@ -618,8 +625,9 @@ fn free(tree: &Tree, folder: NodeId, name: &[u8]) -> Result<bool, Errno> {
 /// false when it is not known whether the name is taken.
 fn vacant(tree: &Tree, folder: NodeId, name: &[u8], new: &New<'_>) -> Result<bool, Errno> {
     let attr = tree.attr(folder).ok_or(Errno::STALE)?;
-    if attr.links == 0 {
-        return Err(Errno::NOENT);
+    match tree.naming(folder) {
+        Some(Naming::Deleted) => return Err(Errno::NOENT),
+        Some(Naming::Named { .. } | Naming::NamesUnknown { .. }) | None => {}
     }
     if !free(tree, folder, name)? {
         return Ok(false);
