@@ -161,7 +161,7 @@ pub(super) fn opened(results: &mut Results<'_>) -> Result<(Stateid, Node)> {
 
 /// The stateid of an OPEN; what [`describe`](super::files::describe) asked for
 /// follows.
-fn given(results: &mut Results<'_>) -> Result<Stateid> {
+pub(super) fn given(results: &mut Results<'_>) -> Result<Stateid> {
     let x = results.on(OpCode::Open)?;
     let stateid = stateid(x)?;
     skip_change(x)?;

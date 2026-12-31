@@ -15,7 +15,7 @@ use super::{
     Class, Client, Cred, Error, How, OpenState, Opened, Result, Unique, Waiter,
     compound::Ops,
     counted,
-    open::{close_ops, opened},
+    open::{close_ops, given},
     session::{Backoff, Finished, Later, Patience, Pending, Ran, Unrun},
 };
 use crate::{log, sync::lock};
@@ -289,7 +289,7 @@ impl Client {
         let finished = self.finish_waiting(&mut pending)?;
         drop(pending);
         let answer = match finished {
-            // Attributes put off fail `opened` below.
+            // Its attributes are not looked at, so they may be put off.
             Finished::Reply(answer) | Finished::Unasked(answer) => answer,
             Finished::Gone { old, .. } => {
                 self.recover(old)?;
@@ -297,10 +297,12 @@ impl Client {
             }
             Finished::Again(_) | Finished::Later(_) => return Err(Error::Indeterminate),
         };
-        let (stateid, node) = opened(&mut answer.results())?;
+        let mut results = answer.results();
+        let stateid = given(&mut results)?;
+        let handle = results.ok(OpCode::Getfh)?.opaque(128)?.to_vec();
         let session = self.session()?;
         let closed = self.on_new_session(session, &open.cred, Class::Once, || {
-            close_ops(&node.handle, stateid)
+            close_ops(&handle, stateid)
         })?;
         closed.results().on(OpCode::Close)?;
         Ok(true)
