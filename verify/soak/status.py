@@ -27,7 +27,10 @@ def main(folder):
     lines.append(f"{verdict} ({age} s ago)")
     failure = said.get("failure")
     if failure:
-        lines.append(f"broke: {failure['what'].strip()[:300]}")
+        # One line: of a run that missed a kind, the list of what it missed.
+        what = failure["what"].strip()
+        missed = what[what.find("NEVER HAPPENED") :] if "NEVER HAPPENED" in what else what
+        lines.append("broke: " + " ".join(missed.split())[:300])
         lines.append(f"evidence: {failure.get('evidence', folder)}")
     if "hours_done" in said:
         left = said["hours_left"]
