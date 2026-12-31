@@ -87,6 +87,7 @@ use super::room::fits;
 use super::room::{Disk, Promise, Taken, cut_flush, topped};
 #[cfg(verus_keep_ghost)]
 use super::room::{capped, kept_by};
+use alloc::vec;
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
