@@ -148,10 +148,20 @@ impl Client {
 
     /// Wait while the platform's word is out. False: it did not come.
     pub(super) fn worded(&self) -> bool {
+        self.worded_unless(|| false)
+    }
+
+    /// The same for a call that has its session, which may be one being made:
+    /// that this machine is a copy is said only once whoever makes one stops.
+    pub(super) fn worded_or_stopped(&self) -> bool {
+        self.worded_unless(|| self.stops())
+    }
+
+    fn worded_unless(&self, enough: impl Fn() -> bool) -> bool {
         let held = Instant::now();
         while self.unworded.get().is_some_and(|unworded| unworded()) {
             // The link takes itself for a copy well within this.
-            if held.elapsed() > UNWORDED {
+            if enough() || held.elapsed() > UNWORDED {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(10));

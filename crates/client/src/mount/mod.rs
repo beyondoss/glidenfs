@@ -291,13 +291,6 @@ impl Mount {
         Ok(mount)
     }
 
-    /// The server says what it told to wait may be asked again.
-    fn proceed(&self) {
-        if let Some(later) = self.later.get() {
-            later.proceed();
-        }
-    }
-
     /// Learn which folder the mount's root is, unless a predecessor did. The
     /// server may hold it lent to this very owner, and then answers once the
     /// link has given it back: so the link runs first.
