@@ -23,9 +23,9 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Release | calls.rs `release`, table.rs, a grant that cannot be told | `deliver` Release, `DeliverUntold` | same |
 | Renew | adopt.rs `renew`, listing.rs | `renew` | same |
 | Lapsed | plain.rs, refusal.rs | `Lapse` | same |
-| OwnerEnded | ends.rs sweep, refusal.rs, store.rs `load` | `lapse`, `Die`, `restart` with `stops_lending` | same; `load`'s loop is restated |
+| OwnerEnded | ends.rs sweep, refusal.rs, store.rs `load` | `lapse`, `Die` | same |
 | WillSleep, Woke | calls.rs `sleep`, `woke` | `Announce`, `resume` | same |
-| Restarted | store.rs `load` | `restart` | same; a server with no table is `Server::after` in both |
+| Restarted | store.rs `load`, `server::reload` | `restart` | same: `reload`, which asks every grant back when the export lends no more; a server with no table is `Server::after` in both |
 | Found | owner/find.rs | `Found` handling | same |
 | GraceOver | owner/mod.rs `end_grace` | `Reclaim` | same: `grace_over`; when State's own wait ends is chosen by the model |
 | Tick | calls.rs `grant` | `Tick` | same |
@@ -36,6 +36,7 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | What | Production | Model | How |
 |---|---|---|---|
 | What becomes of an open in an ADOPT page | owner/adopt.rs `adopt_open` | `adopt` | same: `adopts` |
+| Whether a page waits for grace | volume/adopt.rs, state `open_by_handle`, `lock` (`held`) | `held_admission` | same: `grace::admit` with `Held` |
 | Which grants a file of no known folder lies under | owner/plain.rs, `parents::places` | `reach`, `adopt` | same |
 | Where a file or folder lies | volume/gate.rs `read_chain`, `folder_chain` | `chain_of`, `grant` | same: `parents::touched`, `folder` |
 | New state while anyone reclaims | volume/open.rs `grace_refusal`, `grace::admit` | `new_state`, `reclaim_admission` | same |
@@ -43,7 +44,7 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Delete a kept file | ends.rs | `Sweep` | same: `forgets` |
 | Keep one more deleted file | owner/apply.rs, calls.rs `keeps_left` | `change` | same: `may_keep`, `keeps_left` |
 | Index walk | owner/index.rs | `Walk`, `Spoil` | same: `index::walk`, `wants_step` |
-| What a complete index lists | owner/index.rs, volume/entry.rs | `listed` | no: the model lists every name under the folder, and the code can miss one, below |
+| What a complete index lists | owner/index.rs, volume/entry.rs `link_name`, `move_name` | `listed`; `index_model.rs` for a change beside a walk | every name under the folder: a walk does not end beside a change (`index::walk`) |
 | Whether a holder may claim a change by the names it has | client/src/tree `is_fresh`, mount/own `vouched`, `vouch` | `made`, `MoveAway` | same: `may_claim`; the listing of each folder down to the file is one step |
 | Whether an owner's change may run where the file is now | volume/entry.rs `placed` | `change` | same: `reach`; its `Look` answer and the holder's lookup after it are not modelled, only that nothing is refused |
 | A log for a new owner is paid for | calls.rs `grant` `owner_logs` | nothing | no: a resource limit, the answer is no grant |
@@ -76,19 +77,3 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 `Copy`, `Die`, `Crash`, `Reboot`, `Forget`, `Drift`, `NoWord`, `ADay`, `Vanish`,
 `Swap`, `Look`, `Deliver`, `Dup`, `Drop`: what the world does (platform,
 network, programs), not the code.
-
-## A name a complete index can miss
-
-The model's index lists every name under its folder. The code adds a renamed
-or linked inode after the change is on disk (`volume/entry.rs` `moved`,
-`link_name`), and a walk runs beside it (`owner/index.rs` `walk_step`):
-
-1. The walk has read folder B. A change moves file `f` from A, not yet read,
-   to B.
-2. The walk reads A, finds nothing more, and `walk_end` makes the index whole.
-3. Before `index_add` runs, a request for `f` by a handle alone (a file open
-   elsewhere, a reclaim) is asked of the index, which rules the grant out.
-
-The grant is not taken back and two answer for `f` until the add. Found by
-reading; not reproduced. The set of names is the server's own code, not a
-kernel function, so no model here reaches it.

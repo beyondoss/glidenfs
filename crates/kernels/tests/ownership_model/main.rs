@@ -1,7 +1,7 @@
 //! Stateright drives `ownership::server::step`, `ownership::holder::call` and
-//! `ownership::holder::step` against two holders, one plain NFS client, a server disk, a network that
-//! loses, repeats and reorders, and a platform that pauses, resumes, copies
-//! and stops.
+//! `ownership::holder::step` against two or three holders, one plain NFS
+//! client, a server disk, a network that loses, repeats and reorders, and a
+//! platform that pauses, resumes, copies and stops.
 //!
 //! The tree is the folder `d` with the file `f` and the folder `e` with the
 //! file `g`, and a second folder for another name of `f`. Each scenario
@@ -17,16 +17,16 @@
 //! Two take backs may wait for one another. A restarted server's holders
 //! reclaim their opens and locks as any client's request, and an ADOPT of a
 //! file it cannot place asks as one does: each may be told to wait for the
-//! other's grant. The liveness rule finds a circle of them. Known to be left:
-//! an ADOPT refused during grace, while a reclaim of a file with no name waits
-//! for that holder's grant, its index given up. Grace's deadline ends it, and
-//! the reclaimer loses, told.
+//! other's grant. The liveness rule finds a circle of them. During grace an
+//! ADOPT is no new state and waits for no other grant, or a reclaim that waits
+//! for its grant would wait for it.
 //!
 //! What each transition stands for in the code is in `INVENTORY.md`, and what
-//! is left out of the kernels in `ownership`'s header. Also left out: a third
-//! holder; a sandbox's death closing what it had open; the order in which the
-//! server's sweep reads the grants and the opens (one step here, as under the
-//! owner's log); which names a walk puts in an index (here all of them); the
+//! is left out of the kernels in `ownership`'s header. A third holder is in
+//! two scenarios. Also left out: a sandbox's death closing what it had open;
+//! the order in which the server's sweep reads the grants and the opens (one
+//! step here, as under the owner's log); which names a walk puts in an index
+//! (here all of them; `index_model.rs` has a change beside a walk); the
 //! holder's lookup after the server cannot place its change; and the waits for
 //! a grant since gone, which run out by themselves.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
