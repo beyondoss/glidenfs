@@ -23,6 +23,31 @@ impl Filesystem for Served {
             let opcode = request.header().opcode;
             *store.state().asked.entry(opcode).or_default() += 1;
         }
+        if let Call::Write {
+            offset,
+            data,
+            direct,
+            ..
+        } = call
+            && let Some(range) = cache::dropped(offset, data.len(), direct)
+            && store
+                .state()
+                .flushed
+                .insert((mount, request.header().unique))
+        {
+            // As the client has it done, from another thread.
+            let Some(waiting) = request.wait() else {
+                return;
+            };
+            let (store, served) = (std::sync::Arc::clone(store), self.clone());
+            std::thread::spawn(move || {
+                store.dropped(mount, node, range);
+                if let Some(request) = waiting.resume() {
+                    served.handle(request);
+                }
+            });
+            return;
+        }
         match call {
             Call::Lookup { .. }
             | Call::Mkdir { .. }
@@ -103,8 +128,8 @@ impl Filesystem for Served {
                 };
                 state.changed_privileges(node, set_id);
                 drop(state);
-                if let Some(from) = cache::dropped_from(offset, append, direct) {
-                    store.dropped(mount, node, from);
+                if let Some(range) = cache::dropped(offset, data.len(), direct) {
+                    store.dropped(mount, node, range);
                 }
                 request.reply(&reply::size(taken));
             }
