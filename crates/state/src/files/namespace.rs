@@ -7,6 +7,7 @@ use crate::holding::{Claimants, Holding};
 use crate::op::{How, MAX_OWNER, Op, Share};
 use crate::plan::Table;
 use crate::plan::{At, Done, Entry, ObjectKind, Undo, Work};
+use crate::recovery::asked;
 use crate::reply::{Change, Res, Status};
 use crate::reserve::{Claim, Resource};
 use crate::room::Room;
@@ -14,6 +15,7 @@ use crate::session::{Next, Stage};
 use crate::state::{Ctx, State};
 use crate::types::{ClientId, Key, Types};
 use alloc::vec::Vec;
+use glidenfs_kernels::grace::Request;
 use glidenfs_kernels::shares::Modes;
 
 /// Restarts of the look, reserve, look again sequence before DELAY.
@@ -445,14 +447,14 @@ impl<T: Types> State<T> {
         if owner.len() > MAX_OWNER {
             return Next::fail(Status::Inval);
         }
-        if let Some(next) = self.refused_by_grace(ctx.now, me, false) {
+        if let Some(next) = self.refused_by_grace(ctx.now, me, Request::New) {
             return next;
         }
         let Some(file) = file else {
             if how == How::Existing {
                 return Next::fail(Status::NoEnt);
             }
-            if let Some(next) = self.record_eligible(ctx, key, me, false) {
+            if let Some(next) = self.record_eligible(ctx, key, me, Request::New) {
                 return next;
             }
             return self.build(ctx, key);
@@ -500,14 +502,14 @@ impl<T: Types> State<T> {
         key: Key,
         holders: Vec<u64>,
         refusal: Status,
-        grant: Option<(ClientId, bool)>,
+        grant: Option<(ClientId, Request)>,
     ) -> Option<Next<T>> {
         let claimants = self.claimants(holders, ctx.now);
         if let Claimants::Refuse(_) = claimants {
             return Some(Next::fail(refusal));
         }
-        if let Some((client, reclaim)) = grant
-            && let Some(next) = self.record_eligible(ctx, key, client, reclaim)
+        if let Some((client, request)) = grant
+            && let Some(next) = self.record_eligible(ctx, key, client, request)
         {
             return Some(next);
         }
@@ -541,6 +543,7 @@ impl<T: Types> State<T> {
         owner: &[u8],
         share: Share,
         reclaim: bool,
+        held: bool,
     ) -> Next<T> {
         let (Some(file), Some(me)) = (self.current(key), self.client_of(key)) else {
             return Next::fail(Status::NoFileHandle);
@@ -561,7 +564,8 @@ impl<T: Types> State<T> {
             ObjectKind::Symlink => return Next::fail(Status::Symlink),
             ObjectKind::Special => return Next::fail(Status::WrongType),
         }
-        if let Some(next) = self.refused_by_grace(ctx.now, me, reclaim) {
+        let request = asked(reclaim, held);
+        if let Some(next) = self.refused_by_grace(ctx.now, me, request) {
             return next;
         }
         if !self.charge_open(key, owner, Some(file)) {
@@ -578,7 +582,7 @@ impl<T: Types> State<T> {
         } else {
             Status::ShareDenied
         };
-        if let Some(next) = self.clear(ctx, key, holders, refusal, Some((me, reclaim))) {
+        if let Some(next) = self.clear(ctx, key, holders, refusal, Some((me, request))) {
             return next;
         }
         Next::Run(

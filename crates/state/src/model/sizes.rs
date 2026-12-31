@@ -342,6 +342,7 @@ fn a_clients_state_is_charged_to_its_principal_whoever_sends() {
         owner: Vec::from([1]),
         share: Share { access: 1, deny: 0 },
         reclaim: false,
+        held: false,
     };
     let res = server.run(&handle, open);
     assert!(matches!(res, Some(Res::Opened { .. })), "{res:?}");

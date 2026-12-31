@@ -1169,6 +1169,23 @@ impl World {
         grace::admit(who, grace::Request::New)
     }
 
+    /// What it says to the opens and locks of an ADOPT: under a lent folder,
+    /// and new state once no reclaim is waited for.
+    fn held_admission(&self) -> Admission {
+        let who = Reclaimer {
+            record: Some(Record::Eligible),
+            complete: true,
+            pending: false,
+            waiting: self.grace,
+        };
+        let request = if self.grace {
+            grace::Request::Held
+        } else {
+            grace::Request::New
+        };
+        grace::admit(who, request)
+    }
+
     /// And what it says to a reclaim, `refused` being a client whose record
     /// grace has given up on.
     fn reclaim_admission(&self, refused: bool) -> Admission {
@@ -2402,7 +2419,7 @@ impl World {
                     .grants
                     .iter()
                     .any(|g| g.number.0 == number && is_covered(&g.node, &chain));
-                let answer = adopts(keeper.is_some(), covered, !chain.is_empty());
+                let answer = adopts(keeper.is_some(), covered, !chain.is_empty(), self.grace);
                 if open && answer == Adopts::Elsewhere {
                     self.broken = Some("a page was refused: its file lies elsewhere");
                 }
@@ -2414,11 +2431,11 @@ impl World {
                     return;
                 }
                 // Each open and lock of the page is new state.
-                if (open || lock || !kept.is_empty()) && self.new_state() == Admission::Wait {
-                    self.adopt_refused_by_grace = true;
+                if (open || lock || !kept.is_empty()) && self.held_admission() == Admission::Wait {
                     self.reply(owner, Msg::PutOff { h, number });
                     return;
                 }
+                self.adopted_in_grace |= self.grace && (open || lock || !kept.is_empty());
                 self.adopted_beside |= open && self.unplaced(s) && self.server.grants.len() == 2;
                 let new_lock = lock && self.owner(h) == owner && self.lock != Some(h);
                 let new_open = open && self.owner(h) == owner && !self.opened[h];

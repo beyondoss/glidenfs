@@ -163,19 +163,27 @@ pub enum Adopts {
     /// Where it lies is not known: opened only as the user could without a
     /// grant, once nobody else is lent anything it might lie under.
     Ask,
+    /// Where it lies is not known, and the server waits for reclaims: opened
+    /// only as the user could without a grant, and at once, as a reclaim is.
+    /// The holder had it open before the restart, and waiting for another's
+    /// folder could wait for a reclaim that waits for this one.
+    Held,
 }
 
 /// An open in a page: of a file `kept` for this owner, `covered` by the grant,
-/// or `placed` somewhere the server knows.
-pub fn adopts(kept: bool, covered: bool, placed: bool) -> (result: Adopts)
+/// or `placed` somewhere the server knows, while it `reclaims` or not.
+pub fn adopts(kept: bool, covered: bool, placed: bool, reclaims: bool) -> (result: Adopts)
     ensures
         result is Granted <==> kept || covered,
         result is Elsewhere <==> !kept && !covered && placed,
+        result is Held <==> !kept && !covered && !placed && reclaims,
 {
     if kept || covered {
         Adopts::Granted
     } else if placed {
         Adopts::Elsewhere
+    } else if reclaims {
+        Adopts::Held
     } else {
         Adopts::Ask
     }

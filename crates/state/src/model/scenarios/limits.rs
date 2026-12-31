@@ -17,6 +17,7 @@ fn relock(stateid: StateId, offset: u64, length: u64) -> Op {
         length,
         write: true,
         reclaim: false,
+        held: false,
     }
 }
 

@@ -1,0 +1,17 @@
+An ADOPT under a lent folder is new state: it waits for grace, which waits for a reclaim that waits for that folder.
+verus: refused
+binary: ownership_model scenarios::two_reclaim_with_indexes_late_or_given_up_in_time
+red: every waiter is served
+diff --git a/crates/kernels/src/grace.rs b/crates/kernels/src/grace.rs
+index 00a7168f..4fe281e1 100644
+--- a/crates/kernels/src/grace.rs
++++ b/crates/kernels/src/grace.rs
+@@ -348,7 +348,7 @@ pub fn admit(who: Standing, request: Request) -> (result: Admission)
+                 Admission::NoGrace
+             }
+         },
+-        Request::New if !who.complete || who.waiting => Admission::Wait,
++        Request::New | Request::Held if !who.complete || who.waiting => Admission::Wait,
+         Request::New | Request::Held => match who.record {
+             Some(Kind::Eligible) => Admission::Ordinary,
+             Some(Kind::Participant) => Admission::First,

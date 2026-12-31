@@ -839,8 +839,9 @@ pub struct World {
     pub adopted_beside: bool,
     /// An ADOPT, and a reclaim, was told to wait.
     pub adopt_waited: bool,
-    /// An ADOPT was refused because State still waits for reclaims.
-    pub adopt_refused_by_grace: bool,
+    /// An ADOPT gave the server opens or locks while State waited for
+    /// reclaims.
+    pub adopted_in_grace: bool,
     pub reclaim_waited: bool,
     /// A reclaim was made only after the server had ended the loan it was
     /// under.
@@ -1057,7 +1058,7 @@ impl World {
             shown: BTreeSet::new(),
             adopted_beside: false,
             adopt_waited: false,
-            adopt_refused_by_grace: false,
+            adopted_in_grace: false,
             reclaim_waited: false,
             reclaimed_late: false,
             taken_half: false,

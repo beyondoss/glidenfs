@@ -225,6 +225,7 @@ fn resolve(cont: &Cont, op: Op) -> Result<crate::Op<M>, Status> {
             owner,
             share,
             reclaim,
+            held: false,
         },
         Op::Close { stateid } => S::Close {
             file: file()?,
@@ -254,6 +255,7 @@ fn resolve(cont: &Cont, op: Op) -> Result<crate::Op<M>, Status> {
             length,
             write,
             reclaim,
+            held: false,
         },
         Op::LockTest {
             owner,

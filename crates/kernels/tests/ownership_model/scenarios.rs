@@ -1443,8 +1443,8 @@ fn a_plain_client_reclaims_beside_two_holders() {
     check(scenario, &[TWO]);
 }
 
-/// A holder gives back an open while another client still reclaims: the ADOPT
-/// is refused until grace is over.
+/// A holder gives back an open while another client still reclaims: the server
+/// takes it then, the folder having kept everyone else out.
 #[test]
 fn an_adopt_during_grace() {
     let scenario = Scenario {
@@ -1523,6 +1523,28 @@ fn two_reclaim_with_indexes_late_or_given_up() {
         ..NOTHING
     };
     check(scenario, &[SPOILED, CIRCLE]);
+}
+
+/// The same with nothing running out: a reclaim waits for another's folder, and
+/// its holder can always give it back, so every reclaim is made.
+#[test]
+fn two_reclaim_with_indexes_late_or_given_up_in_time() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        opens_of: [Some(At::G), Some(At::Link)],
+        lent: &[(0, At::E), (1, At::X)],
+        deleted: [true, false],
+        opens: true,
+        unlinks: 1,
+        keeps_most: 2,
+        restarts: 1,
+        walks: true,
+        spoils: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SPOILED]);
 }
 
 /// A file with a second name in a folder lent to the other holder is open at
