@@ -26,10 +26,19 @@ const SAID: Duration = Duration::from_secs(10);
 /// Have the writeback of every dirty page of `device`'s mount begun. A mount
 /// that is in no mount table has no folder left, and the kernel writes its
 /// pages as its files are closed.
+///
+/// What `syncfs` says of the mount is not whether this was done: Linux begins
+/// every writeback of a FUSE mount like ours without a way to fail, then
+/// answers with any write back of any file that failed since it was last asked.
+/// That is for the program that wrote, whose `fsync` or `close` says it, and
+/// not for the one whose lock call this is.
 pub(crate) fn write_back(device: &Device) -> io::Result<()> {
-    match device.folder() {
-        Some(folder) => Ok(rustix::fs::syncfs(&folder)?),
-        None => Ok(()),
+    let Some(folder) = device.folder() else {
+        return Ok(());
+    };
+    match rustix::fs::syncfs(&folder) {
+        Err(rustix::io::Errno::BADF) => Err(rustix::io::Errno::BADF.into()),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 

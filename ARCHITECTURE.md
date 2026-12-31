@@ -2827,8 +2827,8 @@ of length of an open file reaches past the grant. It is counted and logged
 
 | Failure | What happens |
 |---|---|
-| A write failed | it is answered: the program's `fsync` or `close` says it |
-| The writeback cannot be started (`syncfs` fails) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits_total`) and logged |
+| A write failed | it is answered: the program's `fsync` or `close` says it. `syncfs` answers with it too, whosever file it was; that fails no lock call and holds back no grant |
+| The writeback cannot be started (`syncfs` has no folder to work on) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits_total`) and logged |
 | Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Another FUSE file system that answers no write holds it up too |
 | A write back cannot be answered here | the grant goes back without the wait and the page reaches the server after it: counted and logged |
 | The process dies meanwhile | its successor is asked to drain again |

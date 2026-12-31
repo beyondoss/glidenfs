@@ -469,6 +469,15 @@ fn idle_lock(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A read lock and its unlock, each of which first has every write of the mount
+/// answered.
+const LOCKED_AND_LET_GO: &str = "
+import fcntl, sys
+with open(sys.argv[1], 'r+b') as file:
+    fcntl.lockf(file, fcntl.LOCK_SH)
+    fcntl.lockf(file, fcntl.LOCK_UN)
+";
+
 /// Dirty the pages of a mapping of `argv[1]` from two below `argv[2]` to two
 /// above it, and `msync` them.
 const MAPPED_ACROSS: &str = "
@@ -488,6 +497,7 @@ fn refused_writeback(dir: &Path) -> io::Result<()> {
     // Longer than the server can write already: no write through the mount
     // could make it so.
     File::create(server.root().join("v000/big"))?.set_len(2 * FILE_LIMIT)?;
+    File::create(server.root().join("v000/other"))?;
     let mut process = client_command(dir, server.address(), 1)?.spawn()?;
     until("mounted", || mounted(dir, 1))?;
     let done = Command::new("python3")
@@ -500,12 +510,25 @@ fn refused_writeback(dir: &Path) -> io::Result<()> {
         || format!("msync of bytes the server refused: {}, {said}", done.status),
         !done.status.success() && said.contains("OSError"),
     )?;
+    // The mount's next `syncfs` answers with that failure. It is not this
+    // program's, of another file.
+    let locked = Command::new("python3")
+        .args(["-I", "-c", LOCKED_AND_LET_GO])
+        .arg(target(dir, 0).join("other"))
+        .output()?;
+    let said = String::from_utf8_lossy(&locked.stderr);
+    check(
+        || format!("a lock after another's failed write: {said}"),
+        locked.status.success(),
+    )?;
     unmount_all(dir, 1)?;
     check(
         || "the client did not end".into(),
         process.wait()?.success(),
     )?;
-    println!("MOUNTS a writeback the server took part of: msync said so");
+    println!(
+        "MOUNTS a writeback the server took part of: msync said so, and no lock of another file failed"
+    );
     Ok(())
 }
 
