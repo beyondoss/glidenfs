@@ -39,6 +39,7 @@ pub use glidenfs_wire::{
     attr::Time,
     owner::{SetAttr, SetTime},
 };
+pub(crate) use local::Books;
 pub(crate) use local::Of;
 pub use local::{HolderLocks, Local, Made};
 pub(crate) use locks::ALL;

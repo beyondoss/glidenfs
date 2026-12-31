@@ -1,6 +1,9 @@
 //! What the link asks of the mount: the session, where a lent folder is, and
 //! the opens and locks only its grant protects.
-use super::Mount;
+use super::{
+    Mount,
+    side::{Lent, Side},
+};
 use crate::mount::{Served, rule};
 use crate::platform::{Platform, Word};
 use crate::{
@@ -102,99 +105,69 @@ fn answered<T>(said: nfs::Result<T>) -> Result<Option<T>, Unanswered> {
     }
 }
 
-impl Mount {
-    /// Have the session made on a thread of its own, one at a time: what is
-    /// reclaimed under it may wait until the link has said who this is.
-    fn make_session(self: &Arc<Self>, old: Option<[u8; 16]>) {
-        if self.making.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let mount = Arc::clone(self);
-        let make = move || {
-            let made = mount.client.make_session(old);
-            mount.making.store(false, Ordering::Release);
-            match made {
-                Ok(()) => mount.owner.poke(),
-                Err(e) => log(format_args!("owner link: no new session: {e}")),
-            }
-        };
-        match pool::pool() {
-            Ok(pool) => pool.run(make),
-            Err(e) => {
-                self.making.store(false, Ordering::Release);
-                log(format_args!("owner link: no thread for a new session: {e}"));
-            }
-        }
-    }
-}
-
-/// The link must not keep the mount alive.
-struct Lent(Weak<Mount>);
-
 impl link::Host for Lent {
     fn session(&self) -> Option<SessionId> {
-        let mount = self.0.upgrade()?;
-        let made = mount.client.made();
+        let side = self.side()?;
+        let made = side.client().made();
         // One left half reclaimed is gone on with, though no program calls.
         if made.is_none_or(|made| !made.reclaimed()) {
-            mount.make_session(None);
+            side.make_session(None);
         }
         made.map(|made| SessionId(made.id()))
     }
 
     fn reclaimed(&self) -> bool {
-        let mount = self.0.upgrade();
-        mount.is_some_and(|m| m.client.made().is_some_and(|made| made.reclaimed()))
+        let side = self.side();
+        side.is_some_and(|s| s.client().made().is_some_and(|made| made.reclaimed()))
     }
 
     fn session_gone(&self, old: SessionId) {
-        if let Some(mount) = self.0.upgrade() {
-            mount.make_session(Some(old.0));
+        if let Some(side) = self.side() {
+            side.make_session(Some(old.0));
         }
     }
 
     fn copied(&self) {
-        if let Some(mount) = self.0.upgrade()
-            && let Err(e) = mount.go_on_as_another()
+        if let Some(side) = self.side()
+            && let Err(e) = side.go_on_as_another()
         {
             log(format_args!("owner link: no name of a copy's own: {e}"));
         }
     }
 
     fn proceed(&self) {
-        if let Some(mount) = self.0.upgrade() {
-            mount.proceed();
+        if let Some(side) = self.side() {
+            side.proceed();
         }
     }
 
     fn clock(&self) -> Clock {
-        self.0.upgrade().map_or(
+        self.side().map_or(
             Clock {
                 now: Default::default(),
                 generation: 0,
             },
-            |mount| mount.owner.clock(),
+            |side| side.owner().clock(),
         )
     }
 
     fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node> {
-        self.0.upgrade()?.owner.state().tree.lent(asked, fileids)
+        self.side()?.owner().state().tree.lent(asked, fileids)
     }
 
     fn drain(&self, grant: GrantId) -> bool {
-        let mount = self.0.upgrade();
-        mount.is_some_and(|m| m.drains(grant))
+        self.side().is_some_and(|side| side.drains(grant))
     }
 
     fn askable(&self, folder: Handle) -> bool {
-        let Some(mount) = self.0.upgrade() else {
+        let Some(side) = self.side() else {
             return false;
         };
         // Only what is held and the pause after a give-back for our own call:
         // the rest was looked at when it was queued, and a request of ours
         // under it since does not take the ask back.
         let (held, own) = {
-            let state = mount.owner.state();
+            let state = side.owner().state();
             let holder = state.owned.holder();
             let chain = state.tree.node_of(folder);
             let chain = chain.map(|node| rule::chain(&state, node));
@@ -205,36 +178,270 @@ impl link::Host for Lent {
             (held, holder.given.own_call)
         };
         // Not under the state's lock: `ask_for` takes it while it holds this.
-        !held && !lock(&mount.asked).paused(own, Instant::now())
+        !held && !lock(side.asked()).paused(own, Instant::now())
     }
 
     fn adoption(&self, grant: GrantId) -> Adoption {
-        self.0
-            .upgrade()
-            .map_or_else(Adoption::default, |mount| mount.adoption(grant))
+        self.side()
+            .map_or_else(Adoption::default, |side| side.adoption(grant))
     }
 
     fn place(&self, at: Position) -> io::Result<Placed> {
-        match self.0.upgrade() {
-            Some(mount) => mount.place(at),
+        match self.side() {
+            Some(side) => side.place(at),
             // The mount is going: the log stays for the next.
             None => Ok(Placed::Later),
         }
     }
 
     fn rehandled(&self, old: &Handle, new: &Handle) -> io::Result<()> {
-        self.0.upgrade().map_or(Ok(()), |mount| {
-            mount
-                .client
+        self.side().map_or(Ok(()), |side| {
+            side.client()
                 .rehandle(&old.0, &new.0)
                 .map_err(io::Error::other)
         })
     }
 
     fn adopted(&self, _grant: GrantId, page: &Adopted) -> io::Result<()> {
-        match self.0.upgrade() {
-            Some(mount) => mount.adopted(page),
+        match self.side() {
+            Some(side) => side.adopted(page),
             None => Ok(()),
+        }
+    }
+}
+
+impl Side {
+    /// Have the session made on a thread of its own, one at a time: what is
+    /// reclaimed under it may wait until the link has said who this is.
+    fn make_session(&self, old: Option<[u8; 16]>) {
+        if self.making().swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let asked = self.apart(move |mount| {
+            let made = mount.client.make_session(old);
+            mount.making.store(false, Ordering::Release);
+            match made {
+                Ok(()) => mount.owner.poke(),
+                Err(e) => log(format_args!("owner link: no new session: {e}")),
+            }
+        });
+        if let Err(e) = asked {
+            self.making().store(false, Ordering::Release);
+            log(format_args!("owner link: no thread for a new session: {e}"));
+        }
+    }
+
+    /// This machine is a copy: the server's session and the client name it
+    /// was made under are the original's.
+    fn go_on_as_another(&self) -> io::Result<()> {
+        let Some((_, _, ring)) = self.platform() else {
+            return Ok(());
+        };
+        let name = ring::new_client_name(ring)?;
+        self.client()
+            .copied([b"glidenfs-", name.as_slice()].concat())
+            .map_err(io::Error::other)
+    }
+
+    /// Look for the file of the change at `at`, and where the server no
+    /// longer has it, fail every open of it: that change is not made.
+    fn place(&self, at: Position) -> io::Result<Placed> {
+        let Some(entry) = self.owner().entry(at)? else {
+            return Ok(Placed::Later);
+        };
+        let node = entry.stamp.node;
+        let placed = self.look_apart(at, node)?;
+        if placed == Placed::Nowhere {
+            self.lose_file(at, node)?;
+        }
+        Ok(placed)
+    }
+
+    /// [`Mount::look`] on a thread of its own, one at a time: a lookup may find
+    /// the session gone, and what is reclaimed under the next may wait until
+    /// the link has said HELLO. One that takes longer is answered when the
+    /// server asks about the change again.
+    fn look_apart(&self, at: Position, node: NodeId) -> io::Result<Placed> {
+        let mut looking = lock(self.looking());
+        let said = match looking.take() {
+            Some((of, said)) if of == at => said,
+            Some((of, said)) if matches!(said.try_recv(), Err(TryRecvError::Empty)) => {
+                *looking = Some((of, said));
+                return Ok(Placed::Later);
+            }
+            _ => {
+                let (tell, said) = mpsc::channel();
+                self.apart(move |mount| {
+                    // Nobody hears it where the link has ended.
+                    let _ = tell.send(mount.look(at, node));
+                    mount.owner.poke();
+                })?;
+                said
+            }
+        };
+        match said.recv_timeout(SOON) {
+            Ok(placed) => placed,
+            Err(RecvTimeoutError::Timeout) => {
+                *looking = Some((at, said));
+                Ok(Placed::Later)
+            }
+            Err(RecvTimeoutError::Disconnected) => Ok(Placed::Later),
+        }
+    }
+
+    /// The server no longer has `node`, so its change at `at` cannot be made:
+    /// every call through an open of it fails from here on.
+    fn lose_file(&self, at: Position, node: NodeId) -> io::Result<()> {
+        log(format_args!(
+            "LOST: the server no longer has file {}: its change {} is not made",
+            node.0, at.0
+        ));
+        self.owner().state().tree.lose(node)?;
+        let served: Vec<u64> = {
+            let opens = lock(self.opens());
+            let of = opens.iter().filter(|(_, served)| served.node == node);
+            of.map(|(id, _)| *id).collect()
+        };
+        let local = self.client().locals_of(|of| of == node.0);
+        for open in served
+            .into_iter()
+            .map(OpenId)
+            .chain(local.iter().map(|o| o.id))
+        {
+            self.client().lose_open(open);
+        }
+        Ok(())
+    }
+
+    /// Whether the guest kernel may hold writes of a file under the grant
+    /// `number`, which is going back: a file under it is open for writing, and
+    /// may hold in mapped pages, or on the way from them, what is not in the
+    /// log. A file a program closed but still has mapped is still open to the
+    /// kernel, and here. True: they are being written back, and the holder
+    /// hears when they are answered, or asks again.
+    fn drains(&self, number: GrantId) -> bool {
+        let writable = {
+            let state = self.owner().state();
+            let grants = &state.owned.holder().grants;
+            let Some(grant) = grants.iter().find(|g| g.number == number) else {
+                return false;
+            };
+            let under = self.under(&state, number, &grant.node);
+            under.iter().any(|open| open.access != Access::Read)
+        };
+        let waits = writable.then(|| self.give_after_writes(number));
+        let Some(waits) = waits.flatten() else {
+            return false;
+        };
+        if let Err(e) = waits {
+            // It is owed still, and asked again.
+            log(format_args!("lent: no thread waits for writes: {e}"));
+        }
+        true
+    }
+
+    /// The opens answered here that only `grant`, of `node`, protects.
+    fn under(&self, state: &State, number: GrantId, node: &Node) -> Vec<nfs::Local> {
+        let locals = self.client().locals().into_iter();
+        let covered = locals.filter(|open| {
+            if self.client().lost(open.id) {
+                return false;
+            }
+            let names = state.tree.named_chains(open.node);
+            // Locks on a file of several names go with the first grant given
+            // back, and their opens with them.
+            match names.as_slice() {
+                [] => open.grant == number,
+                [one] => is_covered(node, one),
+                many => many.iter().any(|chain| is_covered(node, chain)) || !open.locks.is_empty(),
+            }
+        });
+        covered.collect()
+    }
+
+    fn adoption(&self, number: GrantId) -> Adoption {
+        let state = self.owner().state();
+        let grants = &state.owned.holder().grants;
+        let Some(node) = grants.iter().find(|g| g.number == number).map(|g| &g.node) else {
+            return Adoption::default();
+        };
+        let mut adoption = Adoption::default();
+        for open in self.under(&state, number, node) {
+            let of = open.node;
+            let file = state
+                .named(of)
+                .map_or(File::Made(Made(open.node.0)), File::Held);
+            adoption.opens.push(LocalOpen {
+                id: open.id.0,
+                file,
+                access: open.access as u32,
+            });
+            for locks in &open.locks {
+                adoption
+                    .locks
+                    .extend(locks.held.iter().map(|range| AdoptLock {
+                        open: open.id.0,
+                        owner: locks.owner.0,
+                        offset: range.lo,
+                        length: (range.hi - range.lo).saturating_add(1),
+                        write: range.write,
+                    }));
+            }
+        }
+        adoption
+    }
+
+    fn adopted(&self, page: &Adopted) -> io::Result<()> {
+        let mut nodes = Vec::new();
+        for open in page.opens.iter() {
+            let id = OpenId(open.id);
+            let Some(local) = self.client().local(id) else {
+                continue;
+            };
+            let handle = self.owner().state().tree.handle(local.node);
+            let handle =
+                handle.ok_or_else(|| io::Error::other("an adopted file with no handle"))?;
+            self.client()
+                .adopted_open(id, open.stateid, &handle.0)
+                .map_err(io::Error::other)?;
+            lock(self.opens()).insert(open.id, Served::of(local.node));
+            nodes.push(local.node);
+        }
+        for locks in page.locks.iter() {
+            self.client()
+                .adopted_lock(
+                    OpenId(locks.open),
+                    nfs::LockOwner(locks.owner),
+                    locks.stateid,
+                )
+                .map_err(io::Error::other)?;
+        }
+        self.show(nodes);
+        Ok(())
+    }
+
+    /// Look each of `nodes` up by a name, on a thread of its own: only a LOOKUP
+    /// makes the server remember the folder of a file, and while it has a file
+    /// open whose folder it does not know it lends nobody anything. Nothing
+    /// waits for it, and one that fails is only not known.
+    fn show(&self, nodes: Vec<NodeId>) {
+        if nodes.is_empty() {
+            return;
+        }
+        let shown = self.apart(move |held| {
+            // Not held over the lookups.
+            let mount = Arc::downgrade(&held);
+            drop(held);
+            for node in nodes {
+                let Some(mount) = mount.upgrade() else { return };
+                let (names, _) = mount.owner.state().tree.seen_at(node);
+                if let Some((folder, name)) = names.first() {
+                    let _ = mount.client.lookup(&nfs::Cred::default(), &folder.0, name);
+                }
+            }
+        });
+        if let Err(e) = shown {
+            log(format_args!("lent: no thread to show opened files: {e}"));
         }
     }
 }
@@ -262,18 +469,6 @@ impl Mount {
         let _ = self.platform.set((platform, borrows, ring));
         let owner = Arc::clone(&self.owner);
         self.client.hold_while(Box::new(move || owner.unworded()));
-    }
-
-    /// This machine is a copy: the server's session and the client name it
-    /// was made under are the original's.
-    fn go_on_as_another(&self) -> io::Result<()> {
-        let Some((_, _, ring)) = self.platform.get() else {
-            return Ok(());
-        };
-        let name = ring::new_client_name(ring)?;
-        self.client
-            .copied([b"glidenfs-", name.as_slice()].concat())
-            .map_err(io::Error::other)
     }
 
     /// Do what the platform says.
@@ -395,7 +590,7 @@ impl Mount {
             owner: OwnerId(owner.0.to_le_bytes()),
             cred: nfs::Cred::default(),
         };
-        let host = Arc::new(Lent(Arc::downgrade(self)));
+        let host = Arc::new(Lent::new(self));
         let link = Arc::new(Link::new(Arc::clone(&self.owner), host, identity));
         // A sleep said to an earlier worker or link still stands.
         if self.platform.get().is_some_and(|(p, ..)| p.asleep()) {
@@ -403,77 +598,6 @@ impl Mount {
         }
         *lock(&self.link) = Some(Arc::clone(&link));
         link
-    }
-
-    /// Look for the file of the change at `at`, and where the server no
-    /// longer has it, fail every open of it: that change is not made.
-    fn place(self: &Arc<Self>, at: Position) -> io::Result<Placed> {
-        let Some(entry) = self.owner.entry(at)? else {
-            return Ok(Placed::Later);
-        };
-        let node = entry.stamp.node;
-        let placed = self.look_apart(at, node)?;
-        if placed == Placed::Nowhere {
-            self.lose_file(at, node)?;
-        }
-        Ok(placed)
-    }
-
-    /// [`Mount::look`] on a thread of its own, one at a time: a lookup may find
-    /// the session gone, and what is reclaimed under the next may wait until
-    /// the link has said HELLO. One that takes longer is answered when the
-    /// server asks about the change again.
-    fn look_apart(self: &Arc<Self>, at: Position, node: NodeId) -> io::Result<Placed> {
-        let mut looking = lock(&self.looking);
-        let said = match looking.take() {
-            Some((of, said)) if of == at => said,
-            Some((of, said)) if matches!(said.try_recv(), Err(TryRecvError::Empty)) => {
-                *looking = Some((of, said));
-                return Ok(Placed::Later);
-            }
-            _ => {
-                let (tell, said) = mpsc::channel();
-                let mount = Arc::clone(self);
-                pool::pool()?.run(move || {
-                    // Nobody hears it where the link has ended.
-                    let _ = tell.send(mount.look(at, node));
-                    mount.owner.poke();
-                });
-                said
-            }
-        };
-        match said.recv_timeout(SOON) {
-            Ok(placed) => placed,
-            Err(RecvTimeoutError::Timeout) => {
-                *looking = Some((at, said));
-                Ok(Placed::Later)
-            }
-            Err(RecvTimeoutError::Disconnected) => Ok(Placed::Later),
-        }
-    }
-
-    /// The server no longer has `node`, so its change at `at` cannot be made:
-    /// every call through an open of it fails from here on.
-    fn lose_file(&self, at: Position, node: NodeId) -> io::Result<()> {
-        log(format_args!(
-            "LOST: the server no longer has file {}: its change {} is not made",
-            node.0, at.0
-        ));
-        self.owner.state().tree.lose(node)?;
-        let served: Vec<u64> = {
-            let opens = lock(&self.opens);
-            let of = opens.iter().filter(|(_, served)| served.node == node);
-            of.map(|(id, _)| *id).collect()
-        };
-        let local = self.client.locals_of(|of| of == node.0);
-        for open in served
-            .into_iter()
-            .map(OpenId)
-            .chain(local.iter().map(|o| o.id))
-        {
-            self.client.lose_open(open);
-        }
-        Ok(())
     }
 
     /// Look `node` up where the server, which has the log only up to `at`,
@@ -551,141 +675,11 @@ impl Mount {
         );
     }
 
-    /// Whether the guest kernel may hold writes of a file under the grant
-    /// `number`, which is going back: a file under it is open for writing, and
-    /// may hold in mapped pages, or on the way from them, what is not in the
-    /// log. A file a program closed but still has mapped is still open to the
-    /// kernel, and here. True: they are being written back, and the holder
-    /// hears when they are answered, or asks again.
-    pub(super) fn drains(&self, number: GrantId) -> bool {
-        let writable = {
-            let state = self.owner.state();
-            let grants = &state.owned.holder().grants;
-            let Some(grant) = grants.iter().find(|g| g.number == number) else {
-                return false;
-            };
-            let under = self.under(&state, number, &grant.node);
-            under.iter().any(|open| open.access != Access::Read)
-        };
-        let Some(pages) = self.pages.get().filter(|_| writable) else {
-            return false;
-        };
-        if let Err(e) = pages.give_after_writes(&self.owner, &self.client, number) {
-            // It is owed still, and asked again.
-            log(format_args!("lent: no thread waits for writes: {e}"));
-        }
-        true
-    }
-
     /// Whether some program has `node` open, or mapped: the kernel then may
     /// hold writes of it.
     pub(in crate::mount) fn is_open(&self, node: NodeId) -> bool {
         // `opens` is let go before the kept records are locked.
         let served = lock(&self.opens).values().any(|open| open.node == node);
         served || !self.client.locals_of(|of| of == node.0).is_empty()
-    }
-
-    /// The opens answered here that only `grant`, of `node`, protects.
-    fn under(&self, state: &State, number: GrantId, node: &Node) -> Vec<nfs::Local> {
-        let locals = self.client.locals().into_iter();
-        let covered = locals.filter(|open| {
-            if self.client.lost(open.id) {
-                return false;
-            }
-            let names = state.tree.named_chains(open.node);
-            // Locks on a file of several names go with the first grant given
-            // back, and their opens with them.
-            match names.as_slice() {
-                [] => open.grant == number,
-                [one] => is_covered(node, one),
-                many => many.iter().any(|chain| is_covered(node, chain)) || !open.locks.is_empty(),
-            }
-        });
-        covered.collect()
-    }
-
-    fn adoption(&self, number: GrantId) -> Adoption {
-        let state = self.owner.state();
-        let grants = &state.owned.holder().grants;
-        let Some(node) = grants.iter().find(|g| g.number == number).map(|g| &g.node) else {
-            return Adoption::default();
-        };
-        let mut adoption = Adoption::default();
-        for open in self.under(&state, number, node) {
-            let of = open.node;
-            let file = state
-                .named(of)
-                .map_or(File::Made(Made(open.node.0)), File::Held);
-            adoption.opens.push(LocalOpen {
-                id: open.id.0,
-                file,
-                access: open.access as u32,
-            });
-            for locks in &open.locks {
-                adoption
-                    .locks
-                    .extend(locks.held.iter().map(|range| AdoptLock {
-                        open: open.id.0,
-                        owner: locks.owner.0,
-                        offset: range.lo,
-                        length: (range.hi - range.lo).saturating_add(1),
-                        write: range.write,
-                    }));
-            }
-        }
-        adoption
-    }
-
-    fn adopted(self: &Arc<Self>, page: &Adopted) -> io::Result<()> {
-        let mut nodes = Vec::new();
-        for open in page.opens.iter() {
-            let id = OpenId(open.id);
-            let Some(local) = self.client.local(id) else {
-                continue;
-            };
-            let handle = self.owner.state().tree.handle(local.node);
-            let handle =
-                handle.ok_or_else(|| io::Error::other("an adopted file with no handle"))?;
-            self.client
-                .adopted_open(id, open.stateid, &handle.0)
-                .map_err(io::Error::other)?;
-            lock(&self.opens).insert(open.id, Served::of(local.node));
-            nodes.push(local.node);
-        }
-        for locks in page.locks.iter() {
-            self.client
-                .adopted_lock(
-                    OpenId(locks.open),
-                    nfs::LockOwner(locks.owner),
-                    locks.stateid,
-                )
-                .map_err(io::Error::other)?;
-        }
-        self.show(nodes);
-        Ok(())
-    }
-
-    /// Look each of `nodes` up by a name, on a thread of its own: only a LOOKUP
-    /// makes the server remember the folder of a file, and while it has a file
-    /// open whose folder it does not know it lends nobody anything. Nothing
-    /// waits for it, and one that fails is only not known.
-    fn show(self: &Arc<Self>, nodes: Vec<NodeId>) {
-        if nodes.is_empty() {
-            return;
-        }
-        let mount = Arc::downgrade(self);
-        let show = move || {
-            for node in nodes {
-                let Some(mount) = mount.upgrade() else { return };
-                let (names, _) = mount.owner.state().tree.seen_at(node);
-                if let Some((folder, name)) = names.first() {
-                    let _ = mount.client.lookup(&nfs::Cred::default(), &folder.0, name);
-                }
-            }
-        };
-        match pool::pool() {
-            Ok(pool) => pool.run(show),
-            Err(e) => log(format_args!("lent: no thread to show opened files: {e}")),
-        }
     }
 }
