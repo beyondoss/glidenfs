@@ -55,35 +55,35 @@ pub fn wants_step(walk: Walk) -> (result: bool)
 
 /// Where the walk is after `what`. A step read for a walk that is not out any
 /// more is nothing.
-pub fn walk(walk: Walk, what: Walked) -> (result: Walk)
+pub fn walk(at: Walk, what: Walked) -> (result: Walk)
     ensures
         // Only the last step of an unbroken walk makes an index whole.
-        result is Complete ==> walk is Complete || walk is Reading && what is Ended,
+        result is Complete ==> at is Complete || at is Reading && what is Ended,
         // Given up for good.
-        walk is Over ==> result is Over,
+        at is Over ==> result is Over,
         what is GivenUp ==> result is Over,
-        what is FolderMoved && (walk is Waiting || walk is Reading) ==> result is Over,
+        what is FolderMoved && (at is Waiting || at is Reading) ==> result is Over,
 {
     match what {
-        Walked::Taken => if wants_step(walk) {
+        Walked::Taken => if wants_step(at) {
             Walk::Reading
         } else {
-            walk
+            at
         },
-        Walked::Ended => if matches!(walk, Walk::Reading) {
+        Walked::Ended => if matches!(at, Walk::Reading) {
             Walk::Complete
         } else {
-            walk
+            at
         },
-        Walked::Left => if matches!(walk, Walk::Reading) {
+        Walked::Left => if matches!(at, Walk::Reading) {
             Walk::Waiting
         } else {
-            walk
+            at
         },
-        Walked::FolderMoved => if matches!(walk, Walk::Waiting | Walk::Reading) {
+        Walked::FolderMoved => if matches!(at, Walk::Waiting | Walk::Reading) {
             Walk::Over
         } else {
-            walk
+            at
         },
         Walked::GivenUp => Walk::Over,
     }
