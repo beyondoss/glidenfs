@@ -186,6 +186,8 @@ pub struct Mount {
     link: Mutex<Option<Arc<crate::link::Link>>>,
     /// The session is being made for the link.
     making: AtomicBool,
+    /// The file that is being looked up for the link.
+    looking: Mutex<Option<own::Looking>>,
     /// The platform's word, whether a folder may be borrowed at all, and the
     /// folder a copy keeps its new name in.
     platform: OnceLock<(Platform, bool, PathBuf)>,
@@ -228,6 +230,7 @@ impl Mount {
             pages: OnceLock::new(),
             link: Mutex::default(),
             making: AtomicBool::new(false),
+            looking: Mutex::default(),
             platform: OnceLock::new(),
             filling: Mutex::default(),
             asked: Mutex::default(),

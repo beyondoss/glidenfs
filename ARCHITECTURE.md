@@ -3051,7 +3051,8 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   reclaim of a file in a folder lent to this mount is told to wait until that
   HELLO: with the link waiting for the reclaim, neither ended, the loan did, and
   confirmed writes were lost. Until all is reclaimed the link says HELLO and
-  RENEW only; the log goes after. A process that takes up a session half
+  RENEW only; the log goes after. A file the server asks the link to look up is
+  looked up on another thread too, as a lookup may find the session gone. A process that takes up a session half
   reclaimed leaves the rest to the link or the first call, for the same reason.
   A program's request goes on a `Whole` session and the reclaim on a `Half`
   one; a bare `Session`, as it is kept, carries no request. The link is told

@@ -28,7 +28,7 @@ use std::{
     sync::{
         Arc, Weak,
         atomic::Ordering,
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     },
     time::{Duration, Instant},
 };
@@ -81,6 +81,12 @@ fn next_link(mount: Weak<Mount>, route: Route, spent: ownership::OwnerId, pause:
         next_link(mount, route, spent, RENEWAL);
     });
 }
+
+/// How long the link waits for a file to be looked up before it goes on.
+const SOON: Duration = Duration::from_millis(100);
+
+/// The change whose file is being looked up, and what will be said of it.
+pub(in crate::mount) type Looking = (Position, Receiver<io::Result<Placed>>);
 
 /// The server did not say.
 struct Unanswered;
@@ -401,16 +407,49 @@ impl Mount {
 
     /// Look for the file of the change at `at`, and where the server no
     /// longer has it, fail every open of it: that change is not made.
-    fn place(&self, at: Position) -> io::Result<Placed> {
+    fn place(self: &Arc<Self>, at: Position) -> io::Result<Placed> {
         let Some(entry) = self.owner.entry(at)? else {
             return Ok(Placed::Later);
         };
         let node = entry.stamp.node;
-        let placed = self.look(at, node)?;
+        let placed = self.look_apart(at, node)?;
         if placed == Placed::Nowhere {
             self.lose_file(at, node)?;
         }
         Ok(placed)
+    }
+
+    /// [`Mount::look`] on a thread of its own, one at a time: a lookup may find
+    /// the session gone, and what is reclaimed under the next may wait until
+    /// the link has said HELLO. One that takes longer is answered when the
+    /// server asks about the change again.
+    fn look_apart(self: &Arc<Self>, at: Position, node: NodeId) -> io::Result<Placed> {
+        let mut looking = lock(&self.looking);
+        let said = match looking.take() {
+            Some((of, said)) if of == at => said,
+            Some((of, said)) if matches!(said.try_recv(), Err(TryRecvError::Empty)) => {
+                *looking = Some((of, said));
+                return Ok(Placed::Later);
+            }
+            _ => {
+                let (tell, said) = mpsc::channel();
+                let mount = Arc::clone(self);
+                pool::pool()?.run(move || {
+                    // Nobody hears it where the link has ended.
+                    let _ = tell.send(mount.look(at, node));
+                    mount.owner.poke();
+                });
+                said
+            }
+        };
+        match said.recv_timeout(SOON) {
+            Ok(placed) => placed,
+            Err(RecvTimeoutError::Timeout) => {
+                *looking = Some((at, said));
+                Ok(Placed::Later)
+            }
+            Err(RecvTimeoutError::Disconnected) => Ok(Placed::Later),
+        }
     }
 
     /// The server no longer has `node`, so its change at `at` cannot be made:
