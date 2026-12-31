@@ -181,6 +181,16 @@ pub fn adopts(kept: bool, covered: bool, placed: bool) -> (result: Adopts)
     }
 }
 
+/// Whether a restarted server, whose table `waits`, is done waiting: the lease
+/// has passed or every owner with a log has said HELLO. State must be done
+/// waiting for reclaims too.
+pub fn grace_over(waits: bool, passed: bool, all_heard: bool) -> (result: bool)
+    ensures
+        result == (waits && (passed || all_heard)),
+{
+    waits && (passed || all_heard)
+}
+
 /// The same limit in bytes.
 pub const CAP_BYTES: u64 = 200 * 1024 * 1024;
 

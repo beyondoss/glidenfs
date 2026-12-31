@@ -20,14 +20,14 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Topped | calls.rs `sync` | `set_aside` | same |
 | Adopt | owner/adopt.rs `adopt` | `adopt` | same |
 | HandedOver | adopt.rs `handed_over` | `adopt` | same |
-| Release | calls.rs `release`, table.rs, a grant that cannot be told | `deliver` Release | same; a grant undone for want of times (calls.rs `grant`) is no |
+| Release | calls.rs `release`, table.rs, a grant that cannot be told | `deliver` Release, `DeliverUntold` | same |
 | Renew | adopt.rs `renew`, listing.rs | `renew` | same |
 | Lapsed | plain.rs, refusal.rs | `Lapse` | same |
-| OwnerEnded | ends.rs sweep, refusal.rs, store.rs `load` | `lapse`, `Die` | same; an export that stops lending (`load`) is no |
+| OwnerEnded | ends.rs sweep, refusal.rs, store.rs `load` | `lapse`, `Die`, `restart` with `stops_lending` | same; `load`'s loop is restated |
 | WillSleep, Woke | calls.rs `sleep`, `woke` | `Announce`, `resume` | same |
 | Restarted | store.rs `load` | `restart` | same; a server with no table is `Server::after` in both |
 | Found | owner/find.rs | `Found` handling | same |
-| GraceOver | owner/mod.rs `end_grace` | `Reclaim` | other: the model decides when grace is over |
+| GraceOver | owner/mod.rs `end_grace` | `Reclaim` | same: `grace_over`; when State's own wait ends is chosen by the model |
 | Tick | calls.rs `grant` | `Tick` | same |
 | Gone | nothing: the shell never says it | nothing | a waiter ages out |
 
@@ -43,7 +43,7 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Delete a kept file | ends.rs | `Sweep` | same: `forgets` |
 | Keep one more deleted file | owner/apply.rs, calls.rs `keeps_left` | `change` | same: `may_keep`, `keeps_left` |
 | Index walk | owner/index.rs | `Walk`, `Spoil` | same: `index::walk`, `wants_step` |
-| What a complete index lists | owner/index.rs, volume/entry.rs | `listed` | other: the model lists every name under the folder |
+| What a complete index lists | owner/index.rs, volume/entry.rs | `listed` | no: the model lists every name under the folder, and the code can miss one, below |
 | A log for a new owner is paid for | calls.rs `grant` `owner_logs` | nothing | no: a resource limit, the answer is no grant |
 
 ## Client
@@ -60,17 +60,33 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Written, Wanted | holder/mod.rs, mount/files.rs | `Write`, `Fsync` | same |
 | Closed, Opens, Crossed, Ran, Unanswered | mount/ | `Close`, `Open`, moves | same |
 | Woke, GuestRestarted, WorkerRestarted, Cleared | link, holder/mod.rs | `Wake`, `Reboot`, `Crash`, `Clear` | same |
-| Yield | holder/mod.rs `without_room`, mount/own/mod.rs | nothing | no: the log's disk never fills |
-| Expired | nothing constructs it | nothing | dead variant |
+| Yield | holder/mod.rs `without_room`, mount/own/mod.rs | `DiskFull` | same |
 | What the link sends before all is reclaimed | link/talk.rs `turn`, `link_sends` | `sends`, `held_back`, `asks_for_folders` | same |
-| A link that gave its owner up asks without that gate | talk.rs `turn`, `Purpose::GivenUp` | nothing | no |
+| A link that gave its owner up asks without that gate | talk.rs `turn`, `Purpose::GivenUp` | `held_back` lets an old owner's messages by | other: there is no decision but the purpose |
 | Which ADOPT is sent | `adopt_turn` | `sends` | same |
 | A refused reclaim | client/src/nfs/establish.rs `reclaim` | `lost_reclaim`, `reopen` | same: `refused_at` |
-| Lookup by one known name before a reclaim | establish.rs `show_reclaimed` | `give_again` | other |
-| Order of reclaims, and going on after a broken one | establish.rs `establish_once` | the list `half` | other |
+| Lookup by one known name before a reclaim | establish.rs `show_reclaimed` | `give_again` | other: no decision, one lookup if a name is known, and its failure only leaves the file not placed |
+| Order of reclaims, and going on after a broken one | establish.rs `establish_once` | the list `half` | other: a loop over the saved opens; a broken one is begun again from the first, as a restart makes `half` whole again |
+| Whether a new session reclaims at all | establish.rs `establish_once` | a server restart owes all | no: which session record the client holds, nothing of who holds what |
 
 ## Model transitions with no production line of their own
 
 `Copy`, `Die`, `Crash`, `Reboot`, `Forget`, `Drift`, `NoWord`, `ADay`, `Vanish`,
 `Swap`, `Look`, `Deliver`, `Dup`, `Drop`: what the world does (platform,
 network, programs), not the code.
+
+## A name a complete index can miss
+
+The model's index lists every name under its folder. The code adds a renamed
+or linked inode after the change is on disk (`volume/entry.rs` `moved`,
+`link_name`), and a walk runs beside it (`owner/index.rs` `walk_step`):
+
+1. The walk has read folder B. A change moves file `f` from A, not yet read,
+   to B.
+2. The walk reads A, finds nothing more, and `walk_end` makes the index whole.
+3. Before `index_add` runs, a request for `f` by a handle alone (a file open
+   elsewhere, a reclaim) is asked of the index, which rules the grant out.
+
+The grant is not taken back and two answer for `f` until the add. Found by
+reading; not reproduced. The set of names is the server's own code, not a
+kernel function, so no model here reaches it.

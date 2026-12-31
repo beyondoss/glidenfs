@@ -2,7 +2,7 @@
 use glidenfs_kernels::ownership::room::{
     Disk, Promise, SHARE, Takes, left_of, listing, low, raised, rooms_reloaded, takes,
 };
-use glidenfs_kernels::ownership::{Adopts, adopts};
+use glidenfs_kernels::ownership::{Adopts, adopts, grace_over};
 use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
@@ -125,6 +125,13 @@ impl World {
                 w.net.insert(Msg::Release { owner, number });
             }
             Action::ADay => w.a_day(),
+            Action::DeliverUntold(msg) => {
+                w.left.untold -= 1;
+                w.net.remove(&msg);
+                w.untell = true;
+                w.deliver(s, msg);
+                w.untell = false;
+            }
             Action::Deliver(msg) => {
                 w.net.remove(&msg);
                 w.deliver(s, msg);
@@ -502,6 +509,10 @@ impl World {
                 self.tell(h, holder::Event::Woke { copy: true });
                 self.holders[h].is_copy = false;
             }
+            Action::DiskFull(h) => {
+                self.left.full -= 1;
+                self.disk_full(h);
+            }
             Action::Written(h) => {
                 let upto = holder::log_end(&self.holders[h].h);
                 self.tell(h, holder::Event::Written { upto });
@@ -547,9 +558,19 @@ impl World {
             Action::Reclaim => {
                 self.grace_runs_out();
                 self.grace = false;
-                // Grace is a lease long: whoever answers alone has stopped.
-                self.now += LEASE.0;
-                self.serve(server::Event::GraceOver);
+                // State's wait is over. The table's is too by the server's
+                // own rule, or once a lease has passed: grace is that long,
+                // and whoever answers alone has stopped by then.
+                let waits = self.server.grace;
+                let passed = self.now >= self.server.lease.0;
+                let heard = self.server.logs.iter().all(|log| log.heard);
+                if waits && !grace_over(waits, passed, heard) {
+                    self.now += LEASE.0;
+                }
+                let passed = self.now >= self.server.lease.0;
+                if grace_over(waits, passed, heard) {
+                    self.serve(server::Event::GraceOver);
+                }
             }
             Action::Announce(h) => {
                 self.left.pauses -= 1;
@@ -997,6 +1018,22 @@ impl World {
         self.lease.insert(owner, self.now + LEASE.0);
     }
 
+    /// The log's disk takes no more, as `without_room` does: what was not
+    /// written never happened, and every grant goes back.
+    fn disk_full(&mut self, h: usize) {
+        self.tell(h, holder::Event::WorkerRestarted);
+        let written = self.holders[h].h.written.0;
+        let side = &mut self.holders[h];
+        side.history
+            .truncate(usize::try_from(written - side.skipped).unwrap_or(usize::MAX));
+        side.want = side.want.min(written);
+        let held: Vec<_> = side.h.grants.iter().map(|g| g.number).collect();
+        for number in held {
+            self.tell(h, holder::Event::Yield { number });
+        }
+        self.filled = true;
+    }
+
     /// The server restarts, keeping what was synced or, with `kept`, every
     /// change that ran. A mark moved after what survives is gone with it.
     fn restart(&mut self, s: &Scenario, kept: bool) {
@@ -1094,6 +1131,14 @@ impl World {
             self.listed.clear();
         } else {
             self.serve(server::Event::Restarted);
+            if s.stops_lending {
+                // As `store::load`: every grant ends here.
+                self.lends = false;
+                while let Some(owner) = self.server.grants.first().map(|g| g.owner) {
+                    self.ended_at_load = true;
+                    self.serve(server::Event::OwnerEnded { owner });
+                }
+            }
         }
     }
 
@@ -1307,8 +1352,9 @@ impl World {
                     Keep::One => self.left.unlinks = self.left.unlinks.saturating_sub(1),
                     Keep::Drop(_) => {}
                 }
-                // Only a crash can tell an entry from its data being in place.
-                if s.crashes == 0 && s.reboots == 0 {
+                // Only a crash or a full disk can tell an entry from its data
+                // being in place.
+                if s.crashes == 0 && s.reboots == 0 && s.full == 0 {
                     let upto = holder::log_end(&self.holders[h].h);
                     self.tell(h, holder::Event::Written { upto });
                 }
@@ -2571,6 +2617,10 @@ impl World {
                 inodes: s.room * SHARE.inodes,
             },
         };
+        // An export that lends nothing answers before the table is asked.
+        if !self.lends {
+            return;
+        }
         let held = self.owns(owner);
         let reply = self.serve(event);
         self.not_under_a_move(at, &reply);
@@ -2591,6 +2641,16 @@ impl World {
             room,
         } = reply
         {
+            // What the holder must hear with the grant cannot be read: the
+            // grant is undone and it hears nothing.
+            if self.untell {
+                self.untold = true;
+                self.serve(server::Event::Release {
+                    owner: oid(owner),
+                    number,
+                });
+                return;
+            }
             self.table_rooms.push(Promise { number, left: room });
             if self.issued.insert(number.0, h as u64).is_some() {
                 self.broken = Some("a grant number was given twice");

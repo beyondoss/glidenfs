@@ -205,6 +205,12 @@ impl Owned {
                 out.push(Action::Look(h, at));
             }
         }
+        if w.left.full > 0
+            && !side.h.grants.is_empty()
+            && side.h.written.0 < holder::log_end(&side.h).0
+        {
+            out.push(Action::DiskFull(h));
+        }
         if !side.half.is_empty() {
             out.push(Action::GiveAgain(h));
         }
@@ -620,8 +626,10 @@ fn lapsed(w: &World) -> BTreeSet<u64> {
 /// Whether `msg` is still with its sender: the link sends no GRANT or RELEASE before
 /// every open and lock is given back to the server (`link_sends`).
 fn held_back(w: &World, msg: &Msg) -> bool {
+    // An owner given up asks without the gate (`Purpose::GivenUp`).
     matches!(msg, Msg::Release { owner, .. } | Msg::Ask { owner, .. }
-        if !w.holders[World::holder_of(*owner)].half.is_empty())
+        if w.owner(World::holder_of(*owner)) == *owner
+            && !w.holders[World::holder_of(*owner)].half.is_empty())
 }
 
 /// Whether the holder's link asks for folders.
@@ -974,6 +982,9 @@ impl Model for Owned {
                 continue;
             }
             out.push(Action::Deliver(msg.clone()));
+            if w.left.untold > 0 && matches!(msg, Msg::Ask { .. }) {
+                out.push(Action::DeliverUntold(msg.clone()));
+            }
             if w.left.dups > 0 {
                 out.push(Action::Dup(msg.clone()));
             }
@@ -1287,14 +1298,16 @@ impl Model for Owned {
                 w.adopt_refused_by_grace && w.waited_for_other && w.ran_out & RAN_OUT_HOLDER != 0
             }),
             Property::sometimes(LINKED_BACK, |m: &Owned, w: &World| {
-                m.0.linked
-                    && w.instance > 0
-                    && w.opened[0]
-                    && w.holders[0].half.is_empty()
-                    && w.server
-                        .grants
-                        .iter()
-                        .any(|g| World::holder_of(id_of(g.owner)) == 1)
+                m.0.linked && w.instance > 0 && w.opened[0] && w.holders[0].half.is_empty()
+            }),
+            Property::sometimes(DISK_FILLED, |_, w: &World| {
+                w.filled && w.server.grants.is_empty()
+            }),
+            Property::sometimes(UNTOLD, |_, w: &World| {
+                w.untold && !w.holders[0].h.grants.is_empty()
+            }),
+            Property::sometimes(STOPPED_LENDING, |_, w: &World| {
+                w.ended_at_load && w.holders[0].h.lost
             }),
             Property::sometimes(RAN_OUT, |_, w: &World| {
                 w.ran_out & RAN_OUT_HOLDER != 0 && w.holders.iter().all(|s| s.half.is_empty())
@@ -1366,7 +1379,10 @@ const KEPT_RECLAIMED: &str = "a deleted file still open is reclaimed";
 const ADOPT_IN_GRACE: &str = "an ADOPT refused during grace is made after it";
 const TABLE_GONE: &str = "a folder is lent by a server that found no table";
 const WALKED: &str = "a reclaim waits until an index is walked";
-const LINKED_BACK: &str = "a file with two names is given back beside a grant holding the other";
+const LINKED_BACK: &str = "a file with two names is given back after a restart";
+const DISK_FILLED: &str = "a log disk fills and every folder goes back";
+const UNTOLD: &str = "a grant nobody could be told of is lent again";
+const STOPPED_LENDING: &str = "a restart that lends no more, and its holder told";
 const CIRCLE: &str = "a reclaim and an ADOPT wait for one another until grace ends";
 const SPOILED: &str = "an index is given up after it was wanted";
 

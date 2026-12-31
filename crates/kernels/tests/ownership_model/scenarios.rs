@@ -2,13 +2,13 @@
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
     ACROSS, ADOPT_IN_GRACE, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CIRCLE,
-    CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL,
-    GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT, KEPT_RECLAIMED, LAPSED,
-    LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST, MADE_UNDER, OPEN,
-    PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED, RECLAIMED_LENT, RECOVERED,
-    REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS,
-    RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED, STREAMED, TABLE_GONE,
-    TAKEN_HALF, TWO, VANISHED, WALKED, check,
+    CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DISK_FILLED, DURABLE, ENDED, FORGOTTEN,
+    FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT, KEPT_RECLAIMED, LAPSED,
+    LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LINKED_BACK, LOCAL, LOST,
+    MADE_UNDER, OPEN, PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED,
+    RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST,
+    RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED,
+    STOPPED_LENDING, STREAMED, TABLE_GONE, TAKEN_HALF, TWO, UNTOLD, VANISHED, WALKED, check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -1544,4 +1544,58 @@ fn a_reclaim_of_a_file_with_two_names() {
         ..NOTHING
     };
     check(scenario, &[LINKED_BACK]);
+}
+
+/// The log's disk fills under a change: the change did not happen, and every
+/// folder goes back to the server with what was written before.
+#[test]
+fn a_log_disk_fills() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        writes: 2,
+        asked: 1,
+        full: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, DISK_FILLED]);
+}
+
+/// A grant is made and what goes with it cannot be read: it is undone, and the
+/// holder asks again.
+#[test]
+fn a_grant_nobody_can_be_told_of() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        writes: 1,
+        asked: 2,
+        untold: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, UNTOLD]);
+}
+
+/// The server comes back with an export that lends nothing: every grant ends,
+/// and a holder with changes it had not sent is told.
+///
+/// No other client here: with one, it reads what the holder has since done
+/// alone, until the holder has said HELLO and heard. Known, and left.
+#[test]
+fn a_restart_that_lends_no_more() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        writes: 2,
+        asked: 1,
+        restarts: 1,
+        stops_lending: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, STOPPED_LENDING]);
 }

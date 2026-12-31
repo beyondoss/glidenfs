@@ -240,6 +240,12 @@ pub struct Scenario {
     pub walks: bool,
     /// Indexes given up after they were made, once a request wants one.
     pub spoils: u8,
+    /// Times the holder's log disk fills as it writes an entry.
+    pub full: u8,
+    /// Grants whose holder cannot be told of them.
+    pub untold: u8,
+    /// The restarted export lends nothing any more.
+    pub stops_lending: bool,
     /// Grace runs out whether or not everything has been reclaimed.
     pub expires: bool,
     /// A restarted server has no table of owners.
@@ -315,6 +321,9 @@ pub const NOTHING: Scenario = Scenario {
     refused: [false, false],
     walks: false,
     spoils: 0,
+    full: 0,
+    untold: 0,
+    stops_lending: false,
     expires: false,
     forgets_table: false,
     deleted: [false, false],
@@ -683,6 +692,8 @@ pub struct Left {
     pub days: u8,
     pub unlinks: u8,
     pub spoils: u8,
+    pub full: u8,
+    pub untold: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -731,6 +742,12 @@ pub struct World {
     pub indexes: BTreeMap<u64, Walk>,
     /// Something was asked whose folder is not known: walks are worth it.
     pub index_wanted: bool,
+    /// Whether the export lends, and witnesses.
+    pub lends: bool,
+    pub untell: bool,
+    pub untold: bool,
+    pub filled: bool,
+    pub ended_at_load: bool,
     /// Deleted files whose program has lost them, and is told so.
     pub told_lost: BTreeSet<u8>,
     /// A reclaim waited for another holder's grant.
@@ -934,6 +951,10 @@ pub enum Action {
     Walk(u64),
     /// The index of a grant is given up.
     Spoil(u64),
+    /// The holder's log disk fills as it writes an entry.
+    DiskFull(usize),
+    /// A GRANT whose holder cannot be told.
+    DeliverUntold(Msg),
     Announce(usize),
     Slept(usize),
     Bound(usize),
@@ -1052,6 +1073,11 @@ impl World {
             plain_refused: false,
             indexes: BTreeMap::new(),
             index_wanted: false,
+            lends: true,
+            untell: false,
+            untold: false,
+            filled: false,
+            ended_at_load: false,
             told_lost: BTreeSet::new(),
             waited_for_other: false,
             ran_out: 0,
@@ -1096,6 +1122,8 @@ impl World {
                 days: s.days,
                 unlinks: s.unlinks,
                 spoils: s.spoils,
+                full: s.full,
+                untold: s.untold,
             },
             past: false,
             backed: false,
