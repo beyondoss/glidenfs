@@ -1,14 +1,14 @@
-//! What becomes of a call, decided from what came back. No I/O.
-use glidenfs_wire::{
-    status::{
-        BAD_SESSION, CONN_NOT_BOUND_TO_SESSION, DEAD_SESSION, DELAY, FALSE_RETRY, GRACE,
-        MISORDERED, RETRY_UNCACHED_REP, STALE_CLIENT,
-    },
-    xdr::Status,
+//! What becomes of a client's call, decided from what came back from one
+//! transmission. No I/O. `crates/client` calls these and does what they say;
+//! `tests/client_call.rs` checks them against the server's
+//! [`session_replay`](crate::session_replay).
+use crate::status::{
+    BAD_SESSION, CONN_NOT_BOUND_TO_SESSION, DEADSESSION, DELAY, FALSE_RETRY, GRACE, MISORDERED,
+    RETRY_UNCACHED_REP, STALE_CLIENTID,
 };
 
 /// Whether running a request twice is harmless.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
     /// Reading.
     Repeatable,
@@ -23,25 +23,25 @@ pub enum Class {
 
 impl Class {
     /// Whether it may run twice when nothing else will do.
-    pub(super) fn repeatable(self) -> bool {
+    pub fn repeatable(self) -> bool {
         self != Self::Once
     }
 
     /// Whether the server is to keep the reply.
-    pub(super) fn kept(self) -> bool {
+    pub fn kept(self) -> bool {
         self != Self::Repeatable
     }
 }
 
-/// What came back from one transmission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Seen {
+/// What came back from one transmission. The numbers are nfsstat4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Seen {
     /// Nothing: the connection failed.
     Nothing,
     /// SEQUENCE did not accept the request.
-    Refused(Status),
+    Refused(u32),
     /// It did, and the COMPOUND ended with this status.
-    Ran(Status),
+    Ran(u32),
     /// It did, and the change in it ran. Only the attributes asked for after
     /// it are put off: a file with a name in a folder lent to another may be.
     Changed,
@@ -52,8 +52,8 @@ pub(super) enum Seen {
 const FURTHEST: u16 = 4096;
 
 /// How a request's sequence relates to the one it was first sent under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Step {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Step {
     /// Unchanged.
     AsSent,
     /// This many less: the server said MISORDERED each time.
@@ -62,14 +62,43 @@ pub(super) enum Step {
     Forward,
 }
 
+impl Step {
+    /// After one more step back.
+    #[must_use]
+    pub fn back(self) -> Self {
+        match self {
+            Self::Back(gone) => Self::Back(gone.saturating_add(1)),
+            Self::AsSent | Self::Forward => Self::Back(1),
+        }
+    }
+
+    /// The sequence a request moves to from `sequence` by this step, the one
+    /// just taken.
+    pub fn sequence(self, sequence: u32) -> u32 {
+        match self {
+            Self::Back(_) => sequence.wrapping_sub(1),
+            Self::AsSent | Self::Forward => sequence.wrapping_add(1),
+        }
+    }
+}
+
+/// A request SEQUENCE refused leaves the slot's sequence where it was (RFC
+/// 8881 §2.10.6.1): the slot is to be written down as last used under what
+/// this answers, so that the next request takes the refused one's. Counted as
+/// used, a second refusal would leave the slot misordered for good.
+pub fn unconsumed(sequence: u32, status: u32) -> Option<u32> {
+    (status != MISORDERED).then(|| sequence.wrapping_sub(1))
+}
+
 /// The next step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Next {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Next {
     /// Hand the reply to the caller.
     Finish,
     /// Reconnect and send the same bytes under the same sequence.
     Reconnect,
-    /// Later, send the same bytes under the same sequence.
+    /// Later, send the same bytes under the same sequence: the server still
+    /// runs them, or did not take them.
     ResendLater,
     /// The request did not run: send it again, later, under the next sequence.
     AgainLater,
@@ -83,11 +112,12 @@ pub(super) enum Next {
     StepForward,
     /// The server no longer has the session.
     Recover,
-    /// It ran and the reply was not kept: a repeatable request runs again.
+    /// It ran and the reply was not kept, and it must not run again.
     Unknown,
 }
 
-pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
+/// What becomes of a request of `class`, sent under `step`, that met `seen`.
+pub fn next(seen: Seen, class: Class, step: Step) -> Next {
     // It ran, and its reply was not kept.
     let uncached = match class {
         Class::Repeatable | Class::Write => Next::Again,
@@ -110,7 +140,7 @@ pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
             CONN_NOT_BOUND_TO_SESSION => Next::Reconnect,
             // The session or the client is gone. STALE_CLIENTID is not on
             // SEQUENCE's list and means the same.
-            BAD_SESSION | DEAD_SESSION | STALE_CLIENT => Next::Recover,
+            BAD_SESSION | DEADSESSION | STALE_CLIENTID => Next::Recover,
             RETRY_UNCACHED_REP => uncached,
             // The request is one this server will not take (BADSLOT, BADXDR,
             // too big and the like): it would be refused again.
@@ -120,7 +150,7 @@ pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
         // §8.4.2.1: GRACE and DELAY say the operation did not happen.
         Seen::Ran(DELAY | GRACE) => Next::AgainLater,
         // §18.46.4: the operation that returns it was not performed.
-        Seen::Ran(DEAD_SESSION) => Next::Recover,
+        Seen::Ran(DEADSESSION) => Next::Recover,
         Seen::Ran(RETRY_UNCACHED_REP) => uncached,
         Seen::Ran(_) => Next::Finish,
     }
@@ -129,17 +159,19 @@ pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
 /// Whether a request may be sent again under a new session. `unanswered`: an
 /// earlier transmission got no answer, so the server that is gone may have
 /// run it.
-pub(super) fn may_repeat(class: Class, unanswered: bool) -> bool {
+pub fn may_repeat(class: Class, unanswered: bool) -> bool {
     class.repeatable() || !unanswered
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glidenfs_wire::status::{
-        BAD_HIGH_SLOT, BAD_XDR, BADSLOT, DENIED, NOENT, OK, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE,
-        REQ_TOO_BIG, SEQUENCE_POS, TOO_MANY_OPS,
-    };
+    use crate::status::{DENIED, OK, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE, REQ_TOO_BIG, TOO_MANY_OPS};
+
+    /// BADSLOT, BADXDR, SEQUENCE_POS, BAD_HIGH_SLOT and NOENT, which nothing
+    /// here decides on.
+    const OTHERS: [u32; 4] = [10053, 10036, 10064, 10077];
+    const NOENT: u32 = 2;
 
     /// A table of RFC 8881 §2.10.6 and §8.4.2: a unit test, as no server can
     /// be made to say most of these on demand.
@@ -151,9 +183,9 @@ mod tests {
             (Seen::Refused(DELAY), Once, Next::ResendLater),
             (Seen::Refused(MISORDERED), Once, Next::StepBack),
             (Seen::Refused(BAD_SESSION), Once, Next::Recover),
-            (Seen::Refused(DEAD_SESSION), Once, Next::Recover),
-            (Seen::Refused(STALE_CLIENT), Once, Next::Recover),
-            (Seen::Ran(DEAD_SESSION), Once, Next::Recover),
+            (Seen::Refused(DEADSESSION), Once, Next::Recover),
+            (Seen::Refused(STALE_CLIENTID), Once, Next::Recover),
+            (Seen::Ran(DEADSESSION), Once, Next::Recover),
             (
                 Seen::Refused(CONN_NOT_BOUND_TO_SESSION),
                 Once,
@@ -161,13 +193,9 @@ mod tests {
             ),
             (Seen::Refused(RETRY_UNCACHED_REP), Once, Next::Unknown),
             (Seen::Refused(RETRY_UNCACHED_REP), Repeatable, Next::Again),
-            (Seen::Refused(BADSLOT), Once, Next::Finish),
-            (Seen::Refused(BAD_HIGH_SLOT), Once, Next::Finish),
-            (Seen::Refused(BAD_XDR), Once, Next::Finish),
             (Seen::Refused(REP_TOO_BIG), Once, Next::Finish),
             (Seen::Refused(REP_TOO_BIG_TO_CACHE), Once, Next::Finish),
             (Seen::Refused(REQ_TOO_BIG), Once, Next::Finish),
-            (Seen::Refused(SEQUENCE_POS), Once, Next::Finish),
             (Seen::Refused(TOO_MANY_OPS), Once, Next::Finish),
             (Seen::Refused(FALSE_RETRY), Once, Next::Finish),
             (Seen::Ran(GRACE), Once, Next::AgainLater),
@@ -180,6 +208,12 @@ mod tests {
         ] {
             let next = next(seen, class, Step::AsSent);
             assert_eq!(next, expected, "{seen:?} {class:?}");
+        }
+        for refused in OTHERS {
+            assert_eq!(
+                next(Seen::Refused(refused), Once, Step::AsSent),
+                Next::Finish
+            );
         }
         // Only after a step back does FALSE_RETRY say that another request ran
         // under the sequence.

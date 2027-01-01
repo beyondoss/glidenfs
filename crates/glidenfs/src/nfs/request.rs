@@ -102,6 +102,7 @@ impl Admitted {
             .running
             .sequence()
             .map(|s| crate::seam::before_operations(&s.session, s.slot, s.serial));
+        crate::watch::tell(&crate::watch::Fact::Taken { record });
         let start = record.len().checked_sub(self.ops_tail).ok_or(SERVERFAULT)?;
         let ops = record.get(start..).ok_or(SERVERFAULT)?;
         match decode::tier(self.count) {

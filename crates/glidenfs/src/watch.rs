@@ -48,6 +48,10 @@ pub enum Fact<'a> {
     },
     /// A step of a walk left names for the next.
     Walking,
+    /// SEQUENCE took the request `record` ends, and its operations are about
+    /// to run: a test holds one here, before State has claimed anything for
+    /// it.
+    Taken { record: &'a [u8] },
     /// The server answers a RELEASE of the grant: it is given back.
     Released { owner: u128, number: u64 },
 }

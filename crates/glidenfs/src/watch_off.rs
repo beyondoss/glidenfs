@@ -46,6 +46,9 @@ pub(crate) enum Fact<'a> {
         found: &'a [u64],
     },
     Walking,
+    Taken {
+        record: &'a [u8],
+    },
     Released {
         owner: u128,
         number: u64,

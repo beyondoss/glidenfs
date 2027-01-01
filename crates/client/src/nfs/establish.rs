@@ -6,12 +6,12 @@ use super::{
     compound::{Ops, Results},
     conn::Call,
     counted,
-    decide::Class,
     local::Made,
-    session::{Answer, Backoff, Finished, Later, Patience},
+    session::{Answer, Backoff, Finished, Patience},
 };
 use crate::log;
 use crate::sync::lock;
+use glidenfs_kernels::client_call::Class;
 use glidenfs_kernels::{
     opcode::OpCode,
     reopen::{Refused, refused_at},
@@ -467,11 +467,11 @@ impl Client {
             let ops = build()?;
             let slot = self.slots.wait();
             let mut pending = self.start(slot, session, ops, cred, class, None)?;
-            match self.finish_waiting(&mut pending)? {
+            match self.finish(&mut pending)? {
                 Finished::Reply(answer) | Finished::Unasked(answer) => return Ok(answer),
-                Finished::Later(Later::Rebuild(_)) => backoff.put_off(),
+                Finished::Later(_) => backoff.put_off(),
                 Finished::Again(_) if backoff.wait() => {}
-                Finished::Again(_) | Finished::Later(_) => return Err(Error::Later),
+                Finished::Again(_) => return Err(Error::Later),
                 Finished::Gone { .. } => {
                     return Err(Error::Status {
                         op: OpCode::Sequence,

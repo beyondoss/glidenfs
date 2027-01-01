@@ -202,6 +202,7 @@ impl Check {
                 }
             }
             Fact::Loaded { table } => self.loaded(table),
+            Fact::Taken { .. } => {}
             Fact::Walking => drop(self.reached.insert("a lent folder indexed in more than one step")),
             Fact::Released { owner, number } => {
                 RELEASES.fetch_add(1, Ordering::Relaxed);
