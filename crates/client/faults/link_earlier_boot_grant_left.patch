@@ -1,19 +1,19 @@
 An unmount does not give back a grant of an earlier boot, and the server is left without a goodbye.
 lent: reboot
 diff --git a/crates/client/src/link/talk/leaving.rs b/crates/client/src/link/talk/leaving.rs
-index fde344ba..8b90bdea 100644
+index df829154..feb91a2e 100644
 --- a/crates/client/src/link/talk/leaving.rs
 +++ b/crates/client/src/link/talk/leaving.rs
-@@ -41,8 +41,6 @@ impl Talk {
-             || matches!(self.on.greeting, Greeting::Dropped)
-             || self.ended.is_some())
-             && self.releasing.is_empty()
+@@ -48,8 +48,6 @@ impl Talk {
+     /// connection, are not known here before it.
+     pub(super) fn nothing_lent(&self) -> bool {
+         self.releasing.is_empty()
 -            // Also what an earlier boot was lent and the server still counts.
 -            && self.given.is_empty()
              && !self
                  .asked
                  .values()
-@@ -58,20 +56,7 @@ impl Talk {
+@@ -64,20 +62,7 @@ impl Talk {
              let kept = h.grants.iter().filter(|g| g.recalled.is_none());
              kept.map(|g| g.number).collect()
          });
