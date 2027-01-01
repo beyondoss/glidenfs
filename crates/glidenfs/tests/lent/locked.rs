@@ -1,10 +1,15 @@
 //! Locks in a lent folder exclude every process that asks, whichever side of
 //! the lending it opened its file on, and while the folder is taken back.
-use super::{DIR, borrow, check, counts, mount_of, variable};
-use rustix::fs::{FlockOperation, fcntl_lock};
+use super::{DIR, borrow, check, counts, mount_of, signal, variable};
+use rustix::{
+    fs::{FlockOperation, fcntl_lock},
+    io::Errno,
+    process::Signal,
+};
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Write},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -256,43 +261,107 @@ fn database(
     load.ended("sqlite")
 }
 
-/// How many changes `folder`'s mount logged, over `rounds` of a lock and
-/// unlock through `open` and a file made and synced.
-fn logged(folder: &Path, open: &File, rounds: u32) -> io::Result<u64> {
+/// `rounds` of a lock, a write of the round's number, and an unlock through
+/// `open`, each synced. How many changes `folder`'s mount logged for them: none
+/// if the folder was not lent to it.
+fn locked_writes(folder: &Path, open: &File, rounds: u64) -> io::Result<u64> {
     let dir = PathBuf::from(variable(DIR)?);
     let mount = mount_of(&dir, folder)?;
-    let before = counts::read(&dir, &mount)?.0;
+    let before = counts::logged(&dir, &mount)?;
     for round in 0..rounds {
         fcntl_lock(open, FlockOperation::LockExclusive)?;
+        open.write_all_at(&round.to_le_bytes(), 8 * round)?;
+        open.sync_data()?;
         fcntl_lock(open, FlockOperation::Unlock)?;
-        // Longer than a folder just given back cools.
-        thread::sleep(Duration::from_millis(700));
-        let probe = folder.join(format!("probe-pinned{round}"));
-        File::create(&probe)?.sync_all()?;
-        fs::remove_file(&probe)?;
     }
-    Ok(counts::read(&dir, &mount)?.0 - before)
+    Ok(counts::logged(&dir, &mount)? - before)
 }
 
-/// An open made before the lending gives the grant back once when it is
-/// locked through, the folder is not lent again while it lives, and is after.
+/// Whether `theirs`, of the other mount, is refused the lock; had, it is let
+/// go again.
+fn kept_out(theirs: &File) -> io::Result<bool> {
+    match fcntl_lock(theirs, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            fcntl_lock(theirs, FlockOperation::Unlock)?;
+            Ok(false)
+        }
+        Err(Errno::AGAIN | Errno::ACCESS) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The other mount wants `held`, which `open` has locked: it is kept out, and
+/// reads all that was written; let go, it has the lock.
+fn wanted_while_locked(open: &File, held: &Path) -> io::Result<()> {
+    let theirs = File::options().read(true).write(true).open(held)?;
+    check(|| "two hold one lock".into(), kept_out(&theirs)?)?;
+    let mut there = [0; 8 * 20];
+    theirs.read_exact_at(&mut there, 0)?;
+    let written: Vec<u8> = (0..20_u64).flat_map(u64::to_le_bytes).collect();
+    check(
+        || format!("read there: {there:?}"),
+        there.as_slice() == written,
+    )?;
+    fcntl_lock(open, FlockOperation::Unlock)?;
+    check(
+        || "a lock let go is still there".into(),
+        !kept_out(&theirs)?,
+    )
+}
+
+/// A file a program holds open and locks keeps its folder lent, though it was
+/// opened at the server. Its locks are the holder's: they outlast its worker
+/// and go to the server with the folder. One the server had when the folder
+/// was lent is let go there.
 fn kept_open(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
+    let dir = PathBuf::from(variable(DIR)?);
+    let mount = mount_of(&dir, folder)?;
+    let held = other.join("held");
     taken_and_kept(other, unlent)?;
     let file = folder.join("held");
-    fs::write(&file, [0; 4096])?;
-    let open = File::options().read(true).write(true).open(&file)?;
+    let open = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&file)?;
     fs::remove_file(unlent)?;
     borrow(folder)?;
-    // The first lock gives it back; 14 s is well past when it is asked again.
-    fcntl_lock(&open, FlockOperation::LockExclusive)?;
-    fcntl_lock(&open, FlockOperation::Unlock)?;
-    let while_open = logged(folder, &open, 20)?;
+    let logged = locked_writes(folder, &open, 20)?;
     check(
-        || format!("lent again with the open there: {while_open} logged"),
-        while_open == 0,
+        || format!("not lent with the file open and locked: {logged} logged"),
+        logged >= 20,
     )?;
-    drop(open);
-    borrow(folder)
+    fcntl_lock(&open, FlockOperation::LockExclusive)?;
+    signal(
+        &fs::read_to_string(dir.join(format!("pid-{mount}")))?,
+        Signal::KILL,
+    )?;
+    // The successor answers once it serves.
+    open.sync_all()?;
+    wanted_while_locked(&open, &held)?;
+
+    // Taken at the server, and the folder lent over it.
+    taken_and_kept(other, unlent)?;
+    fcntl_lock(&open, FlockOperation::LockExclusive)?;
+    fs::remove_file(unlent)?;
+    borrow(folder)?;
+    check(
+        || "a lock at the server is not in the way".into(),
+        kept_out(&File::options().read(true).write(true).open(&held)?)?,
+    )?;
+    taken_and_kept(other, unlent)?;
+    fs::remove_file(unlent)?;
+    borrow(folder)?;
+    fcntl_lock(&open, FlockOperation::Unlock)?;
+    let logged = locked_writes(folder, &open, 20)?;
+    check(
+        || format!("not lent after a lock at the server was let go: {logged} logged"),
+        logged >= 20,
+    )?;
+    check(
+        || "a lock let go is still there".into(),
+        !kept_out(&File::options().read(true).write(true).open(&held)?)?,
+    )
 }
 
 /// Many names in a lent folder and the guest's caches dropped: every name,

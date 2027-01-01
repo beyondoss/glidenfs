@@ -424,8 +424,8 @@ mod tests {
 
     fn open(gave_back: bool) -> HashMap<u64, Served> {
         let served = Served {
-            node: FILE,
             gave_back,
+            ..Served::of(FILE)
         };
         HashMap::from([(7, served)])
     }

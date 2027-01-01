@@ -529,7 +529,11 @@ impl Client {
         let given = opened(&mut answer.results())?.0;
         open.state = OpenState::Open(given);
         open.locks.retain(|owner| !owner.held.is_empty());
-        for owner in &mut open.locks {
+        // One the holder has is not the server's to have back: its grant
+        // lasts, and it goes with that.
+        let theirs =
+            |owner: &&mut super::Locks| !matches!(owner.state, super::LockState::Holder(_));
+        for owner in open.locks.iter_mut().filter(theirs) {
             let mut stateid = None;
             for range in &owner.held {
                 let answer = self.on_new_session(session, &open.cred, Class::Once, || {
@@ -558,6 +562,20 @@ impl Request<'_> {
         how: How,
     ) -> Result<(OpenId, Node)> {
         self.open_as(cred, access, how, Claim::Name(folder, name))
+    }
+
+    /// Have the server open `handle` as `id`, an open it does not have, under
+    /// the same name: a lock of it is given to the server by that name. Asked
+    /// again, it is the same open.
+    pub fn give(&mut self, id: OpenId, cred: &Cred, handle: &[u8], access: Access) -> Result<()> {
+        let client = self.client;
+        let answer = self.once(cred, || {
+            let session = client.session()?.client;
+            open_ops(session, id, access, How::Existing, Claim::Handle(handle))
+        })?;
+        let (answer, _) = answer.with_attributes();
+        let stateid = given(&mut answer.results())?;
+        client.adopted_open(id, stateid.0, handle)
     }
 
     /// Open the file `handle` names.

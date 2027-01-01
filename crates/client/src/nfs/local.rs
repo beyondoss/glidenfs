@@ -39,6 +39,29 @@ pub struct HolderLocks {
     pub held: Vec<Range>,
 }
 
+/// An open the server has, with locks under it that it does not have.
+pub(crate) struct Lent {
+    /// Its name here and, to the server, its open-owner.
+    pub(crate) id: OpenId,
+    /// The holder's locks.
+    pub(crate) locks: Vec<HolderLocks>,
+}
+
+/// The holder's among `locks`: the server has none of them.
+fn holders(locks: Vec<Locks>) -> Vec<HolderLocks> {
+    locks
+        .into_iter()
+        .filter_map(|locks| match locks.state {
+            LockState::Holder(name) => Some(HolderLocks {
+                owner: locks.owner,
+                name,
+                held: locks.held,
+            }),
+            LockState::Server(_) => None,
+        })
+        .collect()
+}
+
 /// The file an open is of, as far as its record says.
 pub(crate) enum Of<'a> {
     /// The node, of an open the server does not have.
@@ -69,18 +92,7 @@ impl Local {
             access: open.access,
             cred: open.cred,
             // The server has no lock of an open it does not have.
-            locks: open
-                .locks
-                .into_iter()
-                .filter_map(|locks| match locks.state {
-                    LockState::Holder(name) => Some(HolderLocks {
-                        owner: locks.owner,
-                        name,
-                        held: locks.held,
-                    }),
-                    LockState::Server(_) => None,
-                })
-                .collect(),
+            locks: holders(open.locks),
         })
     }
 }
@@ -160,6 +172,42 @@ impl Client {
         of.into_iter().filter_map(Local::of).collect()
     }
 
+    /// The handle of the open `id`, if the server has it and no loss took it:
+    /// a lock of it may then be the holder's.
+    pub(crate) fn usable_at_server(&self, id: OpenId) -> Option<Vec<u8>> {
+        let mut found = None;
+        self.store.with_open(id, &mut |open| {
+            if matches!(open.state, OpenState::Open(_)) {
+                found = Some(open.handle.clone());
+            }
+        });
+        found.filter(|_| !self.lost(id))
+    }
+
+    /// The holder's locks under the open `id`, whoever has the open.
+    pub(crate) fn taken_under(&self, id: OpenId) -> Vec<HolderLocks> {
+        let mut found = Vec::new();
+        self.store
+            .with_open(id, &mut |open| found = holders(open.locks.clone()));
+        found
+    }
+
+    /// Every open the server has with locks it does not, of the file `handle`
+    /// names; `None`, of any file.
+    pub(crate) fn lent_opens(&self, handle: Option<&[u8]>) -> Vec<Lent> {
+        let of = self.store.opens_if(&mut |state, theirs| {
+            matches!(state, OpenState::Open(_) | OpenState::Reopen)
+                && handle.is_none_or(|handle| theirs == handle)
+        });
+        of.into_iter()
+            .filter(Opened::holds_own_lock)
+            .map(|open| Lent {
+                id: open.id,
+                locks: holders(open.locks),
+            })
+            .collect()
+    }
+
     /// Every lock this client holds on the file that is `node` to the opens
     /// answered here and `handle` to the server's.
     pub fn locks_of(&self, node: u64, handle: &[u8]) -> Vec<Locks> {
@@ -168,7 +216,11 @@ impl Client {
             OpenState::Open(_) | OpenState::Reopen => theirs == handle,
             OpenState::Pending | OpenState::Lost => false,
         });
-        of.retain(|open| !matches!(open.state, OpenState::Local { .. }) || !self.lost(open.id));
+        // What a loss took of the holder's blocks nobody.
+        of.retain(|open| {
+            let holders = matches!(open.state, OpenState::Local { .. }) || open.holds_own_lock();
+            !holders || !self.lost(open.id)
+        });
         of.into_iter().flat_map(|open| open.locks).collect()
     }
 
@@ -230,14 +282,6 @@ impl Client {
         Ok(())
     }
 
-    /// The server has opened what `open` is: under the stateid of `other`,
-    /// which is forgotten.
-    pub fn adopt_as(&self, open: OpenId, other: OpenId) -> Result<()> {
-        let given = self.view(other, |now, stateid| (stateid, now.handle.clone()))?;
-        self.store.drop_open(other);
-        self.adopted_open(open, given.0.0, &given.1)
-    }
-
     /// The server's stateid for the locks of `owner` under `open`.
     pub fn adopted_lock(&self, open: OpenId, owner: LockOwner, stateid: [u8; 16]) -> Result<()> {
         self.store.change_open(open, &mut |now| {
@@ -291,6 +335,10 @@ impl Books<'_> {
 
     pub(crate) fn locals_of(&self, wanted: impl Fn(u64) -> bool) -> Vec<Local> {
         self.0.locals_of(wanted)
+    }
+
+    pub(crate) fn lent_opens(&self, handle: Option<&[u8]>) -> Vec<Lent> {
+        self.0.lent_opens(handle)
     }
 
     pub(crate) fn lost(&self, id: OpenId) -> bool {

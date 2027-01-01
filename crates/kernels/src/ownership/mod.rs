@@ -189,6 +189,44 @@ pub fn adopts(kept: bool, covered: bool, placed: bool, reclaims: bool) -> (resul
     }
 }
 
+/// Where a lock call is answered, made through an open the server has, of a
+/// file that is lent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Through {
+    /// By the holder, as through an open the server does not have: a lock
+    /// taken is listed, and goes to the server with its grant.
+    Here,
+    /// By the server, with the grant kept: the program lets go of what the
+    /// server holds for it.
+    AtServer,
+    /// By the server, which is given the grant first: it must have every lock
+    /// listed before it takes another.
+    GiveBack,
+}
+
+/// A lock call through an open the server has: `usable`, that the server still
+/// has it and it is of the file the holder names; `locked_there`, that the
+/// server holds a lock of the file for this mount; `lets_go`, that the call
+/// only lets go.
+///
+/// Never here while the server holds a lock of this mount's: what one owner
+/// holds of a file is let go of at one place.
+pub fn lock_through(usable: bool, locked_there: bool, lets_go: bool) -> (result: Through)
+    ensures
+        result is Here <==> usable && !locked_there,
+        result is AtServer <==> usable && locked_there && lets_go,
+{
+    if !usable {
+        Through::GiveBack
+    } else if !locked_there {
+        Through::Here
+    } else if lets_go {
+        Through::AtServer
+    } else {
+        Through::GiveBack
+    }
+}
+
 /// Whether a restarted server, whose table `waits`, is done waiting: the lease
 /// has passed or every owner with a log has said HELLO. State must be done
 /// waiting for reclaims too.
