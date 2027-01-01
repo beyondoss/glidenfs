@@ -156,7 +156,7 @@ Version 0.1 implements a [subset of NFSv4.1](ARCHITECTURE.md#limits-of-this-impl
 | Durability | [`fsync`](ARCHITECTURE.md#what-is-durable-when) commits to the server's disk. GlideFS uploads later. If the host is lost, writes awaiting upload can be lost too. |
 | Failures | A panic can stop one volume. A process crash or memory exhaustion affects all volumes. Compromise of the server exposes every open volume. |
 | Retries | After a crash, a retried [`unlink` or `rename`](ARCHITECTURE.md#what-happens-when-something-fails) can report “no such file” even when the first attempt succeeded. |
-| Applications | GlideNFS client mounts [can share a SQLite database](verify/owners/real/RESULTS.md#sqlite-shared-between-machines) in its default journal mode (tested with three mounts on one machine). Do not share one between plain NFS clients with default mount options, or in WAL mode. Use polling for file watchers because `inotify` misses remote changes. |
+| Applications | GlideNFS client mounts [can share a SQLite database](verify/owners/real/RESULTS.md#sqlite-shared-between-machines) in its default journal mode (tested with three mounts on one machine). Commits are slow, about 8 a second in all, and writers do not take turns. Do not share one between plain NFS clients with default mount options, or in WAL mode. Use polling for file watchers because `inotify` misses remote changes. |
 | Sleep and wake | The [launcher protocol](ARCHITECTURE.md#sleeping-volumes) supports releasing a disk and waking on connection. This repo ships a [test launcher](verify/sleep/launcher/src/main.rs) only. |
 
 ## How we check correctness
