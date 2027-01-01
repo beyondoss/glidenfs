@@ -384,7 +384,7 @@ impl Tree {
     }
 
     /// With no name left for `node` in `folder`, it is no parent of it.
-    fn orphan(&mut self, folder: NodeId, node: NodeId) -> Result<()> {
+    pub fn orphan(&mut self, folder: NodeId, node: NodeId) -> Result<()> {
         let named = |known: &Known| known.at.iter().any(|(f, _)| *f == folder);
         if self.nodes.get(&node).is_none_or(named) {
             return Ok(());

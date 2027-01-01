@@ -223,7 +223,7 @@ impl Mount {
     }
 
     /// List every folder from the lent one down to `node` under `grant`, so
-    /// that the names it is claimed by are the server's. A name learnt before
+    /// that the folders it is claimed in are those the server has it in. A name learnt before
     /// this grant may have been moved away while the folder was not ours: the
     /// server refuses a change claimed by it, which ends the log. False: the
     /// server has to answer.
@@ -247,19 +247,23 @@ impl Mount {
                     let other = || grants.iter().find(|g| g.recalled.is_none() && covers(g));
                     let under = this.or_else(other)?;
                     let top = under.node.len().checked_sub(1)?;
-                    let folders = chain.get(top..chain.len().saturating_sub(1))?;
-                    Some((under.number, folders.to_vec()))
+                    Some((under.number, chain.get(top..)?.to_vec()))
                 })
                 .collect::<Vec<_>>();
             (names, folders)
         };
-        let (names, folders) = claimed(self);
+        let (names, paths) = claimed(self);
         // Top down: each listing says whether the next is still there.
-        for (under, folders) in folders {
-            for folder in folders {
+        for (under, down) in paths {
+            for pair in down.windows(2) {
+                let &[folder, below] = pair else { continue };
                 if !self.fill(asked, folder, under)? {
                     return Ok(false);
                 }
+                // A record outlives the worker that learnt its names, and a
+                // listing drops only names it had: what this one did not name
+                // is not in the folder, whatever the record says.
+                self.owner.state().tree.orphan(folder, below)?;
             }
         }
         // Moved: looked at again by what the listings said.
