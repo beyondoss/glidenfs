@@ -1,14 +1,13 @@
 A slot counts a request SEQUENCE refused, and two refusals leave it misordered.
 lent: answerable
 diff --git a/crates/client/src/nfs/session.rs b/crates/client/src/nfs/session.rs
-index 76a0a615..72d28b3d 100644
 --- a/crates/client/src/nfs/session.rs
 +++ b/crates/client/src/nfs/session.rs
-@@ -554,7 +554,6 @@ impl Client {
+@@ -589,7 +589,6 @@ impl Client {
                  Next::Finish => {
                      return match (seen, reply) {
                          (Seen::Refused(status), _) => {
 -                            self.not_consumed(sent, status)?;
-                             Err(refused_by_sequence(status))
+                             Err(refused_by_sequence(Status(status)))
                          }
                          (Seen::Changed, Some(answer)) => Ok(Finished::Unasked(answer)),

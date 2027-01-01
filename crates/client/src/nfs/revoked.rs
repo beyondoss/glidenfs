@@ -2,9 +2,9 @@
 //! some was, TEST_STATEID finds which, FREE_STATEID acknowledges the loss.
 use super::{
     Client, Cred, Error, LockState, OpenId, OpenState, Result, Stateid, compound::Ops, counted,
-    decide::Class,
 };
 use crate::log;
+use glidenfs_kernels::client_call::Class;
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{status::OK, xdr::Status};
 use std::{fmt::Arguments, sync::atomic::Ordering};

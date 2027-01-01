@@ -16,7 +16,6 @@
 mod attr;
 mod compound;
 mod conn;
-mod decide;
 mod establish;
 mod files;
 mod io;
@@ -31,9 +30,9 @@ mod store;
 mod waiter;
 
 pub use attr::Usage;
-pub use decide::Class;
 use establish::Whole;
 pub use files::{Entry, Listing, Node, Special};
+pub use glidenfs_kernels::client_call::Class;
 pub use glidenfs_kernels::{opcode::OpCode, range::Range};
 pub use glidenfs_wire::{
     attr::Time,

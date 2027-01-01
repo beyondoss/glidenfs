@@ -6,12 +6,12 @@ use super::{
     Stateid, Unique, attr,
     compound::{Ops, Results},
     counted,
-    decide::Class,
     establish::Half,
     files::{describe, described, skip_change},
     locks,
 };
 use crate::{log, sync::lock};
+use glidenfs_kernels::client_call::Class;
 use glidenfs_kernels::{opcode::OpCode, ownership::holder::gone};
 use glidenfs_wire::xdr::Output;
 use std::{

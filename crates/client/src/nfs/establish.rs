@@ -6,12 +6,12 @@ use super::{
     compound::{Ops, Results},
     conn::Call,
     counted,
-    decide::Class,
     local::Made,
     session::{Answer, Backoff, Finished, Patience},
 };
 use crate::log;
 use crate::sync::lock;
+use glidenfs_kernels::client_call::Class;
 use glidenfs_kernels::{
     opcode::OpCode,
     reopen::{Refused, refused_at},

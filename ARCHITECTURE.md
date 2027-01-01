@@ -3225,9 +3225,11 @@ meets a missing page while SIGKILL is pending.
 callbacks, no thread that waits for a lock. The XDR codec is the server's
 (`crates/wire`).
 
-* **What a reply means** is decided by `decide::next` and `may_repeat`, which
-  do no I/O. A failed connection sends the same bytes again under the same slot
-  and sequence, so the server's reply cache makes the request run once. The
+* **What a reply means** is decided by `client_call::next` and `may_repeat`
+  (`kernels::client_call`), which do no I/O; `crates/kernels/tests/client_call.rs`
+  runs them against the server's `session_replay::decide` with connections
+  lost, late copies, and the server and the client dying. A failed
+  connection sends the same bytes again under the same slot and sequence, so the server's reply cache makes the request run once. The
   server is asked to keep the reply of all but a READ or other question: a
   WRITE run twice would undo what another client wrote or cut off in between.
   A process that dies with a request the server never got leaves its slot a

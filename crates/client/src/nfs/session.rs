@@ -9,16 +9,18 @@ use super::{
     compound::{Compound, Ops, Results, Ticket},
     conn::{Call, Lost, Reply},
     counted,
-    decide::{self, Next, Seen, Step},
     establish::Half,
     rpc::Cred,
     store::{Kept, KeptRef, SessionId, Unique},
     waiter,
 };
 use crate::{log, pool, sync::lock};
-use glidenfs_kernels::opcode::OpCode;
+use glidenfs_kernels::{
+    client_call::{self as decide, Next, Seen, Step},
+    opcode::OpCode,
+};
 use glidenfs_wire::{
-    status::{DELAY, GRACE, MISORDERED, OK},
+    status::{DELAY, GRACE, OK},
     xdr::{Input, Status},
 };
 use std::{
@@ -394,8 +396,8 @@ struct Judged {
 }
 
 fn judge(body: &[u8]) -> Result<Judged> {
-    let refused = |status| Judged {
-        seen: Seen::Refused(status),
+    let refused = |status: Status| Judged {
+        seen: Seen::Refused(status.0),
         at: body.len(),
         flags: 0,
     };
@@ -416,7 +418,7 @@ fn judge(body: &[u8]) -> Result<Judged> {
     x.take(16 + 4 * 4)?;
     let flags = x.word()?;
     Ok(Judged {
-        seen: Seen::Ran(status),
+        seen: Seen::Ran(status.0),
         at: body.len() - x.0.len(),
         flags,
     })
@@ -507,12 +509,9 @@ impl Client {
         }
     }
 
-    /// A request SEQUENCE refused leaves the slot's sequence where it was
-    /// (RFC 8881 §2.10.6.1): the next one takes this one's. Counted as used,
-    /// a second refusal would leave the slot misordered for good.
-    fn not_consumed(&self, sent: &Sent, status: Status) -> Result<()> {
-        if status != MISORDERED {
-            let before = sent.ticket.sequence.wrapping_sub(1);
+    /// [`decide::unconsumed`], written down.
+    fn not_consumed(&self, sent: &Sent, status: u32) -> Result<()> {
+        if let Some(before) = decide::unconsumed(sent.ticket.sequence, status) {
             self.store.set_slot(sent.ticket.slot, before, None)?;
         }
         Ok(())
@@ -572,8 +571,10 @@ impl Client {
             };
             let seen = match (seen, &reply) {
                 // Only a request of a program's asks for them after a change.
-                (Seen::Ran(DELAY | GRACE), Some(answer))
-                    if sent.keep.is_some() && answer.changed() =>
+                (Seen::Ran(s), Some(answer))
+                    if (s == DELAY.0 || s == GRACE.0)
+                        && sent.keep.is_some()
+                        && answer.changed() =>
                 {
                     Seen::Changed
                 }
@@ -584,7 +585,7 @@ impl Client {
                     return match (seen, reply) {
                         (Seen::Refused(status), _) => {
                             self.not_consumed(sent, status)?;
-                            Err(refused_by_sequence(status))
+                            Err(refused_by_sequence(Status(status)))
                         }
                         (Seen::Changed, Some(answer)) => Ok(Finished::Unasked(answer)),
                         (_, Some(answer)) => Ok(Finished::Reply(answer)),
@@ -607,13 +608,7 @@ impl Client {
                     still_running.wait(self, sent);
                 }
                 Next::AgainLater => return Ok(Finished::Later(Unrun(()))),
-                Next::StepBack => {
-                    let gone = match sent.step {
-                        Step::Back(gone) => gone,
-                        Step::AsSent | Step::Forward => 0,
-                    };
-                    self.resequence(sent, Step::Back(gone + 1))?;
-                }
+                Next::StepBack => self.resequence(sent, sent.step.back())?,
                 Next::StepForward => self.resequence(sent, Step::Forward)?,
                 // Also when it was the server that refused the connection.
                 Next::Reconnect => {
@@ -628,7 +623,7 @@ impl Client {
                             self.gone.store(true, Ordering::Release);
                         }
                         return Err(match seen {
-                            Seen::Refused(status) => refused_by_sequence(status),
+                            Seen::Refused(status) => refused_by_sequence(Status(status)),
                             Seen::Nothing | Seen::Ran(_) | Seen::Changed => {
                                 Error::Unreachable(broke)
                             }
@@ -672,10 +667,7 @@ impl Client {
 
     /// Move `sent` to the sequence before or after its own, and write it down.
     fn resequence(&self, sent: &mut Sent, step: Step) -> Result<()> {
-        sent.ticket.sequence = match step {
-            Step::Back(_) => sent.ticket.sequence.wrapping_sub(1),
-            Step::AsSent | Step::Forward => sent.ticket.sequence.wrapping_add(1),
-        };
+        sent.ticket.sequence = step.sequence(sent.ticket.sequence);
         sent.step = step;
         sent.request.set_sequence(sent.ticket.sequence)?;
         self.record(sent)?;
