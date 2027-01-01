@@ -99,7 +99,7 @@ pub fn unmounted(fuse: std::os::fd::OwnedFd) -> io::Result<Device> {
 pub fn serve(device: &Arc<Device>, settings: &Settings) -> io::Result<()> {
     let (over, told) = std::sync::mpsc::channel();
     let end = End::new(move |why| drop(over.send(why)));
-    match work(device, settings, || (), &end) {
+    match work(device, settings, || (), &end, &Arc::default()) {
         Ok(()) => told.recv().map_err(io::Error::other)?,
         Err(Failed::Starting(e) | Failed::Serving(e)) => Err(e),
     }
