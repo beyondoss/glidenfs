@@ -4,6 +4,7 @@
 pub mod check;
 pub mod disk;
 mod generate;
+mod observed;
 mod reach;
 
 use crate::Story;
@@ -185,6 +186,9 @@ impl Story for Mount {
 
     fn reach(history: &[Event]) -> BTreeSet<&'static str> {
         reach::reach(history)
+    }
+    fn observed(history: &[Event]) -> String {
+        observed::observed(history)
     }
     fn act(step: &Step<What>) -> Option<String> {
         match step.what {

@@ -14,3 +14,7 @@ crate-type = ["cdylib"]
 glidenfs = { path = "../../crates/glidenfs", features = ["fixture"] }
 # Through libc, where simos sees it: rustix's raw syscalls reach the real filesystem.
 rustix = { version = "1", features = ["use-libc"] }
+
+# Set by `sim/exam/client.sh` for the build that counts which lines ran.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(sim_cover)"] }

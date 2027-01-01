@@ -14,3 +14,7 @@ crate-type = ["cdylib"]
 glidenfs-client = { path = "../../crates/client", features = ["fixture"] }
 # Through libc, where simos sees it.
 rustix = { version = "1", features = ["use-libc"] }
+
+# Set by `sim/exam/client.sh` for the build that counts which lines ran.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(sim_cover)"] }

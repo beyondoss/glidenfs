@@ -9,6 +9,9 @@
 //!
 //! After `mount`, each of these is about stories of programs on the real client.
 //!
+//! With `SIM_SEEDS=FILE`, a sweep writes there a line for each story, by which two sweeps are compared: the seed, what was asked and
+//! answered, the files left on disk, the fingerprint and the rule broken.
+//!
 //! The world and the server's library lie beside this program.
 
 mod world;
@@ -17,6 +20,7 @@ use sim_story::mount::Mount;
 use sim_story::plan::{Plan, What};
 use sim_story::{Story, Wire, shrink};
 use std::collections::BTreeMap;
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use world::{Told, World};
@@ -100,10 +104,16 @@ fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::Wh
             let marked: Mutex<BTreeMap<String, Vec<u64>>> = Mutex::default();
             let steps: Mutex<Steps> = Mutex::default();
             let replayed: Mutex<BTreeMap<String, u64>> = Mutex::default();
+            let seen: Mutex<BTreeMap<u64, String>> = Mutex::default();
             all(number(1), number(2), |seed| {
                 let mut plan = S::plan(seed);
                 fit(&mut plan);
                 let told = world.play(&plan);
+                let rule = told.violation.as_ref().map_or("-".to_string(), |v| format!("{}/{}", v.rule, v.kind).replace(['\t', '\n'], " "));
+                let mut observed = std::hash::DefaultHasher::new();
+                S::observed(&told.history).hash(&mut observed);
+                let line = format!("{seed}\t{:016x}\t{:016x}\t{:?}\t{rule}", observed.finish(), told.disk, told.fingerprint);
+                seen.lock().expect("no panic").insert(seed, line);
                 for m in marks(&told) {
                     marked.lock().expect("no panic").entry(m).or_default().push(seed);
                 }
@@ -122,6 +132,10 @@ fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::Wh
                     found.lock().expect("no panic").entry((v.rule.clone(), v.kind.clone())).or_default().push((seed, v.text.clone()));
                 }
             });
+            if let Some(file) = std::env::var_os("SIM_SEEDS") {
+                let lines: String = seen.into_inner().expect("no panic").into_values().map(|l| l + "\n").collect();
+                std::fs::write(file, lines).expect("a file for the stories");
+            }
             let found = found.into_inner().expect("no panic");
             let broken: usize = found.values().map(Vec::len).sum();
             println!("{} stories, {broken} broke a promise", number(2));

@@ -1,0 +1,13 @@
+diff --git a/crates/client/src/mount/attr.rs b/crates/client/src/mount/attr.rs
+index 927a8d59..563d6f46 100644
+--- a/crates/client/src/mount/attr.rs
++++ b/crates/client/src/mount/attr.rs
+@@ -33,7 +33,7 @@ fn device(major: u32, minor: u32) -> u32 {
+ pub(super) fn stat(attr: &Attr) -> Stat {
+     Stat {
+         ino: attr.fileid,
+-        size: attr.size,
++        size: attr.size.saturating_sub(1),
+         blocks: attr.used.div_ceil(512),
+         times: [attr.accessed, attr.modified, attr.changed],
+         mode: type_bits(attr.kind) | (attr.mode & 0o7777),
