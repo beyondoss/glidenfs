@@ -301,10 +301,8 @@ impl Check {
         let now = durable(table);
         let host = &mut self.host;
         let lost = !host.on_disk.is_empty() && !host.on_disk.contains(&now);
-        let past = table.logs.iter().find(|l| l.durable.0 > host.applied.get(&l.owner.0).copied().unwrap_or(0));
-        let past = past.map(|l| (l.owner, l.durable));
+        let past = !rules::saved_ran(table, |owner| host.applied.get(&owner.0).copied().unwrap_or(0));
         let had = host.table.as_ref().map(|t| format!("{t:?}"));
-        let loaded = format!("{table:?}");
         host.on_disk = vec![now];
         host.table = Some(table.clone());
         host.running.clear();
@@ -314,10 +312,10 @@ impl Check {
         host.flushing.clear();
         host.event = None;
         if lost {
-            self.broke("restart-keeps-another-table", || format!("had {had:?}, loaded {loaded}"));
+            self.broke("restart-keeps-another-table", || format!("had {had:?}, loaded {table:?}"));
         }
-        if let Some((owner, durable)) = past {
-            self.broke("restart-saved-what-never-ran", || format!("owner {:x} at {}", owner.0, durable.0));
+        if past {
+            self.broke("restart-saved-what-never-ran", || format!("{table:?}"));
         }
     }
 
@@ -418,15 +416,15 @@ impl Check {
             Heard::Granted { number, .. } => !host.granted.contains(&(owner, number.0)),
             // With nothing to hand over no page is sent, and none is owed.
             Heard::Adopted { number } => {
-                let nothing = self.machines[m].adoption.get(&number.0) == Some(&0)
-                    && holder.grants.iter().all(|g| g.number != number || g.opens == 0)
-                    && holder.locks.iter().all(|l| l.number != number);
-                !nothing && !host.adopted.contains(&(owner, number.0))
+                let paged = self.machines[m].adoption.get(&number.0).copied();
+                let opens: u64 = holder.grants.iter().filter(|g| g.number == number).map(|g| g.opens).sum();
+                let locks = holder.locks.iter().filter(|l| l.number == number).count();
+                !rules::nothing_to_adopt(opens as usize + paged.unwrap_or(1), locks) && !host.adopted.contains(&(owner, number.0))
             }
-            Heard::Position { upto } => upto.0 > host.applied.get(&owner).copied().unwrap_or(0),
-            Heard::Synced { upto } => upto.0 > host.saved.get(&owner).copied().unwrap_or(0),
+            Heard::Position { upto } => !rules::told_is_so(upto.0, host.applied.get(&owner).copied().unwrap_or(0)),
+            Heard::Synced { upto } => !rules::told_is_so(upto.0, host.saved.get(&owner).copied().unwrap_or(0)),
             Heard::Renewed { .. } => !host.renewed.iter().any(|(of, _)| *of == owner),
-            Heard::Stale { number } => live(host.table.as_ref(), owner, number),
+            Heard::Stale { number } => host.table.as_ref().is_some_and(|t| !rules::stale_is_so(t, OwnerId(owner), number)),
             _ => false,
         };
         if wrong {
@@ -479,10 +477,6 @@ fn differ(a: &impl std::fmt::Debug, b: &impl std::fmt::Debug) -> (String, String
     let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
     let from = |s: &str| s.chars().skip(same.saturating_sub(80)).take(300).collect();
     (from(&a), from(&b))
-}
-
-fn live(table: Option<&Server>, owner: u128, number: GrantId) -> bool {
-    table.is_some_and(|t| t.grants.iter().any(|g| g.owner.0 == owner && g.number == number))
 }
 
 /// What the server's library tells.
