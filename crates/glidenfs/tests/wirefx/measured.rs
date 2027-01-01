@@ -17,7 +17,9 @@ const NOTDIR: u32 = 20;
 fn what_a_client_does_is_counted_by_volume() -> Res<()> {
     let _turn = Turn::real_lease();
     let folders = folders("measured", 2)?;
-    let mut server = Launched::start(&[&folders[0], &folders[1]])?;
+    let mut server = Launched::start(&[])?;
+    server.serve(&folders[0], "")?;
+    server.serve(&folders[1], "")?;
     let mut client = folders[0].client(b"measured", false)?;
     let open = client.open(BOTH, DENY_NONE, b"o", How::Create(b"f"))?;
     let mut write = Enc::default();
