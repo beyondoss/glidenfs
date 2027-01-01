@@ -10,6 +10,7 @@ mod client;
 mod history;
 mod kernel;
 mod mounted;
+mod replay;
 mod server;
 mod story;
 
@@ -68,6 +69,7 @@ fn end(told: Result<(), String>, fingerprint: u64) -> ! {
         eprintln!("sim: the world fell short: {why}");
         std::process::exit(9);
     }
+    replay::told();
     println!("{{\"fingerprint\":{}}}", fingerprint);
     // Not `exit`: threads of the story stay parked.
     // SAFETY: no pointers.

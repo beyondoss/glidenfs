@@ -384,7 +384,7 @@ impl Tree {
     }
 
     /// With no name left for `node` in `folder`, it is no parent of it.
-    fn orphan(&mut self, folder: NodeId, node: NodeId) -> Result<()> {
+    pub fn orphan(&mut self, folder: NodeId, node: NodeId) -> Result<()> {
         let named = |known: &Known| known.at.iter().any(|(f, _)| *f == folder);
         if self.nodes.get(&node).is_none_or(named) {
             return Ok(());
@@ -464,9 +464,10 @@ impl Tree {
         known.is_some_and(|k| k.names.by_name.values().any(|n| self.unanswered(*n)))
     }
 
-    /// Forget the names of `folder`, before they are all learnt again.
+    /// Forget the names of `folder`, before they are all learnt again. Returns
+    /// the nodes they named.
     #[allow(clippy::disallowed_macros, reason = "debug builds only")]
-    pub fn refill(&mut self, folder: NodeId) -> Result<()> {
+    pub fn refill(&mut self, folder: NodeId) -> Result<Vec<NodeId>> {
         // One forgotten here would be learnt again as a second node.
         debug_assert!(
             !self.has_unanswered(folder),
@@ -478,10 +479,11 @@ impl Tree {
         for (name, node) in &names {
             self.drop_name(folder, name, *node);
         }
-        for node in names.into_values() {
+        let named: Vec<NodeId> = names.into_values().collect();
+        for &node in &named {
             self.orphan(folder, node)?;
         }
-        Ok(())
+        Ok(named)
     }
 
     /// Every name of `folder` is here: it was listed, or made, under `grant`.

@@ -92,9 +92,14 @@ impl<S: Story> World<S> {
             }
         }
         let said = |what: &str| stderr.lines().find(|l| l.contains(what)).map(str::to_string);
+        // A lending step the model cannot take breaks a promise too.
+        let replayed = || {
+            let (rule, what) = stderr.lines().find_map(|l| l.strip_prefix("replay: "))?.split_once(": ")?;
+            Some(broke("lending", rule, what.chars().take(2000).collect()))
+        };
         let violation = match status {
             None => Some(broke("answered", "timeout", "no end after 90 s of real time".into())),
-            Some(s) if s.success() && fingerprint.is_some() => S::judge(&history).err(),
+            Some(s) if s.success() && fingerprint.is_some() => S::judge(&history).err().or_else(replayed),
             Some(s) => Some(if let Some(line) = said("panicked at ") {
                 let place = line.split("panicked at ").nth(1).unwrap_or_default().rsplit('/').next().unwrap_or_default();
                 broke("crash", place.rsplit_once(':').map_or(place, |p| p.0), line.clone())

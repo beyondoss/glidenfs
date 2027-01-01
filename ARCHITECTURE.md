@@ -2197,8 +2197,10 @@ the holder has recorded the lend under every grant over a name of the node
 not lent, others may have moved a file this mount has open out of it, and a
 program goes on using the open without looking the name up. So before a node
 is answered for under a grant it was not taken under, every folder from the
-lent one down to it is listed again (`Mount::vouch`); a node the listings no
-longer name goes to the server. Claimed by the old name, its change would be
+lent one down to it is listed again (`Mount::vouch`); a node the listings do
+not name goes to the server. That also goes for one whose folder is only in its
+record: a worker killed takes its names with it and leaves the records, so a
+successor's listing has no name to drop. Claimed by the old name, its change would be
 refused (`Reach::Refuse`) and end the log, and every open under the folder
 would answer EIO.
 
@@ -2285,9 +2287,15 @@ When the server knows no folder for a file it runs nothing and answers
 ([`host.rs`](crates/client/src/mount/own/host.rs)): by the names it knows and
 those later entries take, then by reading every folder it knows the file to be
 in. It does not ask for a listing of its own, which goes with a grant and with
-any node dropped from it. No answer from the server, or an answer of
-`Unplaced` again after it was found, waits and asks again. Only a file that is
-in none of those folders is given up: something removed it past the log. Its
+any node dropped from it. A file in none of them is asked for by its handle: one
+that still has a name is looked for in every folder, those lent to the holder
+first. After a restart of the machine only the log is left, which names the file
+by its handle and says no folder, and the holder knows no lent folder: it is
+found by that walk alone. No answer from the server, an answer of `Unplaced`
+again after it was found, or a walk that did not find it (it may have been moved
+past the walk) waits and looks again. Only a file with no name left is given up:
+something removed it past the log, or the log's own earlier changes did and
+nothing keeps it. Its
 change is sent as a change of nothing, so the rest of the log runs, and only
 that file is lost: its open files answer `EIO` at the next write, `fsync` or
 `close`, as after a lapsed lease. A write or `setattr` of a file that is gone is
