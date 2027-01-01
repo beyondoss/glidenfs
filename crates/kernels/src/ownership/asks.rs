@@ -2,12 +2,12 @@
 //! runs of its model call this; not asking only ever has less lent, so there is
 //! nothing here to prove.
 
-use super::NodeId;
+use super::{NodeId, OWN_COOL_MS};
 use alloc::collections::BTreeMap;
 use core::{ops::Sub, time::Duration};
 
 /// A folder is asked for at most once in this long.
-pub const ASKED: Duration = Duration::from_secs(5);
+pub const ASKED: Duration = Duration::from_millis(OWN_COOL_MS);
 
 /// What a holder remembers of asking, by the clock `T` of its shell.
 #[derive(Debug)]

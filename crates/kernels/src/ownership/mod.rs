@@ -107,6 +107,10 @@ pub type Node = Vec<NodeId>;
 pub const LEASE: Millis = Millis(90_000);
 /// How long a node stays ungranted after someone else had to wait for it.
 pub const COOL_MS: u64 = 30_000;
+/// The same where its own holder's request had to wait for it: as long as that
+/// holder asks for nothing after it gave a grant back for a call of its own
+/// ([`asks`]), so that waiting costs it no lending.
+pub const OWN_COOL_MS: u64 = 5_000;
 /// How long after the last name lent a grant may go: twice the longest a name
 /// is lent, since the guest kernel starts the time when the program's task
 /// takes the reply.

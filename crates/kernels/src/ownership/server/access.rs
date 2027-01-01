@@ -26,16 +26,26 @@ use super::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::ownership::NodeId;
-use crate::ownership::{COOL_MS, GrantId, Millis, Node, OwnerId, is_covered};
+use crate::ownership::{COOL_MS, GrantId, Millis, Node, OWN_COOL_MS, OwnerId, is_covered};
 
 verus! {
 
+/// How long what a take back contends stays so: `own`, for a request of the
+/// grant's own holder, where no two are after one folder.
+pub open spec fn cool_ms(own: bool) -> u64 {
+    if own {
+        OWN_COOL_MS
+    } else {
+        COOL_MS
+    }
+}
+
 /// When what a take back at `now` contends has cooled.
-pub open spec fn cooled_until(now: Millis) -> int {
-    if now.0 + COOL_MS > u64::MAX {
+pub open spec fn cooled_until(now: Millis, own: bool) -> int {
+    if now.0 + cool_ms(own) > u64::MAX {
         u64::MAX as int
     } else {
-        now.0 + COOL_MS
+        now.0 + cool_ms(own)
     }
 }
 
@@ -234,7 +244,7 @@ fn wait_for(s: Server, who: OwnerId, touched: &Vec<Node>, moves: bool, now: Mill
 }
 
 /// Take back the grant at `i`: what is contended is what was touched.
-fn recall(s: Server, i: usize, touched: &Vec<Node>, moves: bool, now: Millis) -> (result: Server)
+fn recall(s: Server, i: usize, who: OwnerId, touched: &Vec<Node>, moves: bool, now: Millis) -> (result: Server)
     requires
         inv(s),
         i < s.grants@.len(),
@@ -242,7 +252,7 @@ fn recall(s: Server, i: usize, touched: &Vec<Node>, moves: bool, now: Millis) ->
         inv(result),
         result == (Server { recalled: result.recalled, cooled: result.cooled, ..s }),
         forall|node: Seq<NodeId>, at: Millis|
-            contended(s.cooled@, node, at) || (at.0 < cooled_until(now) && taken(
+            contended(s.cooled@, node, at) || (at.0 < cooled_until(now, s.grants@[i as int].owner == who) && taken(
                 touched@,
                 moves,
                 node,
@@ -253,13 +263,14 @@ fn recall(s: Server, i: usize, touched: &Vec<Node>, moves: bool, now: Millis) ->
 {
     let ghost start = s;
     let mut s = s;
-    let until = Millis(now.0.saturating_add(COOL_MS));
+    let own = s.grants[i].owner.0 == who.0;
+    let until = Millis(now.0.saturating_add(if own { OWN_COOL_MS } else { COOL_MS }));
     s.recalled = recall_one(&s.grants, s.recalled, i);
     let mut t: usize = 0;
     while t < touched.len()
         invariant
             t <= touched.len(),
-            until.0 == cooled_until(now),
+            until.0 == cooled_until(now, start.grants@[i as int].owner == who),
             inv(s),
             s == (Server { recalled: s.recalled, cooled: s.cooled, ..start }),
             s.cooled@.len() <= start.cooled@.len() + t,
@@ -516,7 +527,7 @@ pub(super) fn access(
             assert forall|o: OwnerId| running(start.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
                 assert(running(here.logs@, o));
             }
-            let s = recall(s, i, &touched, moves, now);
+            let s = recall(s, i, who, &touched, moves, now);
             let number = s.grants[i].number;
             assert(super::numbers(s.grants@, number));
             let s = waited(s, number, now);

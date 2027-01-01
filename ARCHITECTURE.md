@@ -2503,7 +2503,8 @@ such a request never goes by the copy. A holder gives back its grants over both
 ends before it sends one, so its own is found there only when it was given
 meanwhile, or when its RELEASE has not arrived yet (it goes on another
 connection). The request is then told to wait, the grant is recalled and the
-folder is not lent for `COOL_MS`. A file a holder makes is nobody else's yet,
+folder is not lent for `OWN_COOL_MS`, as long as the holder asks for nothing
+after such a call anyway. A file a holder makes is nobody else's yet,
 and a change in its log does not leave the grant.
 
 **A file with no known folder** has several names (hard links: a pnpm store,
