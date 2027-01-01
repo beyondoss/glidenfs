@@ -73,7 +73,6 @@ impl Tree {
             parents: [folder, NodeId(0)],
             base: attr,
             laid: Position(0),
-            lookups: 0,
             listings: 0,
             listed_under: 0,
             loss: Loss::None,

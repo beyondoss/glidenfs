@@ -4,8 +4,11 @@
 //! platform says what it did, through [`Platform`], which the process holding
 //! the mount keeps and every worker of it hears.
 //!
-//! This module is `unsafe` for its two shared mappings of one page each.
-#![allow(unsafe_code, reason = "two shared mappings, of one page each")]
+//! This module is `unsafe` for its shared mappings.
+#![allow(
+    unsafe_code,
+    reason = "shared mappings of memory another process writes or keeps"
+)]
 use crate::{
     pool::{End, Lane},
     sync::lock,
@@ -46,8 +49,11 @@ pub enum Snapshots {
     Told(PathBuf),
 }
 
-/// One page, mapped.
-struct Map(NonNull<c_void>);
+/// Part of a file, mapped.
+struct Map {
+    base: NonNull<c_void>,
+    len: usize,
+}
 
 // SAFETY: the mapping is only ever read and written through atomics, and lives
 // until the value is dropped.
@@ -56,13 +62,13 @@ unsafe impl Send for Map {}
 unsafe impl Sync for Map {}
 
 impl Map {
-    fn new(file: &File, at: u64, access: ProtFlags) -> io::Result<Self> {
+    fn new(file: &File, at: u64, len: usize, access: ProtFlags) -> io::Result<Self> {
         // SAFETY: a new mapping at an address the kernel picks; nothing else
         // in this process refers to it.
         let base = unsafe {
             mmap(
                 std::ptr::null_mut(),
-                PAGE,
+                len,
                 access,
                 MapFlags::SHARED,
                 file.as_fd(),
@@ -70,23 +76,58 @@ impl Map {
             )
         }?;
         NonNull::new(base)
-            .map(Self)
+            .map(|base| Self { base, len })
             .ok_or_else(|| io::Error::other("a mapping at no address"))
     }
 
     /// The word `at` bytes in: a multiple of four below [`PAGE`].
     fn word(&self, at: usize) -> &AtomicU32 {
         // SAFETY: inside the mapping and aligned, by the callers' constants.
-        unsafe { &*self.0.as_ptr().cast::<u8>().add(at).cast::<AtomicU32>() }
+        unsafe { &*self.base.as_ptr().cast::<u8>().add(at).cast::<AtomicU32>() }
+    }
+
+    /// The 8-byte word `at` bytes in, if it is aligned and inside.
+    fn quad(&self, at: usize) -> Option<&AtomicU64> {
+        let inside = at.checked_add(8).is_some_and(|end| end <= self.len);
+        // SAFETY: inside the mapping and aligned, as just looked at; the
+        // mapping starts on a page and lives as long as `self`.
+        (inside && at.is_multiple_of(8))
+            .then(|| unsafe { &*self.base.as_ptr().cast::<u8>().add(at).cast::<AtomicU64>() })
     }
 }
 
 impl Drop for Map {
     fn drop(&mut self) {
         // SAFETY: mapped by `new` with this length, and borrowed by nobody.
-        if let Err(e) = unsafe { munmap(self.0.as_ptr(), PAGE) } {
-            crate::log(format_args!("a page could not be unmapped: {e}"));
+        if let Err(e) = unsafe { munmap(self.base.as_ptr(), self.len) } {
+            crate::log(format_args!("memory could not be unmapped: {e}"));
         }
+    }
+}
+
+/// Words of a memory file, mapped: a store is whole, costs no system call, and
+/// is in the file for whoever maps it after this process has died.
+pub(crate) struct Words {
+    map: Map,
+    /// Where in the file the mapping starts.
+    from: u64,
+}
+
+impl Words {
+    /// Those of the `len` bytes at `at` of `file`.
+    pub(crate) fn map(file: &File, at: u64, len: u64) -> io::Result<Self> {
+        // A multiple of the largest page of any machine.
+        let from = at & !0xffff;
+        let len = usize::try_from(at - from + len).map_err(io::Error::other)?;
+        let map = Map::new(file, from, len, ProtFlags::READ | ProtFlags::WRITE)?;
+        Ok(Self { map, from })
+    }
+
+    /// The word at `at` of the file.
+    pub(crate) fn at(&self, at: u64) -> io::Result<&AtomicU64> {
+        at.checked_sub(self.from)
+            .and_then(|at| self.map.quad(usize::try_from(at).ok()?))
+            .ok_or_else(|| io::Error::other("a word that is not mapped"))
     }
 }
 
@@ -117,20 +158,14 @@ impl VmClock {
                 "not a VMClock page with a generation counter",
             ));
         }
-        Map::new(&file, 0, ProtFlags::READ).map(Self)
+        Map::new(&file, 0, PAGE, ProtFlags::READ).map(Self)
     }
 
     fn generation(&self) -> u64 {
-        // SAFETY: inside the mapping and aligned. The page is read-only, where
-        // a relaxed load of a word is allowed.
-        let counter = unsafe {
-            &*self
-                .0
-                .0
-                .as_ptr()
-                .cast::<u8>()
-                .add(GEN_COUNTER)
-                .cast::<AtomicU64>()
+        // Inside the page by its constants. It is read-only, where a relaxed
+        // load of a word is allowed.
+        let Some(counter) = self.0.quad(GEN_COUNTER) else {
+            return 0;
         };
         let value = u64::from_le(counter.load(Ordering::Relaxed));
         fence(Ordering::Acquire);
@@ -221,7 +256,7 @@ fn wake(word: &AtomicU32) {
 impl Platform {
     /// The page at `at` of the memory file.
     pub(crate) fn open(memory: &File, at: u64) -> io::Result<Self> {
-        let page = Map::new(memory, at, ProtFlags::READ | ProtFlags::WRITE)?;
+        let page = Map::new(memory, at, PAGE, ProtFlags::READ | ProtFlags::WRITE)?;
         Ok(Self {
             page: Arc::new(page),
             one: Arc::default(),

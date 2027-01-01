@@ -24,8 +24,6 @@ pub(super) struct NodeRecord {
     pub(super) base: Attr,
     /// That entry.
     pub(super) laid: Position,
-    /// How often the kernel was told of it. May only be too high.
-    pub(super) lookups: u64,
     /// Open directory handles that were answered with a listing the kernel
     /// keeps. May only be too high.
     pub(super) listings: u32,
@@ -59,7 +57,6 @@ impl<'a> Xdr<'a> for NodeRecord {
         out.quad(second.0);
         self.base.encode(out)?;
         out.quad(self.laid.0);
-        out.quad(self.lookups);
         out.word(self.listings);
         out.quad(self.listed_under);
         match self.loss {
@@ -83,7 +80,6 @@ impl<'a> Xdr<'a> for NodeRecord {
             parents,
             base: Attr::decode(x)?,
             laid: Position(x.quad()?),
-            lookups: x.quad()?,
             listings: x.word()?,
             listed_under: x.quad()?,
             loss: match x.word()? {

@@ -16,7 +16,7 @@ pub use served::native;
 
 use crate::{
     cache,
-    kept::{Kept, Records, Slot},
+    kept::{Counts, Kept, Records, Slot},
 };
 use effect::Role;
 use glidenfs_kernels::ownership::parents::{may_claim, vouched};
@@ -132,6 +132,9 @@ struct Names {
 struct Known {
     slot: Slot,
     record: NodeRecord,
+    /// How often the kernel was told of it, as [`Tree::counts`] keeps it. May
+    /// only be too high.
+    lookups: u64,
     /// The record's attributes with the ring over them.
     now: Attr,
     /// The opens of it, by their ids: saying one twice changes nothing, so a
@@ -157,6 +160,8 @@ struct Known {
 /// The nodes of one mount.
 pub struct Tree {
     records: Records<NodeRecord>,
+    /// By record: the lookup counts, kept apart from the records.
+    counts: Counts,
     nodes: HashMap<NodeId, Known>,
     by_handle: HashMap<Handle, NodeId>,
     next: u64,
@@ -215,6 +220,7 @@ impl Tree {
         let (records, live) = file.nodes::<NodeRecord>()?;
         let mut tree = Self {
             records,
+            counts: file.counts(),
             nodes: HashMap::new(),
             by_handle: HashMap::new(),
             next: ROOT.0 + 1,
@@ -225,23 +231,26 @@ impl Tree {
             if record.id.0 < MADE {
                 tree.next = tree.next.max(record.id.0 + 1);
             }
+            let lookups = tree.counts.get(slot)?;
             // Forgotten under an earlier worker: kept, as it kept them.
-            if record.lookups == 0 && record.handle.is_some() && record.id != ROOT {
+            if lookups == 0 && record.handle.is_some() && record.id != ROOT {
                 tree.kept.insert(record.id);
             }
-            tree.hold(slot, record);
+            tree.hold(slot, record, lookups);
             tree.known(record.id)?.told = true;
         }
         Ok(tree)
     }
 
-    fn hold(&mut self, slot: Slot, record: NodeRecord) {
+    fn hold(&mut self, slot: Slot, record: NodeRecord, lookups: u64) {
         if let Some(handle) = record.handle {
             self.by_handle.insert(handle, record.id);
         }
         let known = Known {
             slot,
             record,
+            // The kernel knows the root from the mount on.
+            lookups: lookups.max(u64::from(record.id == ROOT)),
             now: record.base,
             opens: BTreeSet::new(),
             names: Names::default(),
@@ -265,7 +274,9 @@ impl Tree {
                 self.records.insert(&record)?.ok_or(Error::Full)?
             }
         };
-        self.hold(slot, record);
+        // A record is freed only with its count at 0, and a count left higher
+        // is allowed: nothing to store.
+        self.hold(slot, record, 0);
         Ok(())
     }
 
@@ -294,7 +305,6 @@ impl Tree {
             parents: [NodeId(0); 2],
             base: attr,
             laid: Position(0),
-            lookups: 1,
             listings: 0,
             listed_under: 0,
             loss: Loss::None,
@@ -741,7 +751,7 @@ impl Tree {
             size: a.size,
             mtime: a.modified,
         };
-        let before = (known.record.lookups > 0).then(|| told(&known.record.base));
+        let before = (known.lookups > 0).then(|| told(&known.record.base));
         let ours = known.record.base.fileid;
         // A folder's number is the server's at once: a grant is found by it.
         let held_open = server.fileid != ours
@@ -900,15 +910,19 @@ impl Tree {
     /// Record that the kernel is being told of `node`, before the reply.
     pub fn looked_up(&mut self, node: NodeId) -> Result<()> {
         self.kept.remove(&node);
-        self.known(node)?.told = true;
-        self.record(node, |record| record.lookups += 1)
+        let known = self.nodes.get_mut(&node).ok_or(Error::Unknown)?;
+        known.told = true;
+        known.lookups = known.lookups.saturating_add(1);
+        self.counts.set(known.slot, known.lookups)?;
+        Ok(())
     }
 
     /// FORGET: the kernel drops `count` of what it was told.
     pub fn forget(&mut self, node: NodeId, count: u64) -> Result<()> {
-        self.record(node, |record| {
-            record.lookups = record.lookups.saturating_sub(count);
-        })
+        let known = self.nodes.get_mut(&node).ok_or(Error::Unknown)?;
+        known.lookups = known.lookups.saturating_sub(count);
+        self.counts.set(known.slot, known.lookups)?;
+        Ok(())
     }
 
     /// FORGET left `node` unused: keep it, so that a file handle of it opens,
@@ -948,7 +962,7 @@ impl Tree {
     /// last.
     fn unused(&self, node: NodeId, known: &Known) -> bool {
         node != ROOT
-            && known.record.lookups == 0
+            && known.lookups == 0
             && known.opens.is_empty()
             && known.record.loss != Loss::Unseen
             && known.record.handle.is_some()
@@ -1198,7 +1212,6 @@ impl Tree {
                     parents: [folder, NodeId(0)],
                     base,
                     laid: Position(0),
-                    lookups: 0,
                     listings: 0,
                     listed_under: 0,
                     loss: Loss::None,

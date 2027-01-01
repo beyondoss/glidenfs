@@ -2808,6 +2808,21 @@ version made is refused, loudly. Under systemd: `Restart=on-failure`,
 init that offers the same two words will do. The client says
 `READY=1` once it hears commands (`Type=notify`).
 
+**How often the kernel was told of a node** must never be too low in a
+successor, or it drops a node the kernel still names. The count is raised before
+the reply is written and lowered by FORGET, so a process that dies in between
+leaves it too high. It changes at every LOOKUP, so it is not in the node's
+record but one 8-byte word beside the node table
+([`Counts`](crates/client/src/kept/mod.rs)), which the process maps: raising it
+is a store in memory the service manager keeps, with no system call. A node
+takes 400 bytes of the memory file, its record and its count.
+
+The count came with version 6 of the records' layout, and nothing of another
+version is read. A process does not serve a mount another version laid out,
+whether by a take-over or a restart: it logs why, and the mount is to be
+unmounted and mounted anew. Stop the old process first (below), which sends
+what its logs hold.
+
 **Control socket** ([`control.rs`](crates/client/src/control.rs)):
 `glidenfs-client serve SOCKET` is told its mounts over it, one
 `SOCK_SEQPACKET` message a command and one an answer, as the server's is
@@ -3150,7 +3165,7 @@ them for the programs of one machine; here the mount does
   dropped, and only those with an id of the server's object are asked for
   again. A kept node with a ten-byte name holds 1,190 bytes of the guest's heap
   with 8,192 kept (756 with 7,168, before the hash tables double) and a
-  408-byte record of the memory file: 13 MB at the limit. Counted by
+  392-byte record and an 8-byte count of the memory file: 13 MB at the limit. Counted by
   allocating the tree's own field types (Rust, x86-64), not in a running mount.
 - **A lent file's ctime is not the one others see.** The holder stamps a change
   with its own clock; the server gives its file the change's mtime, but no

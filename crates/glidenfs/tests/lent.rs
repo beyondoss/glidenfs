@@ -57,7 +57,10 @@ mod waiting;
 mod manager;
 use glidenfs_client::{fuse, mount, mounts, nfs::Route, service::Store};
 use glidenfs_wire::owner::{PROGRAM, procedure};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::{
+    fs::{Mode, OFlags},
+    process::{Pid, Signal, kill_process},
+};
 use server::{IDS, Server};
 use std::{
     collections::BTreeSet,
@@ -65,7 +68,7 @@ use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, OwnedFd},
         unix::fs::{DirEntryExt, MetadataExt},
     },
     path::{Path, PathBuf},
@@ -87,6 +90,8 @@ const PID: &str = "GNFS_LENT_SERVER_PID";
 const LENDS: Duration = Duration::from_secs(150);
 /// The longest anything here may take.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// More than the names a mount keeps after FORGET (`tree::KEPT_MOST`).
+const CROWD: u32 = 12_000;
 
 fn check(what: impl FnOnce() -> String, held: bool) -> io::Result<()> {
     held.then_some(()).ok_or_else(|| io::Error::other(what()))
@@ -291,6 +296,15 @@ fn numbered(holder: &Path, other: &Path) -> io::Result<()> {
 /// The worker of `mount` dies with changes the server has not heard of.
 fn killed(dir: &Path, folder: &Path, export: &Path) -> io::Result<()> {
     borrow(folder)?;
+    // A program holds a file through the deaths below, told of it by the worker
+    // that dies and by no later one: it is beside the folder, where nothing
+    // looks again.
+    let beside = folder.with_file_name("held-over");
+    fs::create_dir(&beside)?;
+    let path = beside.join("held");
+    fs::write(&path, b"held")?;
+    let held = rustix::fs::open(&path, OFlags::PATH, Mode::empty())?;
+    File::open(&beside)?.sync_all()?;
     let (made, pid) = (folder.to_path_buf(), dir.join("pid-a"));
     let alone = without_server(move || {
         for i in 0..20 {
@@ -325,7 +339,7 @@ fn killed(dir: &Path, folder: &Path, export: &Path) -> io::Result<()> {
             Err(e) => return Err(e),
         };
         if there.as_ref() == Some(&contents(folder)?) {
-            return Ok(());
+            break;
         }
         check(
             || format!("the server never had {seen:?}, only {there:?}"),
@@ -333,6 +347,29 @@ fn killed(dir: &Path, folder: &Path, export: &Path) -> io::Result<()> {
         )?;
         thread::sleep(Duration::from_millis(100));
     }
+    still_held(folder, &held)?;
+    fs::remove_dir_all(&beside)
+}
+
+/// More names forgotten than a mount keeps, so that it drops every node nothing
+/// uses. Not `held`: the dead worker counted it before it answered.
+fn still_held(folder: &Path, held: &OwnedFd) -> io::Result<()> {
+    let crowd = folder.join("crowd");
+    fs::create_dir(&crowd)?;
+    for i in 0..CROWD {
+        File::create(crowd.join(format!("{i}")))?;
+    }
+    File::open(&crowd)?.sync_all()?;
+    // The log leaves the ring, and with it what keeps a node in use.
+    thread::sleep(Duration::from_secs(3));
+    caches_dropped()?;
+    let size = rustix::fs::fstat(held).map(|stat| stat.st_size);
+    println!("LENT a file held over a killed worker: {size:?}");
+    check(
+        || format!("a node the kernel holds was dropped: {size:?}"),
+        size == Ok(4),
+    )?;
+    fs::remove_dir_all(&crowd)
 }
 
 /// Listings in one mount while the other keeps changing the folder.

@@ -9,7 +9,7 @@ use crate::{
     log,
     nfs::{self, Client, Route},
     owner::Owner,
-    platform::{Counter, Platform, Snapshots, VmClock},
+    platform::{Counter, Platform, Snapshots, VmClock, Words},
     pool::{self, End, Lane, Pool},
     ring::{self, Ring},
     tree::Tree,
@@ -23,7 +23,7 @@ use std::{
     io,
     os::{fd::BorrowedFd, unix::fs::FileExt},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, OnceLock, Weak, atomic::Ordering},
     time::Duration,
 };
 
@@ -66,6 +66,8 @@ pub const FUSE: fuse::Config = fuse::Config {
 struct Reserved {
     file: File,
     base: u64,
+    /// The node counts, mapped.
+    counts: Words,
 }
 
 impl Medium for Reserved {
@@ -76,11 +78,24 @@ impl Medium for Reserved {
     fn write_at(&self, from: &[u8], at: u64) -> io::Result<()> {
         self.file.write_all_at(from, self.base.saturating_add(at))
     }
+
+    fn word(&self, at: u64) -> io::Result<u64> {
+        let word = self.counts.at(self.base.saturating_add(at))?;
+        Ok(u64::from_le(word.load(Ordering::Acquire)))
+    }
+
+    fn set_word(&self, at: u64, value: u64) -> io::Result<()> {
+        let word = self.counts.at(self.base.saturating_add(at))?;
+        word.store(value.to_le(), Ordering::Release);
+        Ok(())
+    }
 }
 
 fn medium(device: &Device) -> io::Result<Arc<dyn Medium>> {
     let (file, base) = device.reserved(FUSE)?;
-    Ok(Arc::new(Reserved { file, base }))
+    let (at, len) = Kept::counted(GEOMETRY);
+    let counts = Words::map(&file, base.saturating_add(at), len)?;
+    Ok(Arc::new(Reserved { file, base, counts }))
 }
 
 /// Mount at `target` and lay out what outlives a process.
