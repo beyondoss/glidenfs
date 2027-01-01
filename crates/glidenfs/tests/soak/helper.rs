@@ -9,7 +9,7 @@ use std::{
 };
 
 const SCRIPT: &str = r#"
-import hashlib, mmap, sqlite3, sys
+import hashlib, mmap, os, sqlite3, sys, time
 db = None
 def payload(w, seq):
     return hashlib.sha256(b"%d:%d" % (w, seq)).hexdigest() * 8
@@ -43,6 +43,24 @@ def run(cmd, a):
             db.execute("insert into t values (?, ?, ?)", (w, n, payload(w, n)))
         db.execute("delete from t where w = ? and seq <= ?", (w, seq - 300))
         db.execute("commit")
+    elif cmd == "big":
+        # Many rows through a cache of a few pages: pages reach the database
+        # long before the commit. `holds` says this connection has the write
+        # lock, and how the database was when it took it.
+        w, seq, n, path, holds = int(a[0]), int(a[1]), int(a[2]), a[3], a[4]
+        db.execute("pragma cache_size=4")
+        db.execute("begin immediate")
+        began, st = time.monotonic(), os.stat(path)
+        with open(holds + ".new", "w") as f:
+            f.write("%d %d" % (st.st_size, st.st_mtime_ns))
+        os.rename(holds + ".new", holds)
+        for k in range(seq, seq + n):
+            db.execute("insert into t values (?, ?, ?)", (w, k, payload(w, k)))
+        db.execute("delete from t where w = ? and seq <= ?", (w, seq - 300))
+        db.execute("commit")
+        os.remove(holds)
+        db.execute("pragma cache_size=-2000")
+        return str(int((time.monotonic() - began) * 1000))
     elif cmd == "check":
         db.execute("begin")
         top = rows(int(a[0]))
@@ -92,22 +110,47 @@ impl Helper {
 
     /// The answer, or the error: with its number when the system gave one.
     pub(crate) fn ask(&mut self, line: &str) -> io::Result<String> {
-        writeln!(self.to, "{line}")?;
+        self.send(line)?;
+        match self.reply()? {
+            Some(said) => said,
+            None => {
+                let ended = self.child.wait()?;
+                Err(fail(format!("python ended at {line:?}: {ended}")))
+            }
+        }
+    }
+
+    pub(crate) fn send(&mut self, line: &str) -> io::Result<()> {
+        writeln!(self.to, "{line}")
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// SIGKILL, and wait until it is gone.
+    pub(crate) fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()?;
+        self.child.wait().map(drop)
+    }
+
+    /// The next line it said: `None`, it ended without saying one.
+    pub(crate) fn reply(&mut self) -> io::Result<Option<io::Result<String>>> {
         let mut said = String::new();
-        if self.from.read_line(&mut said)? == 0 {
-            let ended = self.child.wait()?;
-            return Err(fail(format!("python ended at {line:?}: {ended}")));
+        // A line cut short by a kill says nothing.
+        if self.from.read_line(&mut said)? == 0 || !said.ends_with('\n') {
+            return Ok(None);
         }
         let said = said.trim_end();
         let (how, rest) = said.split_once(' ').unwrap_or((said, ""));
-        match how {
+        Ok(Some(match how {
             "ok" => Ok(rest.to_owned()),
             "os" => {
                 let errno = rest.split(' ').next().and_then(|n| n.parse().ok());
                 Err(errno.map_or_else(|| fail(rest), io::Error::from_raw_os_error))
             }
             _ => Err(fail(rest)),
-        }
+        }))
     }
 
     pub(crate) fn map_write(&mut self, path: &Path, offset: usize, bytes: &[u8]) -> io::Result<()> {

@@ -4,10 +4,12 @@ use crate::{
     common::{BUSY, Program, Trouble, at, check, close, fail, now_ms, sleep_ms},
     helper::Helper,
 };
+use rustix::process::{Pid, Signal, kill_process};
 use std::{
     fs::{self, File},
-    io::{self, Write},
-    path::PathBuf,
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -16,7 +18,42 @@ pub(crate) const SQLITE_KINDS: &[&str] = &[
     "sqlite_check",
     "sqlite_integrity",
     "~sqlite_busy",
+    // A large transaction that committed.
+    "sqlite_big_commit",
+    // A writer killed in one; the journal it left was hot; it had also written
+    // to the database before its commit.
+    "sqlite_writer_killed",
+    "sqlite_hot_journal",
+    "sqlite_spilled_before_commit",
+    // The hot journal was gone before the killed writer's mount looked again.
+    "~sqlite_rolled_back_by_another",
 ];
+
+/// Rows of a large transaction.
+const BIG: u64 = 200;
+
+/// What a journal starts with once SQLite has synced it, which it does before
+/// it writes the first page to the database.
+const JOURNAL: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+/// Whether the journal beside `db` is one a reader must roll back, if its
+/// writer is gone.
+pub(crate) fn hot_journal(db: &Path) -> bool {
+    let mut path = db.as_os_str().to_owned();
+    path.push("-journal");
+    let mut first = [0; 8];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut first))
+        .is_ok()
+        && first == JOURNAL
+}
+
+/// A file's size and time of change, as a `holds` file writes them.
+fn written(path: &Path) -> Option<String> {
+    let of = fs::metadata(path).ok()?;
+    let ns = i128::from(of.mtime()) * 1_000_000_000 + i128::from(of.mtime_nsec());
+    Some(format!("{} {ns}", of.len()))
+}
 
 struct Sqlite {
     program: Program,
@@ -25,8 +62,12 @@ struct Sqlite {
     open: bool,
     /// The last row whose commit was confirmed.
     top: u64,
-    /// The first row of a transaction whose outcome is not known.
-    unsure: Option<u64>,
+    /// The first row and the rows of a transaction whose outcome is not known.
+    unsure: Option<(u64, u64)>,
+    /// How long the last large transaction held the write lock, in ms.
+    big_ms: u64,
+    /// A writer was killed: look at everything next.
+    killed: bool,
 }
 
 impl Sqlite {
@@ -40,35 +81,42 @@ impl Sqlite {
         match done {
             Ok(said) => Ok(Some(said)),
             Err(e) => {
-                let said = e.to_string();
-                self.program.log.line(&format!("{what}: {said}"))?;
-                let windows = &self.program.windows;
-                let busy = said.starts_with("OperationalError")
-                    && (said.contains("locked") || said.contains("busy"));
-                let server = said.starts_with("OperationalError")
-                    && (said.contains("disk I/O") || said.contains("unable to open"))
-                    && windows.during(Trouble::ServerDeath, from);
-                let full = said.starts_with("OperationalError")
-                    && (said.contains("full") || said.contains("disk I/O"))
-                    && windows.during(Trouble::Full, from);
-                check(busy || server || full, || {
-                    format!("ERROR a program may not see: {what}: {said}")
-                })?;
-                self.program.count(if busy {
-                    "~sqlite_busy"
-                } else {
-                    "errors_a_fault_allows"
-                })?;
-                self.open = false;
-                self.helper.ask("close").map(drop).or_else(|_| {
-                    // A connection that cannot be closed goes with its process.
-                    self.helper = Helper::new(&self.program.run, self.program.id)?;
-                    Ok::<_, io::Error>(())
-                })?;
-                sleep_ms(500);
+                self.failed(&what, from, &e)?;
                 Ok(None)
             }
         }
+    }
+
+    /// A request failed: as a fault allows, or busy, and the connection is
+    /// closed.
+    fn failed(&mut self, what: &str, from: u64, e: &io::Error) -> io::Result<()> {
+        let said = e.to_string();
+        self.program.log.line(&format!("{what}: {said}"))?;
+        let windows = &self.program.windows;
+        let busy = said.starts_with("OperationalError")
+            && (said.contains("locked") || said.contains("busy"));
+        let server = said.starts_with("OperationalError")
+            && (said.contains("disk I/O") || said.contains("unable to open"))
+            && windows.during(Trouble::ServerDeath, from);
+        let full = said.starts_with("OperationalError")
+            && (said.contains("full") || said.contains("disk I/O"))
+            && windows.during(Trouble::Full, from);
+        check(busy || server || full, || {
+            format!("ERROR a program may not see: {what}: {said}")
+        })?;
+        self.program.count(if busy {
+            "~sqlite_busy"
+        } else {
+            "errors_a_fault_allows"
+        })?;
+        self.open = false;
+        self.helper.ask("close").map(drop).or_else(|_| {
+            // A connection that cannot be closed goes with its process.
+            self.helper = Helper::new(&self.program.run, self.program.id)?;
+            Ok::<_, io::Error>(())
+        })?;
+        sleep_ms(500);
+        Ok(())
     }
 
     fn check(&mut self) -> io::Result<bool> {
@@ -78,7 +126,7 @@ impl Sqlite {
         };
         let seen: u64 = said.parse().map_err(io::Error::other)?;
         // A transaction of unknown outcome is there whole or not at all.
-        let applied = self.unsure.map(|first| first + 2);
+        let applied = self.unsure.map(|(first, rows)| first + rows - 1);
         check(seen == self.top || Some(seen) == applied, || {
             format!(
                 "LOST or half a transaction: writer {id} has rows to {seen}, confirmed to {}, unsure {applied:?}",
@@ -91,9 +139,117 @@ impl Sqlite {
         Ok(true)
     }
 
+    fn database(&self) -> PathBuf {
+        self.program.run.mount(self.mount).join("shared/db/s.db")
+    }
+
+    /// A large transaction; two in three are killed at some moment of it.
+    fn big(&mut self) -> io::Result<()> {
+        let (id, first) = (self.program.id, self.top + 1);
+        let holds = self.program.run.ctl(&format!("holds.{id}"));
+        let path = self.database();
+        let line = format!(
+            "big {id} {first} {BIG} {} {}",
+            path.display(),
+            holds.display()
+        );
+        self.unsure = Some((first, BIG));
+        if self.program.rng.one_in(3) {
+            if let Some(said) = self.ask(&line)? {
+                self.big_ms = said.parse().map_err(io::Error::other)?;
+                self.committed(first, BIG, "sqlite_big_commit")?;
+            }
+        } else {
+            self.killed_in(&line, &path, &holds)?;
+        }
+        match fs::remove_file(&holds) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn committed(&mut self, first: u64, rows: u64, kind: &'static str) -> io::Result<()> {
+        self.top = first + rows - 1;
+        self.unsure = None;
+        self.program.count(kind)
+    }
+
+    /// Send `line`, SIGKILL the writer some time after it has the write lock,
+    /// and say what it left. Stopped first, so that what is looked at is what
+    /// it died with.
+    fn killed_in(&mut self, line: &str, path: &Path, holds: &Path) -> io::Result<()> {
+        let from = now_ms();
+        // Any moment from the lock on; or, one time in two, one after pages
+        // have reached the database, which is the smaller part of the time.
+        let late = self.program.rng.one_in(2);
+        let after = self
+            .program
+            .rng
+            .below(self.big_ms / if late { 2 } else { 1 } + 2);
+        let of = if late { "its hot journal" } else { "its lock" };
+        let what = format!("m{} sqlite kill {after} ms after {of}: {line}", self.mount);
+        let helper = &mut self.helper;
+        let (hot, spilled, said) = self.program.step(&what, || {
+            helper.send(line)?;
+            while !holds.exists() && now_ms() < from + 5000 {
+                sleep_ms(1);
+            }
+            while late && holds.exists() && !hot_journal(path) && now_ms() < from + 10_000 {
+                sleep_ms(1);
+            }
+            sleep_ms(after);
+            let pid = helper.pid();
+            let raw = i32::try_from(pid).map_err(io::Error::other)?;
+            let raw = Pid::from_raw(raw).ok_or_else(|| fail("no writer to stop"))?;
+            kill_process(raw, Signal::STOP)?;
+            // A call it is in returns first.
+            while !matches!(
+                fs::read_to_string(format!("/proc/{pid}/stat"))?
+                    .rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.chars().next()),
+                Some('T' | 'Z')
+            ) {
+                sleep_ms(1);
+            }
+            let began = fs::read_to_string(holds).ok();
+            let hot = began.is_some() && hot_journal(path);
+            let spilled = hot && written(path).is_some_and(|now| Some(now) != began);
+            helper.kill()?;
+            Ok((hot, spilled, helper.reply()?))
+        })?;
+        self.program.log.line(&format!(
+            "{what}: hot journal {hot}, spilled {spilled}, answered {}",
+            said.is_some()
+        ))?;
+        self.helper = Helper::new(&self.program.run, self.program.id)?;
+        self.open = false;
+        self.killed = true;
+        let (first, rows) = self.unsure.ok_or_else(|| fail("nothing unsure"))?;
+        match said {
+            // It answered before it was stopped: the commit is confirmed.
+            Some(Ok(_)) => self.committed(first, rows, "sqlite_big_commit")?,
+            Some(Err(e)) => self.failed(&what, from, &e)?,
+            None => {}
+        }
+        self.program.count("sqlite_writer_killed")?;
+        if hot {
+            self.program.count("sqlite_hot_journal")?;
+        }
+        if spilled {
+            self.program.count("sqlite_spilled_before_commit")?;
+        }
+        // The others find what it left.
+        sleep_ms(200 + self.program.rng.below(1800));
+        let served = self.program.run.served().join("shared/db/s.db");
+        if hot && !hot_journal(&served) {
+            self.program.count("~sqlite_rolled_back_by_another")?;
+        }
+        Ok(())
+    }
+
     fn once(&mut self) -> io::Result<()> {
         if !self.open {
-            let path = self.program.run.mount(self.mount).join("shared/db/s.db");
+            let path = self.database();
             if self.ask(&format!("open {}", path.display()))?.is_none() {
                 return Ok(());
             }
@@ -102,19 +258,21 @@ impl Sqlite {
         if (self.unsure.is_some() || self.program.rng.one_in(10)) && !self.check()? {
             return Ok(());
         }
-        if self.program.rng.one_in(100) && self.ask("integrity")?.is_some() {
+        if (self.killed || self.program.rng.one_in(100)) && self.ask("integrity")?.is_some() {
+            self.killed = false;
             self.program.count("sqlite_integrity")?;
         }
         if !self.open {
             return Ok(());
         }
+        if self.program.rng.one_in(8) {
+            return self.big();
+        }
         let (id, first) = (self.program.id, self.top + 1);
-        self.unsure = Some(first);
+        self.unsure = Some((first, 3));
         // Busy or failed: the next step looks whether it is there.
         if self.ask(&format!("txn {id} {first}"))?.is_some() {
-            self.top = first + 2;
-            self.unsure = None;
-            self.program.count("sqlite_commit")?;
+            self.committed(first, 3, "sqlite_commit")?;
         }
         Ok(())
     }
@@ -137,6 +295,8 @@ pub(crate) fn sqlite(program: Program, mount: usize) -> io::Result<()> {
         open: false,
         top: 0,
         unsure: None,
+        big_ms: 100,
+        killed: false,
     };
     loop {
         if db.program.flag("pause").is_some() {
