@@ -2748,6 +2748,16 @@ they are the one that slept, at one address, close each other's connection and
 number over each other. The host or platform that gives out addresses owes
 this, as it owes that they are not spoofed.
 
+What a copy has under the original's id it never says again. Before the word
+reaches the holder, the identity record of the log's folder
+([`disown`](crates/client/src/ring/disk.rs)) names the id as given up for
+itself, dropping one given up earlier: no HELLO is said with either, and no new
+id notes them as owed their grants. A client restarted before the copy has an id
+of its own reads the mark and takes itself for a copy again before it dials.
+Otherwise it would give the original's folders back, closing the original's
+connection as it did. A copy that replaces a dead original does not return the
+dead one's grants early; they end with its lease.
+
 The counter is loaded again inside the holder's lock before each local answer,
 and compared before each record is written to the server. The platform speaks
 through [`Platform`](crates/client/src/platform.rs), which the process holding

@@ -328,6 +328,10 @@ impl Link {
         dial: Arc<dyn Dial>,
         ended: impl FnOnce(Ended) + Send + 'static,
     ) -> io::Result<()> {
+        // A copy whose client was restarted before it had an id of its own.
+        if self.owner.disowned() {
+            self.woke(true)?;
+        }
         let runner = Arc::new(Runner {
             link: Arc::clone(self),
             dial,

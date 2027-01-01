@@ -286,6 +286,16 @@ impl Owner {
         self.state().owned.ring().spent()
     }
 
+    /// This machine is a copy: its ids are the original's, on disk too.
+    pub fn disown(&self) -> io::Result<()> {
+        self.state().owned.disown()
+    }
+
+    /// Whether this is a copy which has not yet taken an id of its own.
+    pub fn disowned(&self) -> bool {
+        self.state().owned.ring().disowned()
+    }
+
     /// The server has back every grant it gave `owner`.
     pub fn returned(&self, owner: OwnerId) -> io::Result<()> {
         self.state().owned.ring().returned(owner)

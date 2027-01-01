@@ -406,6 +406,11 @@ impl Talk {
     }
 
     pub(super) fn woke(&mut self, owner: &Owner, host: &dyn Host, copy: bool) -> io::Result<()> {
+        // On disk first: a process that starts after this one must not speak
+        // as the original either.
+        if copy {
+            owner.disown()?;
+        }
         self.sleep = if copy { Sleep::Awake } else { Sleep::Waking };
         // Before the event lets anything go on.
         if copy {

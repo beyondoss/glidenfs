@@ -189,6 +189,11 @@ impl Owned {
         &self.holder
     }
 
+    /// [`Ring::disown`].
+    pub fn disown(&mut self) -> io::Result<()> {
+        self.ring.disown()
+    }
+
     /// The log on disk.
     pub fn ring(&self) -> &Ring {
         &self.ring

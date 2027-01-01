@@ -1866,6 +1866,108 @@ fn a_restore_the_original_ran_past_creates_nothing_under_the_old_id() -> io::Res
     restored_behind_the_server("outrun-create", true)
 }
 
+/// An original with two changes unsent, and a copy of it at the same address
+/// that has been told so and has lost them.
+fn copied_at_one_address(far: &Arc<Far>, name: &str) -> io::Result<(Sandbox, Sandbox)> {
+    let mut a = Sandbox::new(far, name, 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+    a.writes(2, 2)?;
+    let memory = memfd()?;
+    std::os::unix::fs::FileExt::write_all_at(&memory, &memory_of(&a)?, 0)?;
+    let folder = scratch(&format!("{name}-copy"), 1)?;
+    copy_folder(&a.folder, &folder)?;
+    let mut copy = Sandbox::over(far, 1, 1, memory, folder, 1, BOOT)?;
+    copy.link.woke(true)?;
+    copy.start();
+    let ended = copy.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
+    assert!(copy.owner.holder(|h| h.lost));
+    // The original runs on, connected again.
+    a.waits_first(talk::SILENCE);
+    a.start();
+    let hellos = lock(&far.table).hellos;
+    until("the original is back", || lock(&far.table).hellos > hellos)?;
+    Ok((a, copy))
+}
+
+/// Another process over the memory and the folder of `copy`, as after an
+/// upgrade, which borrows as a mount does (`Mount::lend`): an id set aside is
+/// said first. Runs until that link is over.
+fn next_process(far: &Arc<Far>, mut copy: Sandbox) -> io::Result<Sandbox> {
+    let folder = std::mem::take(&mut copy.folder);
+    let memory = copy.memory.try_clone()?;
+    drop(copy);
+    let owner = crate::ring::identity(&folder, KernelOwner(1))?;
+    let mut next = Sandbox::over(far, owner.0, 1, memory, folder, 1, BOOT)?;
+    if let Some(spent) = next.owner.spent()? {
+        next.number = spent.0;
+        next.waits_first(talk::SILENCE);
+        next.link.renew();
+    }
+    next.start();
+    until("the next process's link is over", || {
+        next.running.as_ref().is_some_and(|r| r.is_finished())
+    })?;
+    let ended = next.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))), "{ended:?}");
+    Ok(next)
+}
+
+/// The grants the server has of the original.
+fn originals(far: &Far) -> usize {
+    let table = lock(&far.table);
+    let of = table.server.grants.iter();
+    of.filter(|g| g.owner == KernelOwner(1)).count()
+}
+
+/// A copy sets its lost log aside, and its client is then restarted: the id it
+/// lost under is the original's, and nothing of it is given back.
+#[test]
+fn a_restarted_copy_gives_back_nothing_of_the_originals() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let (a, copy) = copied_at_one_address(&far, "disown")?;
+    assert!(copy.owner.clear()?);
+    // It reads its folder again, and has a link under an id of its own.
+    let folder = copy.folder.clone();
+    let owner = copy.owner.id();
+    assert_ne!(owner, KernelOwner(1));
+    let spent = copy.owner.spent()?;
+    if let Some(spent) = spent {
+        let mut again = copy;
+        again.number = spent.0;
+        again.waits_first(talk::SILENCE);
+        again.link.renew();
+        again.start();
+        until("its link is over", || {
+            again.running.as_ref().is_some_and(|r| r.is_finished())
+        })?;
+        let ended = again.running.take().map(std::thread::JoinHandle::join);
+        assert!(matches!(ended, Some(Ok(Ended::NewOwner))), "{ended:?}");
+        assert_eq!(originals(&far), 1, "the original's folder was given back");
+    }
+    assert_eq!(spent, None, "{}", folder.display());
+    assert_eq!(originals(&far), 1);
+    drop(a);
+    Ok(())
+}
+
+/// A copy's client dies while a program still has a lost file open, so that
+/// the id on its disk is still the original's: the next one says nothing under
+/// it.
+#[test]
+fn a_copy_restarted_while_lost_says_nothing_as_the_original() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let (a, copy) = copied_at_one_address(&far, "lost-disown")?;
+    let next = next_process(&far, copy)?;
+    assert_eq!(originals(&far), 1, "the original's folder was given back");
+    assert_eq!(next.wire.heard.load(Ordering::SeqCst), 0);
+    drop(a);
+    Ok(())
+}
+
 fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
