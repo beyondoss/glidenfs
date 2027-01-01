@@ -14,10 +14,14 @@ struct Program {
 
 impl Program {
     fn node(&mut self, node: u64) -> u64 {
-        let at = self.nodes.iter().position(|n| *n == node).unwrap_or_else(|| {
-            self.nodes.push(node);
-            self.nodes.len() - 1
-        });
+        let at = self
+            .nodes
+            .iter()
+            .position(|n| *n == node)
+            .unwrap_or_else(|| {
+                self.nodes.push(node);
+                self.nodes.len() - 1
+            });
         at as u64
     }
 }
@@ -25,10 +29,13 @@ impl Program {
 pub fn observed(history: &[Event]) -> String {
     let mut programs: BTreeMap<u8, Program> = BTreeMap::new();
     let mut calls: HashMap<u64, (u8, u64)> = HashMap::new();
-    let name = |calls: &HashMap<u64, (u8, u64)>, id: u64| calls.get(&id).map_or((u8::MAX, id), |c| *c);
+    let name =
+        |calls: &HashMap<u64, (u8, u64)>, id: u64| calls.get(&id).map_or((u8::MAX, id), |c| *c);
     for event in history {
         match event {
-            Event::Asked { program, id, op, .. } => {
+            Event::Asked {
+                program, id, op, ..
+            } => {
                 let of = programs.entry(*program).or_default();
                 calls.insert(*id, (*program, of.calls));
                 of.calls += 1;
@@ -58,7 +65,12 @@ pub fn observed(history: &[Event]) -> String {
                 }
                 of.said += &format!("{op:?} of {:?}\n", named.map(|id| name(&calls, id)));
             }
-            Event::Answered { program, id, outcome, .. } => {
+            Event::Answered {
+                program,
+                id,
+                outcome,
+                ..
+            } => {
                 let of = programs.entry(*program).or_default();
                 let told = match *outcome {
                     Outcome::Node(n) => format!("node {}", of.node(n)),
@@ -69,11 +81,17 @@ pub fn observed(history: &[Event]) -> String {
             }
             Event::Unanswered { program, id, .. } => {
                 let call = name(&calls, *id);
-                programs.entry(*program).or_default().said += &format!("{call:?}: never answered\n");
+                programs.entry(*program).or_default().said +=
+                    &format!("{call:?}: never answered\n");
             }
-            Event::Skipped { program, act } => programs.entry(*program).or_default().said += &format!("skipped {act}\n"),
+            Event::Skipped { program, act } => {
+                programs.entry(*program).or_default().said += &format!("skipped {act}\n")
+            }
             _ => {}
         }
     }
-    programs.into_iter().map(|(n, p)| format!("program {n}\n{}", p.said)).collect()
+    programs
+        .into_iter()
+        .map(|(n, p)| format!("program {n}\n{}", p.said))
+        .collect()
 }
