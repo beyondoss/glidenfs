@@ -298,6 +298,7 @@ impl Mount {
 
     pub(super) fn remove(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
         let folder = self.target(asked)?;
+        self.client.reopen_all()?;
         asked.once.remove(asked.caller.cred(), &folder.0, name)?;
         self.owner.state().tree.removed(asked.node, name)?;
         Ok(Reply::Data(Vec::new()))
@@ -319,6 +320,7 @@ impl Mount {
             let state = self.owner.state();
             (held(&state, from)?, held(&state, to)?)
         };
+        self.client.reopen_all()?;
         asked
             .once
             .rename(asked.caller.cred(), &source.0, name, &target.0, new)?;

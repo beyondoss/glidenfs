@@ -462,6 +462,7 @@ enum Turn {
     KillAtRelease(u32),
     StopServer(u32),
     Sleep(usize, u32, Wake),
+    Snapshot(usize, bool),
     Break(usize, LinkState),
     Heal(usize),
 }
@@ -479,6 +480,7 @@ fn turns(plan: &Plan<What>) -> Vec<(u32, Turn)> {
             What::KillServerAtRelease { down_ms } => turns.push((at, Turn::KillAtRelease(down_ms))),
             What::StopServer { down_ms } => turns.push((at, Turn::StopServer(down_ms))),
             What::Sleep { machine, ms, wake } => turns.push((at, Turn::Sleep(machine.into(), ms, wake))),
+            What::Snapshot { machine, told } => turns.push((at, Turn::Snapshot(machine.into(), told))),
             What::Link { machine, state, ms } => turns.extend([(at, Turn::Break(machine.into(), state)), (at + ms, Turn::Heal(machine.into()))]),
             What::Act { .. } => {}
         }
@@ -631,12 +633,25 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                     std::thread::sleep(Duration::from_millis(ms.into()));
                     crate::replay::woke(n);
                     if slept && wake != Wake::Same {
-                        history.tell(Event::Copied { machine: n as u8, at_us: history.now() });
+                        history.tell(Event::Copied { machine: n as u8, slept: true, at_us: history.now() });
                         copy(n);
                     }
                     match wake {
                         Wake::CopyUntold if slept => {}
                         _ => drop(platform.woke(slept && wake == Wake::Copy)),
+                    }
+                }));
+            }
+            Turn::Snapshot(n, told) => {
+                let (memory, history) = (machines[n].memory, history.clone());
+                sleeps.push(std::thread::spawn(move || {
+                    // SAFETY: the mount's memory outlives the story.
+                    let memory = unsafe { std::os::fd::BorrowedFd::borrow_raw(memory) };
+                    let Ok(platform) = glidenfs_client::mount::platform(memory) else { return };
+                    history.tell(Event::Copied { machine: n as u8, slept: false, at_us: history.now() });
+                    copy(n);
+                    if told {
+                        drop(platform.woke(true));
                     }
                 }));
             }

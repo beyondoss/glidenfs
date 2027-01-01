@@ -266,6 +266,23 @@ impl Client {
         }
     }
 
+    /// Open again all that wait for it. Before this mount takes a name: the
+    /// server keeps a removed file only for the opens it has.
+    pub fn reopen_all(&self) -> Result<()> {
+        self.session()?;
+        let waiting = self
+            .store
+            .opens_if(&mut |state, _| matches!(state, OpenState::Reopen));
+        for open in waiting {
+            match self.reopen(open.id) {
+                // Said to whoever uses it next.
+                Ok(()) | Err(Error::Lost | Error::NotOpen) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// [`Client::view`], also of an open a loss took: it is still closed.
     pub(super) fn view_any<T>(
         &self,

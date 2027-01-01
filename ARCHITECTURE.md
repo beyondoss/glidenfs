@@ -3241,7 +3241,8 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   ([`reopen`](crates/kernels/src/reopen.rs), Verus). An open with a locked range
   is marked lost and counted: another may have been given the range. An open
   with none is opened again by its filehandle (CLAIM_FH, a new open, which
-  claims nothing) before its next use, not while the session is made, since the
+  claims nothing) before its next use, and before this mount removes or renames
+  over any name, not while the session is made, since the
   server may first ask back a folder lent to this mount
   (`Counts::reopened`). A file that is gone or may no longer be opened is
   lost then. This is what Linux does after an expired lease. An open the

@@ -38,6 +38,8 @@ pub enum What {
     StopServer { down_ms: u32 },
     /// The machine's mount is told it is to sleep, and `ms` later that it woke, as `wake` says.
     Sleep { machine: u8, ms: u32, wake: Wake },
+    /// The machine is copied as it runs, having said nothing first, and goes on as the copy, told so or not. The original never runs again.
+    Snapshot { machine: u8, told: bool },
     Link { machine: u8, state: LinkState, ms: u32 },
 }
 
@@ -157,7 +159,7 @@ pub enum Event {
     /// The machine's mount said it has given everything back, and later woke.
     Slept { machine: u8, at_us: u64 },
     /// What slept goes on as a copy from now.
-    Copied { machine: u8, at_us: u64 },
+    Copied { machine: u8, slept: bool, at_us: u64 },
     Link { machine: u8, state: LinkState, at_us: u64 },
     /// The acts are over: what follows looks at everything, from each machine.
     Looking { at_us: u64 },

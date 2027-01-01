@@ -1,6 +1,6 @@
 //! One local disk, and what it answers: the whole of what programs were promised.
 
-use super::{FOLDERS, NAMES, Op, Outcome};
+use super::{FOLDERS, MACHINES, NAMES, Op, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ALL: usize = (FOLDERS * NAMES) as usize;
@@ -22,6 +22,12 @@ pub struct Disk {
     nodes: BTreeMap<(u8, u64), File>,
     /// The file of each open, and whether its writes go to the end.
     opens: BTreeMap<u64, (File, bool)>,
+    /// Which program made each open.
+    by: BTreeMap<u64, u8>,
+    /// The opens a copy's original made: the server has them for the original, until its lease runs out.
+    unheld: BTreeSet<u64>,
+    /// The machine that took each file's last name.
+    gone: BTreeMap<File, u8>,
     /// Bits of blocks each program has locked shared and exclusive.
     locks: BTreeMap<(File, u8), (u8, u8)>,
     /// Locks a copy's original took, which the server keeps until its lease runs out: whether another is refused them is not said.
@@ -46,10 +52,20 @@ impl Disk {
         self.files.get_mut(usize::from(file))
     }
 
-    fn unlink(&mut self, name: u8) {
+    fn unlink(&mut self, machine: u8, name: u8) {
         if let Some(file) = self.names[usize::from(name)].take() {
             self.files[usize::from(file)].links -= 1;
+            if self.files[usize::from(file)].links == 0 {
+                self.gone.insert(file, machine % MACHINES);
+            }
         }
+    }
+
+    /// Whether another machine removed the file of `open` while the server may not have had it for the copy `program` is in.
+    pub fn taken(&self, program: u8, open: u64) -> bool {
+        self.unheld.contains(&open)
+            && self.opens.get(&open).is_some_and(|(file, _)| self.gone.get(file).is_some_and(|by| *by != program % MACHINES))
+            && self.unnamed(open)
     }
 
     pub fn appends(&self, open: u64) -> bool {
@@ -112,6 +128,7 @@ impl Disk {
             (Op::Open { node, append }, Outcome::Ok) => {
                 let Some(file) = self.nodes.get(&(machine, node)) else { return false };
                 self.opens.insert(id, (*file, append));
+                self.by.insert(id, program);
                 true
             }
             (Op::Create { name, exclusive: true, .. }, Outcome::Errno(libc_errno::EEXIST)) => self.names[usize::from(name)].is_some(),
@@ -127,6 +144,7 @@ impl Disk {
                     }
                 };
                 self.opens.insert(id, (file, append));
+                self.by.insert(id, program);
                 self.named(machine, node, file)
             }
             (Op::Close { open }, Outcome::Ok) => self.opens.remove(&open).is_some(),
@@ -198,6 +216,7 @@ impl Disk {
                 true
             }
             (Op::Copied, Outcome::Ok) => {
+                self.unheld.extend(self.by.iter().filter(|(_, of)| **of == program).map(|(open, _)| *open));
                 for ((file, of), held) in std::mem::take(&mut self.locks) {
                     if of == program {
                         self.left.insert((file, of), held);
@@ -211,14 +230,14 @@ impl Disk {
             (Op::Unlink { name } | Op::Rename { name, .. }, Outcome::Errno(libc_errno::ENOENT)) => self.names[usize::from(name)].is_none(),
             (Op::Unlink { name }, Outcome::Ok) => {
                 let there = self.names[usize::from(name)].is_some();
-                self.unlink(name);
+                self.unlink(machine, name);
                 there
             }
             (Op::Rename { name, to }, Outcome::Ok) => {
                 let Some(file) = self.names[usize::from(name)] else { return false };
                 // Two names of one file: rename(2) does nothing, and says it did.
                 if self.names[usize::from(to)] != Some(file) {
-                    self.unlink(to);
+                    self.unlink(machine, to);
                     self.names[usize::from(name)] = None;
                     self.names[usize::from(to)] = Some(file);
                 }

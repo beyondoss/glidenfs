@@ -187,6 +187,12 @@ impl Mount {
         if moved.iter().any(Option::is_some) {
             for open in self.client.locals_of(of_moved) {
                 self.give_back(open.grant, behind)?;
+                // Still here: its grant went with no hand-over, as in a copy.
+                // The server has the open before the name goes, or it deletes
+                // a file a program holds.
+                if !self.client.lost(open.id) {
+                    self.give_open(asked, open.node, &open)?;
+                }
             }
         }
         let Some(id) = through(call).map(OpenId) else {
@@ -205,7 +211,18 @@ impl Mount {
             _ => {}
         }
         self.give_back(open.grant, behind)?;
-        let handle = held(&self.owner.state(), asked.node)?;
+        self.give_open(asked, asked.node, &open)?;
+        Ok(None)
+    }
+
+    /// Give the server the open it does not have, of the file `node`.
+    fn give_open(
+        &self,
+        asked: &Asked<'_, '_>,
+        node: NodeId,
+        open: &nfs::Local,
+    ) -> Result<(), Step> {
+        let handle = held(&self.owner.state(), node)?;
         let ran = || self.ran(asked.unique);
         let once = nfs::Unique(asked.unique);
         let (given, _) = self
@@ -213,8 +230,8 @@ impl Mount {
             .request(once, &ran)
             .for_program(super::waiter(asked.request))
             .open_handle(&open.cred, &handle.0, open.access)?;
-        self.client.adopt_as(id, given)?;
-        Ok(None)
+        self.client.adopt_as(open.id, given)?;
+        Ok(())
     }
 
     /// What `call` moves or takes the name of, which may leave what is lent.
