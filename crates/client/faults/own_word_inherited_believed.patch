@@ -6,8 +6,8 @@ client: link::tests::a_word_said_about_an_earlier_restore_is_not_taken
          // The holder takes the word at this reading of the clock: a restore
          // after it is one nobody has spoken of.
          let clock = host.clock();
--        if !word_stands(copy, about, clock.generation) {
-+        if !word_stands(copy, about, about.unwrap_or_default()) {
+-        if !word_stands(word, clock.generation) {
++        if !word_stands(Woken::Copy, clock.generation) {
              return Err(io::Error::other(
                  "the platform's word was said about an earlier restore",
              ));

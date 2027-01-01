@@ -13,6 +13,7 @@ use crate::{
     pool::{End, Lane},
     sync::lock,
 };
+use glidenfs_kernels::ownership::holder::Woken;
 use rustix::{
     io::Errno,
     mm::{MapFlags, ProtFlags, mmap, munmap},
@@ -213,11 +214,8 @@ const DONE: usize = 8;
 const OK: usize = 12;
 /// How long a sleep may take, in milliseconds.
 const PATIENCE: usize = 16;
-/// `SAID` of the latest thing said with the counter's value beside it, and
-/// that value's two halves. A process which writes no such value leaves an
-/// earlier number here, and zero before any.
-const STAMPED: usize = 20;
-const AT: usize = 24;
+/// The counter's value as it was said, in two halves.
+const AT: usize = 20;
 
 const SLEEP: u32 = 1;
 const WOKE_SAME: u32 = 2;
@@ -231,11 +229,7 @@ const SLACK: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Word {
     Sleep(Duration),
-    /// `about`: the counter's value it was said at, if its sayer reads it.
-    Woke {
-        copy: bool,
-        about: Option<u64>,
-    },
+    Woke(Woken),
 }
 
 /// The platform's word to a mount, said by the process that holds it. A worker
@@ -246,7 +240,7 @@ pub struct Platform {
     page: Arc<Map>,
     one: Arc<Mutex<()>>,
     /// Read at each thing said, by the one who says.
-    counter: Option<Arc<Counter>>,
+    counter: Arc<Counter>,
 }
 
 fn sleep_on(word: &AtomicU32, seen: u32, most: Option<Duration>) {
@@ -265,20 +259,15 @@ fn wake(word: &AtomicU32) {
 }
 
 impl Platform {
-    /// The page at `at` of the memory file.
-    pub(crate) fn open(memory: &File, at: u64) -> io::Result<Self> {
+    /// The page at `at` of the memory file, for a machine whose restores
+    /// `counter` counts.
+    pub(crate) fn open(memory: &File, at: u64, counter: Counter) -> io::Result<Self> {
         let page = Map::new(memory, at, PAGE, ProtFlags::READ | ProtFlags::WRITE)?;
         Ok(Self {
             page: Arc::new(page),
             one: Arc::default(),
-            counter: None,
+            counter: Arc::new(counter),
         })
-    }
-
-    /// Say with each word the value `counter` had.
-    pub(crate) fn counting(mut self, counter: Counter) -> Self {
-        self.counter = Some(Arc::new(counter));
-        self
     }
 
     /// The machine is about to sleep or be copied: nothing more is borrowed,
@@ -307,15 +296,10 @@ impl Platform {
         let patience = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX);
         page.word(PATIENCE).store(patience, Ordering::Release);
         page.word(WORD).store(word, Ordering::Release);
-        if let Some(counter) = &self.counter {
-            let at = counter.generation();
-            let halves = [at & u64::from(u32::MAX), at >> 32];
-            for (half, value) in halves.into_iter().enumerate() {
-                let value = u32::try_from(value).unwrap_or_default();
-                page.word(AT + 4 * half).store(value, Ordering::Release);
-            }
-            let next = page.word(SAID).load(Ordering::Acquire).wrapping_add(1);
-            page.word(STAMPED).store(next, Ordering::Release);
+        let at = self.counter.generation();
+        for (half, value) in [at & u64::from(u32::MAX), at >> 32].into_iter().enumerate() {
+            let value = u32::try_from(value).unwrap_or_default();
+            page.word(AT + 4 * half).store(value, Ordering::Release);
         }
         let said = page
             .word(SAID)
@@ -369,14 +353,13 @@ fn answer(page: &Map, said: u32, act: &dyn Fn(Word) -> bool) {
             let patience = page.word(PATIENCE).load(Ordering::Acquire);
             Word::Sleep(Duration::from_millis(patience.into()))
         }
-        word => {
+        WOKE_SAME => {
             let half = |at: usize| u64::from(page.word(at).load(Ordering::Acquire));
-            let stamped = page.word(STAMPED).load(Ordering::Acquire) == said;
-            Word::Woke {
-                copy: word != WOKE_SAME,
-                about: stamped.then(|| half(AT) | half(AT + 4) << 32),
-            }
+            Word::Woke(Woken::Same {
+                at: half(AT) | half(AT + 4) << 32,
+            })
         }
+        _ => Word::Woke(Woken::Copy),
     };
     page.word(OK).store(u32::from(act(word)), Ordering::Release);
     page.word(DONE).store(said, Ordering::Release);

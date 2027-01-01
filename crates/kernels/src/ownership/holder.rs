@@ -121,7 +121,7 @@ pub use grants::lend;
 use grants::{adopted, counted, drained, give_back, granted, recall, refused, renewed, roomed};
 #[cfg(verus_keep_ghost)]
 pub use grants::{lends_under, lent_now, lent_one, may_lend};
-pub use life::word_stands;
+pub use life::{Woken, word_stands};
 use life::{cleared, guest_restarted, rejoined, woke, worker_restarted};
 use locks::{crossed, ran, unanswered};
 use log::synced;

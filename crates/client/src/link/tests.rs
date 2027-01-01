@@ -776,6 +776,13 @@ fn memfd() -> io::Result<Disk> {
 }
 
 impl Sandbox {
+    /// "The one that slept", said now.
+    fn same(&self) -> Woken {
+        Woken::Same {
+            at: self.link.host.clock().generation,
+        }
+    }
+
     fn over(
         far: &Arc<Far>,
         number: u128,
@@ -1258,7 +1265,7 @@ fn sleep_gives_everything_back_and_waking_goes_on() -> io::Result<()> {
     assert_eq!(far.ran(1), [1, 2, 3, 4, 5]);
     assert!(lock(&far.table).server.grants.is_empty());
     a.worker.generation.store(1, Ordering::Release);
-    a.link.woke(false)?;
+    a.link.woke(a.same())?;
     a.ask(2)?;
     a.writes(2, 1)?;
     a.durable(6)?;
@@ -1736,7 +1743,7 @@ fn a_copy_writes_nothing() -> io::Result<()> {
     // Nothing was composed, so nothing was written.
     assert_eq!(lock(&copy.link.talk).calls(), 0);
     assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
-    copy.link.woke(true)?;
+    copy.link.woke(Woken::Copy)?;
     let ended = copy.running.take().map(std::thread::JoinHandle::join);
     assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
     assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
@@ -1792,7 +1799,7 @@ fn restored_behind_the_server(name: &str, creates: bool) -> io::Result<()> {
     drop(a.running.take().map(std::thread::JoinHandle::join));
 
     let mut copy = Sandbox::over(&far, 1, 1, memory, folder, 1, BOOT)?;
-    copy.link.woke(false)?;
+    copy.link.woke(copy.same())?;
     copy.start();
     let mut answered = Vec::new();
     for file in 200..205 {
@@ -1880,7 +1887,7 @@ fn copied_at_one_address(far: &Arc<Far>, name: &str) -> io::Result<(Sandbox, San
     let folder = scratch(&format!("{name}-copy"), 1)?;
     copy_folder(&a.folder, &folder)?;
     let mut copy = Sandbox::over(far, 1, 1, memory, folder, 1, BOOT)?;
-    copy.link.woke(true)?;
+    copy.link.woke(Woken::Copy)?;
     copy.start();
     let ended = copy.running.take().map(std::thread::JoinHandle::join);
     assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
@@ -2012,7 +2019,7 @@ fn a_word_said_about_an_earlier_restore_is_not_taken() -> io::Result<()> {
         rustix::fs::MemfdFlags::CLOEXEC,
     )?);
     words.set_len(crate::platform::PAGE as u64)?;
-    let platform = Platform::open(&words, 0)?.counting(Counter::Page(VmClock::open(&page)?));
+    let platform = Platform::open(&words, 0, Counter::Page(VmClock::open(&page)?))?;
     let link = Arc::clone(&copy.link);
     let (_over, end) = {
         let (over, told) = std::sync::mpsc::channel();
@@ -2022,7 +2029,7 @@ fn a_word_said_about_an_earlier_restore_is_not_taken() -> io::Result<()> {
         &end,
         || true,
         move |word| match word {
-            Word::Woke { copy, about } => link.woke_about(copy, about).is_ok(),
+            Word::Woke(word) => link.woke(word).is_ok(),
             Word::Sleep(_) => false,
         },
     )?;

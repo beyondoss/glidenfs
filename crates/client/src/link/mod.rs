@@ -26,7 +26,10 @@ use crate::{
     sync::lock,
     tree::Handle,
 };
-use glidenfs_kernels::ownership::{GrantId, Node, Position, holder::Clock};
+use glidenfs_kernels::ownership::{
+    GrantId, Node, Position,
+    holder::{Clock, Woken},
+};
 use glidenfs_wire::owner::{AdoptLock, Adopted, Made, OwnerId, SessionId};
 use std::{
     io::{self, Read, Write},
@@ -292,13 +295,8 @@ impl Link {
 
     /// The platform's word after a resume: this is the sandbox that slept, or
     /// a copy of it. A copy's link ends without a byte sent under the old id.
-    pub fn woke(&self, copy: bool) -> io::Result<()> {
-        self.woke_about(copy, None)
-    }
-
-    /// [`Link::woke`], of a word said when the counter read `about`.
-    pub(crate) fn woke_about(&self, copy: bool, about: Option<u64>) -> io::Result<()> {
-        lock(&self.talk).woke(&self.owner, self.host.as_ref(), copy, about)?;
+    pub fn woke(&self, word: Woken) -> io::Result<()> {
+        lock(&self.talk).woke(&self.owner, self.host.as_ref(), word)?;
         self.owner.poke();
         Ok(())
     }
@@ -335,7 +333,7 @@ impl Link {
     ) -> io::Result<()> {
         // A copy whose client was restarted before it had an id of its own.
         if self.owner.disowned() {
-            self.woke(true)?;
+            self.woke(Woken::Copy)?;
         }
         let runner = Arc::new(Runner {
             link: Arc::clone(self),

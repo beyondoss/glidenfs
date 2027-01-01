@@ -148,13 +148,12 @@ const SPEC: u64 = 1 << 16;
 /// `memory` is the mount's memory file, which its service manager keeps.
 pub fn platform(memory: BorrowedFd<'_>, snapshots: &Snapshots) -> io::Result<Platform> {
     let memory = File::from(memory.try_clone_to_owned()?);
-    let page = Platform::open(&memory, platform_at(Device::kept_base(FUSE)?))?;
     // A mount whose page cannot be read says so as it starts.
     let counter = match snapshots {
         Snapshots::Never => Counter::Still,
         Snapshots::Told(path) => VmClock::open(path).map_or(Counter::Unreadable, Counter::Page),
     };
-    Ok(page.counting(counter))
+    Platform::open(&memory, platform_at(Device::kept_base(FUSE)?), counter)
 }
 
 fn counter(snapshots: &Snapshots) -> Counter {
