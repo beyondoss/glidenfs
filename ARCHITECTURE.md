@@ -2207,9 +2207,9 @@ is answered for under a grant it was not taken under, every folder from the
 lent one down to it is listed again (`Mount::vouch`); a node the listings do
 not name goes to the server. That also goes for one whose folder is only in its
 record: a worker killed takes its names with it and leaves the records, so a
-successor's listing has no name to drop. Claimed by the old name, its change would be
-refused (`Reach::Refuse`) and end the log, and every open under the folder
-would answer EIO.
+successor's listing has no name to drop (`parents::vouched`). Claimed by the
+old name, its change would be refused (`Reach::Refuse`) and end the log, and
+every open under the folder would answer EIO.
 
 **Nothing holds a lent folder while it waits for the server to be ready.** A
 request the server puts off ends its crossing and is made again as a new one,

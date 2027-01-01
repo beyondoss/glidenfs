@@ -1,6 +1,7 @@
 A write that waits spends its room first: asked again and again, it drains the grant.
 verus: refused
-tests: scenarios::limits
+binary: ownership_model scenarios::limits
+red: nothing forbidden happened
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
 @@ -808,18 +808,6 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))

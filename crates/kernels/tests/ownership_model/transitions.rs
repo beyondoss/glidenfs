@@ -1,5 +1,5 @@
 //! What each action does to the world.
-use glidenfs_kernels::ownership::parents::{Reach, may_claim, reach};
+use glidenfs_kernels::ownership::parents::{Reach, may_claim, reach, vouched};
 use glidenfs_kernels::ownership::room::{
     Disk, Promise, SHARE, Takes, left_of, listing, low, raised, rooms_reloaded, takes,
 };
@@ -451,6 +451,9 @@ impl World {
                 // it either way. The successor's first call on its own is
                 // HELLO.
                 self.drop_link(h);
+                // The records outlive it; the names and what it looked at do
+                // not.
+                (self.holders[h].learnt, self.holders[h].named) = (None, false);
                 if !self.holders[h].half.is_empty() {
                     self.holders[h].connecting = connect_reclaims(true);
                     self.holders[h].looked = false;
@@ -1359,12 +1362,21 @@ impl World {
             && let Some(grant) = self.over(h, at)
             && !may_claim(self.holders[h].learnt, grant)
         {
-            if self.moved_away(s, at) {
-                // The listings no longer name it: the server answers.
+            let listed = !self.moved_away(s, at);
+            let side = &mut self.holders[h];
+            // Listing anew drops a name it had, and with it the record's
+            // folder (`Tree::refill`); one it never had stays in the record.
+            let folder = 1;
+            let mut parent = u64::from(side.recorded && (listed || !side.named));
+            parent = vouched(parent, folder, listed);
+            (side.named, side.recorded) = (listed, parent == folder);
+            if !side.recorded {
+                // No folder to claim it in: the server answers.
                 self.left.writes = self.left.writes.saturating_sub(1);
                 return;
             }
-            self.holders[h].learnt = Some(grant);
+            // Claimed by what the record says, listed or not.
+            side.learnt = Some(grant);
         }
         let (names, links) = World::told(s, at);
         let write_back = if back {
@@ -1381,6 +1393,11 @@ impl World {
             kind,
         };
         let (next, answer) = self.asked_of(h, call);
+        // What waits is asked again: what it took, it would take again.
+        let room = |h: &holder::Holder| h.grants.iter().map(|g| g.room).collect::<Vec<_>>();
+        if answer == Answer::Wait && room(&next) != room(&self.holders[h].h) {
+            self.broken = Some("a call told to wait took room from its grant");
+        }
         let lost = next.lost;
         // Such a delete gives the grant back, to be made at the server.
         self.past |= full && !matches!(answer, Answer::Local) && !lent(&next);

@@ -19,7 +19,7 @@ use crate::{
     kept::{Kept, Records, Slot},
 };
 use effect::Role;
-use glidenfs_kernels::ownership::parents::may_claim;
+use glidenfs_kernels::ownership::parents::{may_claim, vouched};
 use glidenfs_kernels::ownership::{GrantId, Node as Chain, NodeId, Position, valid};
 use glidenfs_wire::{
     attr::{Attr, FileType, Time},
@@ -383,8 +383,23 @@ impl Tree {
         }
     }
 
+    /// `folder` was listed under the grant a name of `node` is claimed under:
+    /// [`vouched`] says whether the record may still give it.
+    pub fn vouch(&mut self, folder: NodeId, node: NodeId) -> Result<()> {
+        let Some(known) = self.nodes.get(&node) else {
+            return Ok(());
+        };
+        let listed = known.at.iter().any(|(f, _)| *f == folder);
+        let was = known.record.parents;
+        let parents = was.map(|parent| NodeId(vouched(parent.0, folder.0, listed)));
+        if parents == was {
+            return Ok(());
+        }
+        self.record(node, |record| record.parents = parents)
+    }
+
     /// With no name left for `node` in `folder`, it is no parent of it.
-    pub fn orphan(&mut self, folder: NodeId, node: NodeId) -> Result<()> {
+    fn orphan(&mut self, folder: NodeId, node: NodeId) -> Result<()> {
         let named = |known: &Known| known.at.iter().any(|(f, _)| *f == folder);
         if self.nodes.get(&node).is_none_or(named) {
             return Ok(());

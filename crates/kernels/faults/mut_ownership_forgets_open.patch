@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::kept_files_forgotten
 --- a/crates/kernels/src/ownership/mod.rs
 +++ b/crates/kernels/src/ownership/mod.rs
-@@ -147,7 +147,7 @@
+@@ -150,7 +150,7 @@ pub fn forgets(grace: bool, holds: bool, open: bool) -> (result: bool)
      ensures
          result == (!grace && !holds && !open),
  {
@@ -11,4 +11,4 @@ tests: scenarios::kept_files_forgotten
 +    !grace && !holds
  }
  
- /// The same limit in bytes.
+ /// What becomes of an open in a page a holder gives back.

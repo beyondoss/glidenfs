@@ -3,9 +3,9 @@ verus: refused
 tests: a_client_is_lent_its_share_and_no_more
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -311,7 +311,7 @@
+@@ -317,7 +317,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
          Some(Reason::Moving)
-     } else if s.grace {
+     } else if s.grace || ask.grace {
          Some(Reason::Grace)
 -    } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS || client_spent(ask.free, own) {
 +    } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS && s.grace || client_spent(ask.free, own) {

@@ -2,21 +2,21 @@ model: refused-unrecorded
 red: a refused client is never put on record
 --- a/crates/state/src/files/namespace.rs
 +++ b/crates/state/src/files/namespace.rs
-@@ -425,6 +425,9 @@
-         if let Some(next) = self.refused_by_grace(ctx.now, me, false) {
+@@ -450,6 +450,9 @@ impl<T: Types> State<T> {
+         if let Some(next) = self.refused_by_grace(ctx.now, me, Request::New) {
              return next;
          }
-+        if let Some(next) = self.record_eligible(ctx, key, me, false) {
++        if let Some(next) = self.record_eligible(ctx, key, me, Request::New) {
 +            return next;
 +        }
          let Some(file) = file else {
              if how == How::Existing {
                  return Next::fail(Status::NoEnt);
-@@ -547,6 +550,9 @@
+@@ -571,6 +574,9 @@ impl<T: Types> State<T> {
          if !self.charge_open(key, owner, Some(file)) {
              return self.states_full(ctx, key);
          }
-+        if let Some(next) = self.record_eligible(ctx, key, me, reclaim) {
++        if let Some(next) = self.record_eligible(ctx, key, me, asked(reclaim, held)) {
 +            return next;
 +        }
          let want = Modes {

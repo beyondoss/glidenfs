@@ -2,12 +2,12 @@ verus: refused
 tests: scenarios::server_restart
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -309,7 +309,7 @@
+@@ -315,7 +315,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
          // A name is being taken in a folder on the way: what is asked for may
          // be what it names by now.
          Some(Reason::Moving)
--    } else if s.grace {
-+    } else if s.grace && !s.grace {
+-    } else if s.grace || ask.grace {
++    } else if (s.grace || ask.grace) && !s.grace && !ask.grace {
          Some(Reason::Grace)
      } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS || client_spent(ask.free, own) {
          Some(Reason::Share)

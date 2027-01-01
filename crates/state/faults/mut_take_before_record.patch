@@ -2,13 +2,13 @@ model: recorded-then-taken
 red: nothing is taken for a client not yet on record
 --- a/crates/state/src/files/namespace.rs
 +++ b/crates/state/src/files/namespace.rs
-@@ -503,6 +503,9 @@
+@@ -508,6 +508,9 @@ impl<T: Types> State<T> {
          if let Claimants::Refuse(_) = claimants {
              return Some(Next::fail(refusal));
          }
 +        if let Claimants::End(loser) = claimants {
 +            self.drop_state(ctx, loser);
 +        }
-         if let Some((client, reclaim)) = grant
-             && let Some(next) = self.record_eligible(ctx, key, client, reclaim)
+         if let Some((client, request)) = grant
+             && let Some(next) = self.record_eligible(ctx, key, client, request)
          {

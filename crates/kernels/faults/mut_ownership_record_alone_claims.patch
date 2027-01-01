@@ -1,0 +1,15 @@
+A folder only a node's record gives is claimed, listed there or not.
+verus: refused
+binary: ownership_model scenarios::a_file_moved_and_the_worker_restarted
+red: nothing forbidden happened
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -400,7 +400,7 @@
+     ensures
+         result == if parent == folder && !listed { 0 } else { parent },
+ {
+-    if parent == folder && !listed {
++    if false {
+         0
+     } else {
+         parent

@@ -390,6 +390,23 @@ pub fn claim_stands(claimed: Option<u64>, shows: Option<u64>) -> (stands: bool)
     }
 }
 
+/// The folder a node's record gives, once that folder has been listed under the
+/// grant the node is claimed under; 0 is no folder. `parent`: one the record
+/// gives. `listed`: the listing of `folder` named the node. A record outlives
+/// the worker that learnt the names, and a listing drops only names the worker
+/// had: a record alone claims nothing, and a change claimed by it ends the log
+/// ([`reach`]) once another client has moved the file.
+pub fn vouched(parent: u64, folder: u64, listed: bool) -> (result: u64)
+    ensures
+        result == if parent == folder && !listed { 0 } else { parent },
+{
+    if parent == folder && !listed {
+        0
+    } else {
+        parent
+    }
+}
+
 /// Whether a holder may claim a change by the names it has of a node under
 /// `grant`: only if it has looked at them under that very grant. While a
 /// folder is not lent, others may move what is below it, and the server refuses
