@@ -45,8 +45,8 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Keep one more deleted file | owner/apply.rs, calls.rs `keeps_left` | `change` | same: `may_keep`, `keeps_left` |
 | Index walk | owner/index.rs | `Walk`, `Spoil` | same: `index::walk`, `wants_step` |
 | What a complete index lists | owner/index.rs, volume/entry.rs `link_name`, `move_name` | `listed`; `index_model.rs` for a change beside a walk | every name under the folder: a walk does not end beside a change (`index::walk`) |
-| Whether a holder may claim a change by the names it has | client/src/tree `is_fresh`, mount/own `vouched`, `vouch` | `made`, `MoveAway` | same: `may_claim`; the listing of each folder down to the file is one step |
-| Which folder of a node's record still counts once it is listed | client/src/tree `vouch` | `made`, `Crash` | same: `parents::vouched`; the tree itself is other, see Not covered |
+| Whether a holder may claim a change by the names it has | client/src/tree `is_fresh`, mount/own `vouched`, `vouch` | `made`, `MoveAway` | same: `may_claim`; each folder down to the file is one step (`walked`) |
+| Which folder of a node's record still counts once it is listed | client/src/tree `vouch` | `walked`, `Crash` | same: `parents::vouched`; the tree itself is other, see The walk down to an open file |
 | Whether an owner's change may run where the file is now | volume/entry.rs `placed` | `change` | same: `reach`; its `Look` answer and the holder's lookup after it are not modelled, only that nothing is refused |
 | A log for a new owner is paid for | calls.rs `grant` `owner_logs` | nothing | no: a resource limit, the answer is no grant |
 
@@ -156,13 +156,25 @@ reply was lost) and `mut_ownership_stale_move_answered` (the move never reads
 its name again). The model has no property for what a stale answer to a move
 would do.
 
+## The walk down to an open file
+
+A holder's tree is, for each name, whether the worker has it and whether a
+record still gives it (`world::LINKS`). A walk lists one folder a step
+(`walked`, as `Mount::vouch`), and a worker may die, or another client move,
+between any two. Each plant is red in each:
+
+| Scenario | What it adds | Red with |
+|---|---|---|
+| `a_folder_moved_and_the_worker_restarted` | a folder over the open file renamed by another client; two records, two listings | `mut_ownership_record_alone_claims`, `mut_ownership_earlier_name_claims` |
+| `a_file_with_two_names_and_the_worker_restarted` | a record with two folders, one the file has left | `mut_ownership_record_alone_claims` |
+
 ## Not covered
 
-- The client's tree is two facts about one file: whether it has the name, and
-  whether the record still gives the folder. No second parent or second name in
-  the record, and no rename of a folder in the tree itself.
-- The listings of every folder down to the file are one step: no crash or move
-  between two of them.
+- The client's tree is modelled, not run: the model calls only `vouched` and
+  `may_claim`. A holder's own rename (`Tree::renamed`), a rename that stays
+  under the lent folder, and a third folder for one record are not modelled.
 - The guest kernel knows the moved file from the start, opened or not.
-- No remount or reboot beside a move by another client.
+- A remount or reboot beside a move by another client.
+- The faults caught by a witness alone have no broken promise yet.
+- Four client fault patches no longer apply.
 - The 124 faults above.
