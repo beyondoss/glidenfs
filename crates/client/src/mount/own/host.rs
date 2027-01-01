@@ -14,7 +14,7 @@ use crate::{
     pool::{self, End},
     ring,
     sync::lock,
-    tree::Handle,
+    tree::{self, Handle},
 };
 use glidenfs_kernels::ownership::{
     self, GrantId, Node, NodeId, Position,
@@ -22,6 +22,7 @@ use glidenfs_kernels::ownership::{
     is_covered,
 };
 use glidenfs_wire::{
+    attr::FileType,
     owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId},
     status::{NOENT, NOTDIR, STALE},
 };
@@ -613,14 +614,35 @@ impl Mount {
     /// to be in. A folder need not be listed: what is known of one goes with
     /// its grant and with any node dropped from it.
     fn look(&self, at: Position, node: NodeId) -> io::Result<Placed> {
-        let (handle, mut names, mut folders) = {
+        // A file the server had is named by its handle in the change itself.
+        let logged = match self.owner.entry(at)? {
+            Some(entry) => match entry.change()?.1 {
+                Change::Write {
+                    file: Object::Held { handle },
+                    ..
+                }
+                | Change::Setattr {
+                    object: Object::Held { handle },
+                    ..
+                }
+                | Change::Link {
+                    object: Object::Held { handle },
+                    ..
+                } => Some(crate::mount::handle(handle.0)?),
+                _ => None,
+            },
+            None => None,
+        };
+        let (handle, mut names, mut folders, kept) = {
             let state = self.owner.state();
             // Its create's answer has not been read: nothing is known yet.
-            let Some(handle) = state.tree.handle(node) else {
+            let Some(handle) = state.handle(node).or(logged) else {
                 return Ok(Placed::Later);
             };
             let (names, folders) = state.tree.seen_at(node);
-            (handle, names, folders)
+            // No record: the machine restarted, and only the log was on disk.
+            let kept = state.tree.attr(node).is_some();
+            (handle, names, folders, kept)
         };
         let end = self.owner.holder(log_end);
         for position in at.0 + 1..=end.0 {
@@ -656,6 +678,38 @@ impl Mount {
                     Ok(true) => return Ok(Placed::Found),
                     Ok(false) => {}
                     Err(Unanswered) => return Ok(Placed::Later),
+                }
+            }
+        }
+        if !kept {
+            return self.search(&cred, handle);
+        }
+        Ok(Placed::Nowhere)
+    }
+
+    /// Look in every folder of the mount for the file of `handle`, of which
+    /// nothing else is known.
+    fn search(&self, cred: &nfs::Cred, handle: Handle) -> io::Result<Placed> {
+        let Some(root) = self.owner.state().tree.handle(tree::ROOT) else {
+            return Ok(Placed::Later);
+        };
+        let mut folders = vec![root];
+        while let Some(folder) = folders.pop() {
+            let Ok(listed) = answered(self.everything(cred, &folder.0)) else {
+                return Ok(Placed::Later);
+            };
+            for (name, object) in listed.into_iter().flatten() {
+                if object.handle == handle.0 {
+                    // Only a LOOKUP makes the server remember.
+                    let found = answered(self.client.lookup(cred, &folder.0, &name));
+                    let Ok(found) = found else {
+                        return Ok(Placed::Later);
+                    };
+                    if found.is_some_and(|found| found.handle == handle.0) {
+                        return Ok(Placed::Found);
+                    }
+                } else if object.attr.kind == FileType::Directory {
+                    folders.push(crate::mount::handle(&object.handle)?);
                 }
             }
         }

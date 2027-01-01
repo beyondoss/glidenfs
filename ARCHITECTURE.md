@@ -2285,7 +2285,9 @@ When the server knows no folder for a file it runs nothing and answers
 ([`host.rs`](crates/client/src/mount/own/host.rs)): by the names it knows and
 those later entries take, then by reading every folder it knows the file to be
 in. It does not ask for a listing of its own, which goes with a grant and with
-any node dropped from it. No answer from the server, or an answer of
+any node dropped from it. After a restart of the machine only the log is left,
+which names a file by its handle and says no folder: the holder then looks
+through every folder of the mount for it. No answer from the server, or an answer of
 `Unplaced` again after it was found, waits and asks again. Only a file that is
 in none of those folders is given up: something removed it past the log. Its
 change is sent as a change of nothing, so the rest of the log runs, and only
