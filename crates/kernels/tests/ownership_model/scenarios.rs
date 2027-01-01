@@ -4,9 +4,9 @@ use crate::{
     ACROSS, ADOPT_IN_GRACE, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CARRIED,
     CIRCLE, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DIED_BETWEEN, DISK_FILLED,
     DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT,
-    KEPT_RECLAIMED, LAPSED, LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE,
-    LINKED_BACK, LOCAL, LOST, MADE_UNDER, MOVED_AWAY, MOVED_BETWEEN_LISTINGS, OPEN, PAST,
-    PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED, RECLAIMED_LENT, RECOVERED,
+    KEPT_RECLAIMED, LAPSED, LAPSED_AFTER_CRASH, LATE, LEFT_BEFORE_MOUNT, LENT_AGAIN, LENT_ANEW,
+    LENT_AWAKE, LINKED_BACK, LOCAL, LOST, MADE_UNDER, MOVED_AWAY, MOVED_BETWEEN_LISTINGS, OPEN,
+    PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED, RECLAIMED_LENT, RECOVERED,
     REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS,
     RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED, STOPPED_LENDING, STREAMED,
     TABLE_GONE, TAKEN_HALF, TWO, UNTOLD, VANISHED, WALKED, check,
@@ -1741,6 +1741,45 @@ fn a_folder_moved_and_the_worker_restarted() {
         scenario,
         &[LOCAL, MOVED_AWAY, DIED_BETWEEN, MOVED_BETWEEN_LISTINGS],
     );
+}
+
+/// The file system is mounted again beside the move: the new mount has no name
+/// and no record, and finds the file by listing or by looking it up.
+#[test]
+fn a_file_moved_and_mounted_again() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::X), Use::Write(At::D)],
+        opens_of: [Some(At::F), None],
+        opens: true,
+        moves_away: Some(At::F),
+        remounts: 1,
+        asked: 3,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, MOVED_AWAY, LEFT_BEFORE_MOUNT]);
+}
+
+/// The same where the sandbox is booted again and a folder over the file moves.
+#[test]
+fn a_folder_moved_and_booted_again() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::G], &[]],
+        plain: &[Use::Write(At::X), Use::Write(At::D)],
+        opens_of: [Some(At::G), None],
+        opens: true,
+        moves_away: Some(At::E),
+        reboots: 1,
+        asked: 3,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, MOVED_AWAY, LEFT_BEFORE_MOUNT]);
 }
 
 /// The same for a file with a second name in a folder also lent: its record

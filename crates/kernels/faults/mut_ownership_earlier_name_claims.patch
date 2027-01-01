@@ -1,6 +1,6 @@
 A name learnt under an earlier grant claims a change.
 verus: refused
-binary: ownership_model scenarios::a_file_moved_while_its_folder_is_not_lent
+binary: ownership_model scenarios::a_file_moved_while_its_folder_is_not_lent scenarios::a_file_moved_and_mounted_again scenarios::a_folder_moved_and_booted_again
 red: nothing forbidden happened
 --- a/crates/kernels/src/ownership/parents.rs
 +++ b/crates/kernels/src/ownership/parents.rs

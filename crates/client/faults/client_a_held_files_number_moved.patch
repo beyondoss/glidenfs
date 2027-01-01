@@ -1,9 +1,10 @@
 A file's inode number moves while a program holds it open.
 client: tree::tests::an_object_made_here_takes_the_servers_number_once_closed
 diff --git a/crates/client/src/tree/mod.rs b/crates/client/src/tree/mod.rs
+index 2a86325d..57879302 100644
 --- a/crates/client/src/tree/mod.rs
 +++ b/crates/client/src/tree/mod.rs
-@@ -675,7 +675,10 @@
+@@ -746,7 +746,10 @@ impl Tree {
          // A folder's number is the server's at once: a grant is found by it.
          let held_open = server.fileid != ours
              && server.kind != FileType::Directory
@@ -12,6 +13,6 @@ diff --git a/crates/client/src/tree/mod.rs b/crates/client/src/tree/mod.rs
 +                let _ = open;
 +                false
 +            };
-         let shown = Attr {
-             fileid: if held_open { ours } else { server.fileid },
-             modified: cache::shown(before, told(&server)).mtime,
+         // A file without a name never has one again. The server keeps one
+         // that is open here under a name of its own, and counts that.
+         let links = match self.deleted(node) {

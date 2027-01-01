@@ -1,15 +1,15 @@
 The holder is told a grant is drained while mapped pages of its files are out.
 lent: locked
 diff --git a/crates/client/src/mount/own/host.rs b/crates/client/src/mount/own/host.rs
-index 09dccea5..63094be4 100644
+index 33e1bf50..5be15118 100644
 --- a/crates/client/src/mount/own/host.rs
 +++ b/crates/client/src/mount/own/host.rs
-@@ -100,7 +100,7 @@ impl link::Host for Lent {
+@@ -158,7 +158,7 @@ impl link::Host for Lent {
+     }
  
      fn drain(&self, grant: GrantId) -> bool {
-         let mount = self.0.upgrade();
--        mount.is_some_and(|m| m.drains(grant))
-+        mount.is_some_and(|_| grant.0 != grant.0)
+-        self.side().is_some_and(|side| side.drains(grant))
++        self.side().is_some_and(|_| grant.0 != grant.0)
      }
  
      fn askable(&self, folder: Handle) -> bool {
