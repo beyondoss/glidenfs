@@ -131,3 +131,44 @@ sudo glidenfs add --control /run/glidenfs.sock --ids 268435456 \
 
 Keep passing `restored` on retries until the server reports `READY`. Omit
 it on normal restarts. See [restore behavior](ARCHITECTURE.md#starting-from-an-older-copy).
+
+## Snapshot or fork a client machine
+
+This is for the program that snapshots, restores or forks virtual machines
+that mount a volume with the GlideNFS client. A client may hold changes the
+server does not have yet, and a snapshot copies them. Only one machine may
+send them. The client tells its programs about changes it has to drop, but
+only the platform knows which machine is which.
+
+It speaks to a mount through [`Platform`](crates/client/src/platform.rs),
+which is a Rust API: `glidenfs-client` has no command for it yet.
+
+**Before a snapshot**, call `prepare_sleep` and wait for `true`. Then nothing
+is unsent and no folder is lent, so a copy has nothing to lose. After `false`
+the snapshot is still usable, but every copy drops the changes that were
+unsent, and the next `fsync` or `close` of those files fails with `EIO`.
+
+**After every restore**, call `woke` within 5 seconds:
+
+| What happened | Call |
+| --- | --- |
+| The machine never ran again after the snapshot, and this is the only machine started from it | `woke(false)` |
+| The original ran on, even briefly, and then died | `woke(true)` |
+| The original is still running | `woke(true)` |
+| Several machines start from one snapshot | `woke(true)` in each |
+| You do not know | `woke(true)` |
+
+`woke(false)` in any other case can lose changes that `fsync` reported as
+saved. A machine brought back from an older snapshot after its host was lost
+is the second row: it ran on after the snapshot.
+
+**Also required:**
+
+- Wait for `woke` to return before taking the next snapshot of that machine.
+- No two running machines may reach the server from one address. Give a copy
+  its own address before calling `woke`.
+- Give the guest `/dev/vmclock0`. Without it the client cannot see that it
+  was restored, and borrows no folder.
+- Before booting a copy of a machine's disk without its memory, delete each
+  mount's private directory (`/var/lib/glidenfs/workspace` above) from the
+  copy. It names the original.

@@ -236,6 +236,9 @@ impl Platform {
     }
 
     /// The machine resumed: this is the one that slept, or a copy of it.
+    /// Not a copy only if the original never ran again after the snapshot and no
+    /// other machine starts from it: said of any other, changes reported safe can
+    /// be lost (DEPLOYMENT.md, "Snapshot or fork a client machine").
     pub fn woke(&self, copy: bool) -> io::Result<()> {
         let word = if copy { WOKE_COPY } else { WOKE_SAME };
         let taken = self.say(word, Duration::ZERO, SLACK)?;
