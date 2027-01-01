@@ -75,8 +75,12 @@ impl Files<'_> {
             second: false,
             folder_moved: false,
         };
-        let Res::Changed { dir, .. } =
-            self.run(op, |work| self.volume.execute(&who, work, &mut request))?
+        let Res::Changed { dir, .. } = self.run(op, |work| {
+            if let Work::Remove { at, .. } = &work {
+                self.volume.keep_open(self.core, &at.pin, &at.name);
+            }
+            self.volume.execute(&who, work, &mut request)
+        })?
         else {
             return Err(SERVERFAULT);
         };
@@ -107,7 +111,13 @@ impl Files<'_> {
             second: false,
             folder_moved: false,
         };
-        let done = self.run(op, |work| self.volume.execute(&who, work, &mut request));
+        let done = self.run(op, |work| {
+            // What the new name showed goes as by REMOVE.
+            if let Work::Rename { to, .. } = &work {
+                self.volume.keep_open(self.core, &to.pin, &to.name);
+            }
+            self.volume.execute(&who, work, &mut request)
+        });
         // Also when the rename failed after it had moved.
         self.moved_folder = matches!(
             request,

@@ -53,7 +53,7 @@ mod disk;
 mod errors;
 mod execute;
 mod fileop;
-pub(crate) use entry::{Lent, Placed, Placing};
+pub(crate) use entry::{Lent, PLAIN, Placed, Placing};
 pub(crate) use fileop::FileOp;
 mod entry;
 mod gate;
@@ -199,6 +199,8 @@ pub(crate) struct Volume {
     change_seed: u64,
     /// Marks the stateids of this instance (`volume/stateid.rs`).
     boot: [u8; 4],
+    /// A file kept for opens may have a hidden name (`volume/entry.rs`).
+    plain_kept: AtomicBool,
     /// Objects refused because their owners are not the export's.
     outside: crate::report::Counter,
     /// 8-byte handles refused: a file gone, or a guess.
@@ -388,6 +390,7 @@ impl Volume {
             pseudo,
             boot,
             epoch,
+            plain_kept: AtomicBool::new(true),
             outside: crate::report::Counter::new(),
             bare_stale: crate::report::Counter::new(),
             errors: errors::Unexpected::default(),

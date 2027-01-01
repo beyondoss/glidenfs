@@ -550,6 +550,7 @@ impl Loop {
 /// Once a second, drop expired leases.
 fn tick(export: &Export) {
     export.core.tick_if_due();
+    export.volume.sweep_opened(&export.core);
     if let Some(owners) = &export.owners {
         owners.tick(export);
     }

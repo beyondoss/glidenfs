@@ -682,6 +682,12 @@ impl Core {
         Ok(state.held_by_others(client))
     }
 
+    /// Whether any client has `object` open.
+    pub(crate) fn is_open(&self, object: ObjectId) -> Result<bool> {
+        let state = self.lock().ok_or(status::SERVERFAULT)?;
+        Ok(state.is_open(object))
+    }
+
     /// Whether clients may still be reclaiming.
     pub(crate) fn in_grace(&self) -> bool {
         let now = self.now();

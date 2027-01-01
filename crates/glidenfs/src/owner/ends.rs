@@ -99,6 +99,10 @@ impl Ownership {
         let mut owners: Vec<Hidden> = Vec::new();
         let mut at = HashMap::new();
         for (owner, name, object) in kept {
+            // Kept for plain opens: `Volume::sweep_opened` sees to those.
+            if owner == crate::volume::PLAIN {
+                continue;
+            }
             let owner = OwnerId(owner);
             let next = owners.len();
             let index = *at.entry(owner).or_insert(next);

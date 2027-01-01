@@ -5,6 +5,7 @@ use super::execute::Pinned;
 use super::redo::{MADE, made_value};
 use super::staged::staged_name;
 use super::*;
+use crate::core::Core;
 use crate::owner::{Ownership, applied::Made, parents::Changed, touched::Written};
 use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
 use disk::entry::Staged;
@@ -584,6 +585,73 @@ impl Volume {
         Ok(false)
     }
 
+    /// Before `name` goes from `dir`: a file a client has open is given a
+    /// hidden name as well. Only a file with a name outlasts the instance, so
+    /// without one a planned stop would take it from whoever has it open.
+    /// [`Self::sweep_opened`] removes the name once nobody has. Where the file
+    /// cannot be kept, its name goes all the same.
+    pub(super) fn keep_open(&self, core: &Core, dir: &File, name: &[u8]) {
+        if let Err(status) = self.try_keep_open(core, dir, name) {
+            crate::report::report(format_args!("an open file was not kept: {}", status.0));
+        }
+    }
+
+    fn try_keep_open(&self, core: &Core, dir: &File, name: &[u8]) -> Result<()> {
+        let server = AsServer::server();
+        let pin = match disk::server::lookup(&server, dir, name, None) {
+            // The change itself says so.
+            Err(NOENT) => return Ok(()),
+            found => found?,
+        };
+        let metadata = Self::metadata(&pin)?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Ok(());
+        }
+        if !core.is_open(self.identify(pin.try_clone()?)?.id)? {
+            return Ok(());
+        }
+        let hidden = self.kept_folder()?;
+        match disk::entry::link(&server, &pin, &hidden, &kept_name(PLAIN, metadata.ino())) {
+            // A change refused after this left it.
+            Ok(()) | Err(EXIST) => self.plain_kept.store(true, Ordering::Release),
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Once a second: remove the names [`Self::keep_open`] gave to files
+    /// nobody has open. An instance begins by looking, once whoever had them
+    /// open has had its grace to reclaim.
+    pub(crate) fn sweep_opened(&self, core: &Core) {
+        if !self.plain_kept.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let swept = (|| {
+            if core.in_grace() {
+                return Ok(true);
+            }
+            let mut left = false;
+            for (owner, name, object) in self.kept_names()? {
+                if owner != PLAIN {
+                    continue;
+                }
+                if core.is_open(object)? {
+                    left = true;
+                } else {
+                    self.forget_kept(&name)?;
+                }
+            }
+            Ok(left)
+        })();
+        let left = swept.unwrap_or_else(|status: Status| {
+            crate::report::report(format_args!("open files not swept: {}", status.0));
+            true
+        });
+        if left {
+            self.plain_kept.store(true, Ordering::Release);
+        }
+    }
+
     /// Remove a hidden name; its file goes with its last link.
     pub(crate) fn forget_kept(&self, name: &[u8]) -> Result<()> {
         let dir = self.kept_folder()?;
@@ -792,6 +860,10 @@ impl Volume {
         Ok(())
     }
 }
+
+/// In place of an owner, in the name of a file kept for the opens of plain
+/// clients.
+pub(crate) const PLAIN: u128 = 0;
 
 pub(super) fn kept_folder_name() -> Vec<u8> {
     let mut name = glidenfs_state::STAGED_PREFIX.to_vec();

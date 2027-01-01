@@ -105,6 +105,7 @@ pub(crate) fn say(line: std::fmt::Arguments<'_>) -> io::Result<()> {
 pub(crate) fn expire_leases(export: Option<&crate::export::Export>) {
     if let Some(export) = export {
         export.core.tick_if_due();
+        export.volume.sweep_opened(&export.core);
         if let Some(owners) = &export.owners {
             owners.tick(export);
         }
