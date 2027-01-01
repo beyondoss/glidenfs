@@ -491,11 +491,25 @@ impl Mount {
         // Done already, and waited since for the kernel to drop pages.
         let written = dropped.and_then(|_| self.note(unique).written);
         let done = written.map(|answer| Ok(Reply::Data(answer.to_vec())));
+        // Resumed after its program was killed: nothing more is done for it,
+        // but for a lock that is had and now given back. A successor finds
+        // out what was got by making the call.
+        let dead = !request.recovered()
+            && request.answered()
+            && self.note(unique).forgotten != Some(rule::Forgotten::Locked);
         let handled = match done.or_else(|| self.replayed(&asked, &call)) {
+            _ if dead => Ok(Reply::Fail(Errno::INTR)),
             Some(handled) => handled,
             None if self.unsynced(unique) => Ok(Reply::Fail(Errno::IO)),
-            None if matches!(call, Call::Write { .. } | Call::Setattr { .. })
-                && request.behind_the_dead() =>
+            // Not a write back: the kernel holds pages while it is out, which
+            // what it would wait for may need.
+            None if matches!(
+                call,
+                Call::Write {
+                    writeback: false,
+                    ..
+                } | Call::Setattr { .. }
+            ) && request.behind_the_dead() =>
             {
                 Err(Step::Held)
             }
@@ -520,7 +534,10 @@ impl Mount {
         // [`cache::dropped`]: the pages go before the kernel hears of the
         // write.
         let step = match (step, dropped) {
-            (Step::Done(Reply::Data(data)), Some(range)) if written.is_none() => {
+            // The kernel drops every page of a killed program's write anyway.
+            (Step::Done(Reply::Data(data)), Some(range))
+                if written.is_none() && !request.answered() =>
+            {
                 match data.first_chunk().copied() {
                     Some(answer) => {
                         self.remember(unique, |note| note.written = Some(answer));

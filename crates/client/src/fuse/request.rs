@@ -227,7 +227,8 @@ pub(super) struct Room {
     /// By `unique`.
     pub(super) live: HashMap<u64, Noted>,
     /// Those of them that change a file, whose program was killed and answered
-    /// with a thread still at it: the request and the node.
+    /// with a thread still at it: the request and the node. Other changes of
+    /// the node wait for these.
     dead: Vec<(u64, u64)>,
     /// A look at the calls is to come.
     looking: bool,
@@ -566,6 +567,9 @@ impl Shared {
             .answered
             .store(u8::from(due.is_none()), Ordering::Release);
         let live = Live::Waiting(kept);
+        // A killed program's call changes nothing once it waits here, and
+        // what would wait for it may be what it waits for itself.
+        room.dead.retain(|(dead, _)| *dead != unique);
         room.live.insert(
             unique,
             Noted {
@@ -885,9 +889,6 @@ impl Waiting {
             on: On::Running,
             ..noted
         };
-        if running.due.is_none() && running.about.changes {
-            room.dead.push((unique, running.about.node));
-        }
         room.live.insert(unique, running);
         Some((slot, seen))
     }

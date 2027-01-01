@@ -1,0 +1,16 @@
+A write of a killed program still at the server holds back no other change of
+its file: a newer write goes ahead of it, and is undone when it lands.
+binary: stuck a_killed_write_is_gone_and_never_lands_on_a_newer_one
+diff --git a/crates/client/src/fuse/request.rs b/crates/client/src/fuse/request.rs
+index b28c4b0d..d56bff81 100644
+--- a/crates/client/src/fuse/request.rs
++++ b/crates/client/src/fuse/request.rs
+@@ -694,7 +694,7 @@ impl Request {
+         let room = self.shared.room();
+         room.dead
+             .iter()
+-            .any(|&(dead, of)| of == node && dead != unique)
++            .any(|&(dead, of)| of == node && dead != unique && of == 0)
+     }
+ 
+     /// A process that died held this request: it may have run, and have been

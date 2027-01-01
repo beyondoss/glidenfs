@@ -582,7 +582,7 @@ fn killed_write(test: &str) -> io::Result<()> {
 fn killed_lock(test: &str) -> io::Result<()> {
     let dir = scratch("killed-lock")?;
     // LOCK's offset and length of a whole file.
-    hold_for(&[[0; 8], [0xff; 8]].concat());
+    hold_for(&[0_u64.to_be_bytes(), (1_u64 << 63).to_be_bytes()].concat());
     let server = ShortLease::new("stuck-killed-lock", 90)?;
     fs::write(server.root().join("v000/w"), b"first")?;
     let mounted = Mounted::new(test, &dir, server.address())?;
@@ -666,7 +666,7 @@ impl Controlled {
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let line = text
             .lines()
-            .find(|l| l.starts_with("glidenfs_used{") && l.contains("what=\"opens\""));
+            .find(|l| l.starts_with("glidenfs_used{") && l.contains("what=\"opens_and_locks\""));
         line.and_then(|line| line.rsplit(' ').next())
             .and_then(|count| count.parse().ok())
             .ok_or_else(|| io::Error::other(format!("no count of opens in {text}")))
