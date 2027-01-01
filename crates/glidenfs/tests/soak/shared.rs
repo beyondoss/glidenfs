@@ -344,8 +344,12 @@ pub(crate) fn run(program: Program, load: Load) -> io::Result<()> {
         lines: Vec::new(),
     };
     loop {
-        if shared.program.flag("pause").is_some() {
-            shared.report()?;
+        if let Some(said) = shared.program.flag("pause") {
+            // Only a checkpoint, which is numbered, reads the report: one
+            // written for another pause would be written over.
+            if said.parse::<u64>().is_ok() {
+                shared.report()?;
+            }
             if shared.program.flag("stop").is_some() {
                 return shared.program.finish();
             }

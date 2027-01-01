@@ -34,7 +34,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -707,8 +707,27 @@ impl Harness {
         }
         if self.o.lends {
             never.extend(little_lent(all));
+            never.extend(Self::killed_with_all_sent(all));
         }
         never
+    }
+
+    /// The kinds of kill that met a mount with changes of a lent folder
+    /// unsent less than half the times they were made. Not one a cycle: the
+    /// server does not always lend the folder a kill asks for.
+    fn killed_with_all_sent(all: &state::State) -> Vec<String> {
+        let mut little = Vec::new();
+        for kind in ["client-kill", "server-kill"] {
+            let made = all.get(&format!("fault {kind}"));
+            let floor = (made / 2).max(made.min(1));
+            let n = all.get(&format!("lent {kind} with changes unsent"));
+            if n < floor {
+                little.push(format!(
+                    "{kind} with changes unsent: {n} of {made}, under {floor}"
+                ));
+            }
+        }
+        little
     }
 
     /// Write `status.json`.
@@ -997,8 +1016,8 @@ impl Harness {
     fn fault(&mut self, kind: &'static str, rng: &mut Rng) -> io::Result<()> {
         self.last_fault = Some((kind.to_owned(), report::unix_seconds(), None));
         self.healed = 0;
-        // A client's kill looks for itself, at its own mount.
-        self.watching = kind != "client-kill";
+        // A kill looks for itself, at the mount it was made to meet.
+        self.watching = !matches!(kind, "client-kill" | "server-kill");
         self.struck = self.watching && self.unsent(None);
         self.inject(kind, rng)?;
         self.watching = false;
@@ -1016,31 +1035,47 @@ impl Harness {
     fn inject(&mut self, kind: &'static str, rng: &mut Rng) -> io::Result<()> {
         match kind {
             "client-kill" => {
-                let m = *rng.pick(&DIES).ok_or_else(|| fail("no mount to kill"))?;
+                // A lending run kills a mount that can have changes unsent.
+                let lends = self.o.lends;
+                let of: Vec<usize> = DIES.into_iter().filter(|m| !lends || borrows(*m)).collect();
+                let m = *rng.pick(&of).ok_or_else(|| fail("no mount to kill"))?;
                 self.say(&format!("fault: SIGKILL the client of mount {m}"))?;
                 let windows = self.run.windows();
                 windows.open(Trouble::ClientDeath(m))?;
+                let struck = self.strike(m, rng)?;
                 self.struck = self.unsent(Some(m));
                 if let Some(client) = self.clients.get(m) {
                     client.kill()?;
                 }
+                self.pass(m);
                 self.healed = now_ms();
                 self.probe(true)?;
+                if let Some(made) = struck {
+                    self.arrived(&made)?;
+                }
                 self.wait(1000)?;
                 windows.close(Trouble::ClientDeath(m))?;
             }
             "server-kill" => {
                 let down = 100 + rng.below(8000);
+                // One that is lent much: alone on it, or killed and back.
+                let m = *rng.pick(&[1, 4, 5]).ok_or_else(|| fail("no mount"))?;
                 self.say(&format!("fault: SIGKILL the server, down {down} ms"))?;
                 let windows = self.run.windows();
                 windows.open(Trouble::ServerDeath)?;
+                let struck = self.strike(m, rng)?;
+                self.struck = self.unsent(Some(m));
                 self.changing_server = true;
                 self.server.kill()?;
+                self.pass(m);
                 self.wait(down)?;
                 self.healed = now_ms();
                 self.server.start()?;
                 self.changing_server = false;
                 self.probe(true)?;
+                if let Some(made) = struck {
+                    self.arrived(&made)?;
+                }
                 self.wait(1000)?;
                 windows.close(Trouble::ServerDeath)?;
             }
@@ -1094,6 +1129,113 @@ impl Harness {
             _ => return Err(fail(format!("no such fault: {kind}"))),
         }
         Ok(())
+    }
+
+    /// Leave mount `m` with a change the server has not had, for a kill to
+    /// meet. A server with work in hand lends little, so the programs pause
+    /// while a new folder of the mount gets lent, and go on before the kill.
+    /// Says which directory that is, with the mount's connection cut or
+    /// stalled.
+    fn strike(&mut self, m: usize, rng: &mut Rng) -> io::Result<Option<PathBuf>> {
+        if !self.o.lends {
+            return Ok(None);
+        }
+        let n = format!("struck-{m}-{}", self.o.state.get("scheduled"));
+        put(&self.run.ctl("pause"), n.as_bytes())?;
+        self.until("every program to pause", 600, |h| h.all_said("paused", &n))?;
+        let made = self.lent_and_unsent(m, &n, rng);
+        fs::remove_file(self.run.ctl("pause"))?;
+        made
+    }
+
+    /// Make directories in the new folder `name` of mount `m` until one is
+    /// made while the mount's connection passes nothing: a server that hears
+    /// nothing answers nothing, so that one was answered from the log.
+    fn lent_and_unsent(
+        &mut self,
+        m: usize,
+        name: &str,
+        rng: &mut Rng,
+    ) -> io::Result<Option<PathBuf>> {
+        // A folder the server refused, or took back, it does not lend again
+        // for a while: each try has its own.
+        for attempt in 0..12 {
+            let name = format!("{name}-{attempt}");
+            let path = self.run.mount(m).join(&name);
+            let folder = Arc::new(self.bounded("a folder to be lent", 240, move || {
+                fs::create_dir(&path)?;
+                // By this handle from here on: a look of its name asks the
+                // server, which takes the folder back for it.
+                File::open(path)
+            })?);
+            let mkdir = |child: &'static str| {
+                let folder = Arc::clone(&folder);
+                thread::spawn(move || {
+                    rustix::fs::mkdirat(&*folder, child, rustix::fs::Mode::from_raw_mode(0o755))
+                })
+            };
+            let joined = |made: thread::JoinHandle<rustix::io::Result<()>>| {
+                made.join()
+                    .map_err(|_| fail("mkdir panicked"))?
+                    .map_err(|e| fail(format!("a directory in {name}: {e}")))
+            };
+            // The first of these asks for the folder; the grant comes by
+            // itself.
+            for child in ["first", "second", "third"] {
+                let made = mkdir(child);
+                self.until("a directory made", 240, |_| made.is_finished())?;
+                joined(made)?;
+                self.wait(200)?;
+            }
+            let mode = if rng.one_in(2) { rig::CUT } else { rig::STALL };
+            if let Some(relay) = self.relays.get(m) {
+                relay.mode.store(mode, Ordering::Release);
+            }
+            let made = mkdir("unsent");
+            let until = now_ms() + 1000;
+            while !made.is_finished() && now_ms() < until {
+                self.wait(20)?;
+            }
+            let lent = made.is_finished();
+            if !lent {
+                self.pass(m);
+                self.until("a directory made", 240, |_| made.is_finished())?;
+            }
+            joined(made)?;
+            if lent {
+                // The mount says so every 100 ms.
+                let until = now_ms() + 1000;
+                while !self.unsent(Some(m)) && now_ms() < until {
+                    self.wait(20)?;
+                }
+                return Ok(Some(PathBuf::from(name).join("unsent")));
+            }
+            let path = self.run.mount(m).join(&name);
+            self.bounded("removing a folder not lent", 240, move || {
+                fs::remove_dir_all(path)
+            })?;
+        }
+        self.say(&format!(
+            "no folder of mount {m} was lent: this kill meets nothing unsent"
+        ))?;
+        Ok(None)
+    }
+
+    /// What a program was answered has reached the server, though the kill met
+    /// it unsent: a mount that lives the whole run sees it.
+    fn arrived(&mut self, made: &Path) -> io::Result<()> {
+        let made = self.run.mount(2).join(made);
+        self.bounded("a change unsent at a kill to arrive", 240, move || {
+            fs::metadata(&made)?;
+            made.parent().map_or(Ok(()), fs::remove_dir_all)
+        })
+    }
+
+    /// Mount `m`'s connection as it should be.
+    fn pass(&self, m: usize) {
+        if let Some(relay) = self.relays.get(m) {
+            relay.mode.store(rig::PASS, Ordering::Release);
+        }
     }
 
     fn relay(&mut self, one: usize, mode: u64, ms: u64) -> io::Result<()> {

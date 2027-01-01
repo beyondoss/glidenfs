@@ -102,9 +102,16 @@ The summary and `status` count grants taken and given back (for a call of the
 mount's own, for another mount, for room, or lost at the server), changes
 answered from a lent folder, and the faults during which a mount had logged a
 change and the server had not yet answered a later one (seen ten times a
-second, so a moment shorter than that is missed). Such a moment is rare:
-5 of 28 `cut` and `slow` faults and none of 22 client kills met one, so dying
-with unsent changes is barely covered.
+second, so a moment shorter than that is missed). A `cut` or `slow` fault
+rarely meets one. A kill of a lending run is made to: the programs pause while
+a new folder of the mount gets lent, the mount's connection is cut or stalled,
+one more directory is made there (answered with nothing passing, so from the
+log), the programs go on and the kill comes. The directory must then be seen by
+another mount. `client-kill` takes mount 1 or 5 for this (mount 3 borrows
+nothing, so a lending run does not kill it), `server-kill` mount 1, 4 or 5. The
+server does not always lend, so some kills still meet nothing unsent: 7 of 12
+met one in an 8 minute run. A run in which less than half of either kind
+met one has NEVER HAPPENED.
 
 ## Growth
 
