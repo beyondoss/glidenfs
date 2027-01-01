@@ -193,6 +193,9 @@ pub struct Scenario {
     pub window: u64,
     pub pauses: u8,
     pub copies: u8,
+    /// Holder 0 is snapshotted, runs on, dies, and the snapshot is restored in
+    /// its place, at its address, and told it is the one that slept.
+    pub restores: u8,
     /// The platform may never say which a resumed holder is: the holder then
     /// takes itself for a copy.
     pub no_word: bool,
@@ -331,6 +334,7 @@ pub const NOTHING: Scenario = Scenario {
     window: 0,
     pauses: 0,
     copies: 0,
+    restores: 0,
     no_word: false,
     locks: [0, 0],
     served_open: false,
@@ -757,6 +761,7 @@ pub struct Left {
     pub restarts: u8,
     pub pauses: u8,
     pub copies: u8,
+    pub restores: u8,
     pub flush_fails: u8,
     /// Days an owner can stay silent.
     pub days: u8,
@@ -927,6 +932,12 @@ pub struct World {
     pub taken_half: bool,
     /// The scenario's [`Scenario::window`].
     pub window: u64,
+    /// Holder 0 as it was snapshotted, until it is restored.
+    pub snapshot: Option<Box<Side>>,
+    /// The changes the original made past the snapshot it was restored from.
+    pub ran_past: BTreeSet<u8>,
+    /// A HELLO's answer showed a holder that another had used its id.
+    pub outran: bool,
     pub broken: Option<&'static str>,
 }
 
@@ -1054,6 +1065,10 @@ pub enum Action {
     Pause(usize),
     Resume(usize),
     Copy,
+    /// A snapshot of holder 0 is taken.
+    Snapshot,
+    /// Holder 0 dies and the snapshot runs in its place.
+    Restore,
 }
 
 impl Scenario {
@@ -1188,6 +1203,9 @@ impl World {
             reclaim_waited: false,
             reclaimed_late: false,
             taken_half: false,
+            snapshot: None,
+            ran_past: BTreeSet::new(),
+            outran: false,
             window: s.window,
             server: Server::new(LEASE),
             table_rooms: Vec::new(),
@@ -1264,6 +1282,7 @@ impl World {
                 restarts: s.restarts,
                 pauses: s.pauses,
                 copies: s.copies,
+                restores: s.restores,
                 flush_fails: s.flush_fails,
                 days: s.days,
                 unlinks: s.unlinks,

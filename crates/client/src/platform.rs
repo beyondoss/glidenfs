@@ -213,6 +213,11 @@ const DONE: usize = 8;
 const OK: usize = 12;
 /// How long a sleep may take, in milliseconds.
 const PATIENCE: usize = 16;
+/// `SAID` of the latest thing said with the counter's value beside it, and
+/// that value's two halves. A process which writes no such value leaves an
+/// earlier number here, and zero before any.
+const STAMPED: usize = 20;
+const AT: usize = 24;
 
 const SLEEP: u32 = 1;
 const WOKE_SAME: u32 = 2;
@@ -226,7 +231,11 @@ const SLACK: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Word {
     Sleep(Duration),
-    Woke { copy: bool },
+    /// `about`: the counter's value it was said at, if its sayer reads it.
+    Woke {
+        copy: bool,
+        about: Option<u64>,
+    },
 }
 
 /// The platform's word to a mount, said by the process that holds it. A worker
@@ -236,6 +245,8 @@ pub(crate) enum Word {
 pub struct Platform {
     page: Arc<Map>,
     one: Arc<Mutex<()>>,
+    /// Read at each thing said, by the one who says.
+    counter: Option<Arc<Counter>>,
 }
 
 fn sleep_on(word: &AtomicU32, seen: u32, most: Option<Duration>) {
@@ -260,7 +271,14 @@ impl Platform {
         Ok(Self {
             page: Arc::new(page),
             one: Arc::default(),
+            counter: None,
         })
+    }
+
+    /// Say with each word the value `counter` had.
+    pub(crate) fn counting(mut self, counter: Counter) -> Self {
+        self.counter = Some(Arc::new(counter));
+        self
     }
 
     /// The machine is about to sleep or be copied: nothing more is borrowed,
@@ -272,8 +290,9 @@ impl Platform {
 
     /// The machine resumed: this is the one that slept, or a copy of it.
     /// Not a copy only if the original never ran again after the snapshot and no
-    /// other machine starts from it: said of any other, changes reported safe can
-    /// be lost (DEPLOYMENT.md, "Snapshot or fork a client machine").
+    /// other machine starts from it (DEPLOYMENT.md, "Snapshot or fork a client
+    /// machine"). The mount takes itself for a copy all the same if the server
+    /// shows another has used its id since.
     pub fn woke(&self, copy: bool) -> io::Result<()> {
         let word = if copy { WOKE_COPY } else { WOKE_SAME };
         let taken = self.say(word, Duration::ZERO, SLACK)?;
@@ -288,6 +307,16 @@ impl Platform {
         let patience = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX);
         page.word(PATIENCE).store(patience, Ordering::Release);
         page.word(WORD).store(word, Ordering::Release);
+        if let Some(counter) = &self.counter {
+            let at = counter.generation();
+            let halves = [at & u64::from(u32::MAX), at >> 32];
+            for (half, value) in halves.into_iter().enumerate() {
+                let value = u32::try_from(value).unwrap_or_default();
+                page.word(AT + 4 * half).store(value, Ordering::Release);
+            }
+            let next = page.word(SAID).load(Ordering::Acquire).wrapping_add(1);
+            page.word(STAMPED).store(next, Ordering::Release);
+        }
         let said = page
             .word(SAID)
             .fetch_add(1, Ordering::AcqRel)
@@ -340,9 +369,14 @@ fn answer(page: &Map, said: u32, act: &dyn Fn(Word) -> bool) {
             let patience = page.word(PATIENCE).load(Ordering::Acquire);
             Word::Sleep(Duration::from_millis(patience.into()))
         }
-        word => Word::Woke {
-            copy: word != WOKE_SAME,
-        },
+        word => {
+            let half = |at: usize| u64::from(page.word(at).load(Ordering::Acquire));
+            let stamped = page.word(STAMPED).load(Ordering::Acquire) == said;
+            Word::Woke {
+                copy: word != WOKE_SAME,
+                about: stamped.then(|| half(AT) | half(AT + 4) << 32),
+            }
+        }
     };
     page.word(OK).store(u32::from(act(word)), Ordering::Release);
     page.word(DONE).store(said, Ordering::Release);

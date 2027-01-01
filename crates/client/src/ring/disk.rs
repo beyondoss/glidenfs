@@ -133,12 +133,16 @@ pub fn client_name(folder: &Path) -> io::Result<Option<[u8; 16]>> {
     Ok(Some(found))
 }
 
-/// A name no other machine has, kept in `folder` if the disk has room.
-pub fn new_client_name(folder: &Path) -> io::Result<[u8; 16]> {
+/// A name no other machine has.
+pub fn new_client_name() -> io::Result<[u8; 16]> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    keep_if_room(folder, CLIENT, &bytes)?;
     Ok(bytes)
+}
+
+/// Keep `name` in `folder` as this copy's, if the disk has room.
+pub fn keep_client_name(folder: &Path, name: &[u8; 16]) -> io::Result<()> {
+    keep_if_room(folder, CLIENT, name)
 }
 
 /// The owner id kept in `folder`, and the one given up there.
@@ -164,7 +168,23 @@ fn owners(folder: &Path) -> io::Result<Option<(OwnerId, Option<OwnerId>)>> {
 /// The owner id of `folder` that was given up and whose grants the server has
 /// not yet all got back. It outlives the worker that gave it up.
 pub(super) fn spent(folder: &Path) -> io::Result<Option<OwnerId>> {
-    Ok(owners(folder)?.and_then(|(_, spent)| spent))
+    let owners = owners(folder)?;
+    Ok(owners.and_then(|(owner, spent)| spent.filter(|spent| *spent != owner)))
+}
+
+/// Whether the ids in `folder` are another machine's ([`disown`]).
+pub(super) fn disowned(folder: &Path) -> io::Result<bool> {
+    let owners = owners(folder)?;
+    Ok(owners.is_some_and(|(owner, spent)| spent == Some(owner)))
+}
+
+/// This machine is a copy, and `owner` and whatever was given up before it are
+/// the original's: nothing is ever said under them again. Written as `owner`
+/// given up for itself, in one write of the record that holds them, until
+/// [`new_identity`] replaces it.
+pub(super) fn disown(folder: &Path, owner: OwnerId) -> io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    keep(folder, IDENTITY, &[owner.0.to_le_bytes(); 2].concat())
 }
 
 /// The server has back every grant it gave `owner`.
@@ -178,16 +198,23 @@ pub(super) fn returned(folder: &Path, owner: OwnerId) -> io::Result<()> {
 /// Replace the owner id of `folder` with a fresh one. `held`: the old id, if
 /// the server may still have grants of it. It is written with the new one, in
 /// one write. One already noted there stays: no id made after it was ever
-/// said to the server.
+/// said to the server. Of a folder [`disown`]ed, nothing is noted.
 pub(super) fn new_identity(folder: &Path, held: Option<OwnerId>) -> io::Result<OwnerId> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     // The segments that left are gone on disk before the new name is.
     sync_folder(folder)?;
-    match held {
-        Some(held) => {
-            let held = spent(folder)?.unwrap_or(held);
-            let record = [bytes, held.0.to_le_bytes()].concat();
+    let note = if disowned(folder)? {
+        Some(OwnerId(0))
+    } else {
+        match held {
+            Some(held) => Some(spent(folder)?.unwrap_or(held)),
+            None => None,
+        }
+    };
+    match note {
+        Some(note) => {
+            let record = [bytes, note.0.to_le_bytes()].concat();
             keep(folder, IDENTITY, &record)?;
         }
         None => keep(folder, IDENTITY, &bytes)?,

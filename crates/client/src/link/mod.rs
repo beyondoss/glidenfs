@@ -293,7 +293,12 @@ impl Link {
     /// The platform's word after a resume: this is the sandbox that slept, or
     /// a copy of it. A copy's link ends without a byte sent under the old id.
     pub fn woke(&self, copy: bool) -> io::Result<()> {
-        lock(&self.talk).woke(&self.owner, self.host.as_ref(), copy)?;
+        self.woke_about(copy, None)
+    }
+
+    /// [`Link::woke`], of a word said when the counter read `about`.
+    pub(crate) fn woke_about(&self, copy: bool, about: Option<u64>) -> io::Result<()> {
+        lock(&self.talk).woke(&self.owner, self.host.as_ref(), copy, about)?;
         self.owner.poke();
         Ok(())
     }
@@ -328,6 +333,10 @@ impl Link {
         dial: Arc<dyn Dial>,
         ended: impl FnOnce(Ended) + Send + 'static,
     ) -> io::Result<()> {
+        // A copy whose client was restarted before it had an id of its own.
+        if self.owner.disowned() {
+            self.woke(true)?;
+        }
         let runner = Arc::new(Runner {
             link: Arc::clone(self),
             dial,

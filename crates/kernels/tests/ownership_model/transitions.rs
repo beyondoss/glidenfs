@@ -676,8 +676,30 @@ impl World {
                 copy.generation += 1;
                 self.holders[1] = copy;
             }
+            Action::Snapshot => self.snapshot = Some(Box::new(self.holders[0].clone())),
+            Action::Restore => self.restore(),
             _ => {}
         }
+    }
+
+    /// The original dies, and the snapshot of it runs in its place: at its
+    /// address, on a new connection, and told it is the one that slept.
+    fn restore(&mut self) {
+        let Some(mut restored) = self.snapshot.take() else {
+            return;
+        };
+        self.left.restores -= 1;
+        let original = &self.holders[0];
+        let past = original
+            .history
+            .iter()
+            .filter(|c| !restored.history.contains(c));
+        self.ran_past = past.map(|c| c.id).collect();
+        self.drop_link(0);
+        restored.generation = self.holders[0].generation + 1;
+        restored.greet = true;
+        restored.adopt_refused = None;
+        self.holders[0] = *restored;
     }
 
     /// Holder `h`'s connection is gone: nothing on it arrives, and what the
@@ -3212,6 +3234,12 @@ impl World {
         self.holders[h].greet = false;
         let held = held.into_iter().map(GrantId).collect();
         let events = holder::welcome(&self.holders[h].h, &held, Position(upto));
+        if matches!(events.first(), Some(holder::Event::Woke { copy: true })) {
+            if self.ran_past.is_empty() {
+                self.broken = Some("an honest holder was taken for a copy");
+            }
+            self.outran = true;
+        }
         if events
             .iter()
             .any(|e| matches!(e, holder::Event::Recalled { .. }))
