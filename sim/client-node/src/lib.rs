@@ -67,3 +67,25 @@ pub unsafe extern "C" fn sim_client_run(fuse: i32, memory: i32, port: u16, machi
 pub unsafe extern "C" fn sim_client_watch(watch: glidenfs_client::probe::Lending) {
     glidenfs_client::probe::lending(watch);
 }
+
+/// Write what this copy ran to `path`, in a build that counts it (`sim/exam/client.sh`). The world ends with `_exit`, which would lose it.
+///
+/// # Safety
+/// `path` is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sim_cover(path: *const std::ffi::c_char) {
+    #[cfg(sim_cover)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the counting runtime of this build; it keeps the name, which is used before this returns.
+        unsafe {
+            __llvm_profile_set_filename(path);
+            __llvm_profile_write_file();
+        }
+    }
+    #[cfg(not(sim_cover))]
+    let _ = path;
+}

@@ -46,6 +46,7 @@ fn main() {
     let images = server::load(&lib, starts).expect("the server");
     let config = schedule(plan.seed);
     let (told, report) = simos::run(config, || story::tell(&plan, images));
+    server::covered(plan.seed);
     end(told, report.fingerprint)
 }
 

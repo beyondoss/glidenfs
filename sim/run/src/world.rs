@@ -3,9 +3,11 @@
 use sim_story::Story;
 use sim_story::check::Violation;
 use sim_story::plan::Plan;
+use std::hash::{Hash as _, Hasher as _};
 use std::io::{Read as _, Write as _};
 use std::marker::PhantomData;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -24,6 +26,32 @@ pub struct Told<E> {
     pub history: Vec<E>,
     pub fingerprint: Option<u64>,
     pub stderr: String,
+    /// The files of the served folder as the story left them.
+    pub disk: u64,
+}
+
+/// Names, kinds, modes, link counts and bytes under `at`: not times and not inode numbers, which two plays never share. The server's own
+/// files (`.glidenfs-*`) are left out.
+fn hash_files(at: &Path, into: &mut std::hash::DefaultHasher) {
+    let Ok(entries) = std::fs::read_dir(at) else { return };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path.file_name().unwrap_or_default();
+        if name.as_encoded_bytes().starts_with(b".glidenfs") {
+            continue;
+        }
+        let Ok(meta) = path.symlink_metadata() else { continue };
+        (name, meta.mode(), meta.nlink()).hash(into);
+        if meta.is_dir() {
+            hash_files(&path, into);
+            "end".hash(into);
+        } else if meta.is_symlink() {
+            std::fs::read_link(&path).ok().hash(into);
+        } else {
+            std::fs::read(&path).ok().hash(into);
+        }
+    }
 }
 
 fn broke(rule: &str, kind: &str, text: String) -> Violation {
@@ -56,6 +84,7 @@ impl<S: Story> World<S> {
             // Programs' own ids, as in service: the fixture's one identity for all is a policy under which no folder is lent.
             .envs((self.libraries.len() > 1).then_some(("GLIDENFS_FIXTURE_AS_CLAIMED", "1")))
             .envs(std::env::var_os("SIM_TRACE").map(|t| ("SIM_TRACE", t)))
+            .envs(std::env::var_os("SIM_COVER").map(|t| ("SIM_COVER", t)))
             .stdin(Stdio::piped())
             .stdout(std::fs::File::create(&out).expect("a file"))
             .stderr(std::fs::File::create(&errors).expect("a file"))
@@ -82,6 +111,8 @@ impl<S: Story> World<S> {
             String::from_utf8_lossy(&text).into_owned()
         };
         let (out, stderr) = (read(&out, 8 << 20), read(&errors, 1 << 20));
+        let mut disk = std::hash::DefaultHasher::new();
+        hash_files(&dir.join("volume/v000"), &mut disk);
         std::fs::remove_dir_all(&dir).expect("our own directory");
         let (mut history, mut fingerprint) = (Vec::new(), None);
         for line in out.lines() {
@@ -111,6 +142,6 @@ impl<S: Story> World<S> {
                 broke("crash", &format!("{s}"), stderr.lines().last().unwrap_or_default().into())
             }),
         };
-        Told { violation, history, fingerprint, stderr }
+        Told { violation, history, fingerprint, stderr, disk: disk.finish() }
     }
 }

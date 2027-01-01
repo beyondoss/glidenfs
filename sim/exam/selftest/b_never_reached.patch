@@ -1,0 +1,13 @@
+diff --git a/crates/client/src/control.rs b/crates/client/src/control.rs
+index 380fa235..f59c8029 100644
+--- a/crates/client/src/control.rs
++++ b/crates/client/src/control.rs
+@@ -55,7 +55,7 @@ mod word {
+ }
+ 
+ fn message(of: u32, body: &[u8]) -> Vec<u8> {
+-    let mut bytes = of.to_le_bytes().to_vec();
++    let mut bytes = of.wrapping_add(1).to_le_bytes().to_vec();
+     bytes.extend_from_slice(body);
+     bytes
+ }

@@ -16,6 +16,21 @@ type Run = unsafe extern "C" fn(*const c_char, usize, *const AtomicBool, u32) ->
 /// `sim_server_watch` of `server-node`.
 type Watch = unsafe extern "C" fn(glidenfs::watch::Watch);
 
+/// `sim_cover` of each copy loaded, when the lines that run are counted.
+type Cover = unsafe extern "C" fn(*const c_char);
+static COVERS: std::sync::Mutex<Vec<Cover>> = std::sync::Mutex::new(Vec::new());
+
+/// Write what each copy ran, after the story: into `SIM_COVER`, by seed and copy.
+pub(crate) fn covered(seed: u64) {
+    let Some(dir) = std::env::var_os("SIM_COVER") else { return };
+    for (n, write) in COVERS.lock().expect("no panic").iter().enumerate() {
+        let to = Path::new(&dir).join(format!("{seed}-{n}.profraw"));
+        let to = CString::new(to.into_os_string().into_encoded_bytes()).expect("no nul");
+        // SAFETY: a C string.
+        unsafe { write(to.as_ptr()) };
+    }
+}
+
 /// An empty volume with the identity key and epoch file a new one starts from.
 pub(crate) fn fresh_volume(root: &Path) -> io::Result<()> {
     let _ = std::fs::remove_dir_all(root);
@@ -59,6 +74,13 @@ pub(crate) fn own_copy(lib: &Path, name: &str, symbols: &[&std::ffi::CStr]) -> R
     if handle.is_null() {
         // SAFETY: `dlerror` after a failed `dlopen` is a C string.
         return Err(unsafe { std::ffi::CStr::from_ptr(libc::dlerror()) }.to_string_lossy().into_owned());
+    }
+    if std::env::var_os("SIM_COVER").is_some() {
+        // SAFETY: the handle just opened and a C string.
+        let entry = unsafe { libc::dlsym(handle, c"sim_cover".as_ptr()) };
+        assert!(!entry.is_null(), "{name} has no sim_cover");
+        // SAFETY: that symbol has this signature.
+        COVERS.lock().expect("no panic").push(unsafe { std::mem::transmute::<*mut c_void, Cover>(entry) });
     }
     symbols
         .iter()

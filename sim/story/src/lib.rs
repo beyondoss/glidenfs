@@ -23,6 +23,10 @@ pub trait Story {
     fn plan(seed: u64) -> Plan<Self::What>;
     fn judge(history: &[Self::Event]) -> Result<(), Violation>;
     fn reach(history: &[Self::Event]) -> BTreeSet<&'static str>;
+    /// What was asked and answered, without when and in what order between askers, so that two plays can be compared.
+    fn observed(history: &[Self::Event]) -> String {
+        history.iter().map(|e| format!("{e:?}\n")).collect()
+    }
     /// The one that a line of the product's own log tells of, where no program can see it.
     fn heard(_line: &str) -> Option<&'static str> {
         None

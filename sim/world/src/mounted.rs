@@ -695,7 +695,9 @@ pub(crate) fn play(server: &Path, client: &Path, plan: Plan<What>) -> ! {
     let servers = server::load(server, 1 + starts).expect("the server");
     let clients = usize::from(MACHINES) + deaths(|w| matches!(w, What::KillClient { .. } | What::Reboot { .. }));
     let clients: Vec<_> = (0..clients).map(|n| load(client, n).expect("the client")).collect();
-    let config = crate::schedule(plan.seed);
+    let seed = plan.seed;
+    let config = crate::schedule(seed);
     let (told, report) = simos::run(config, move || tell(&plan, servers, clients));
+    server::covered(seed);
     crate::end(told, report.fingerprint)
 }
