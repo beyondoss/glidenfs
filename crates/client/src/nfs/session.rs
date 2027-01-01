@@ -168,6 +168,8 @@ impl Slots {
 pub(super) struct Pending {
     slot: Lease,
     pub(super) sent: Sent,
+    /// A write of the kernel's pages ([`Client::write_back`]).
+    pub(super) back: bool,
 }
 
 pub(super) struct Sent {
@@ -430,7 +432,11 @@ impl Client {
             unanswered: false,
         };
         self.record(&sent)?;
-        let mut pending = Pending { slot, sent };
+        let mut pending = Pending {
+            slot,
+            sent,
+            back: false,
+        };
         self.transmit(&mut pending);
         Ok(pending)
     }
@@ -450,12 +456,16 @@ impl Client {
             // The server that had it may have run it.
             unanswered: true,
         };
-        Ok(Pending { slot, sent })
+        Ok(Pending {
+            slot,
+            sent,
+            back: false,
+        })
     }
 
     /// Send `pending`'s bytes; a failure is told by [`Client::finish`].
     pub(super) fn transmit(&self, pending: &mut Pending) {
-        let Pending { slot, sent } = pending;
+        let Pending { slot, sent, .. } = pending;
         // Sent again, a request of the original's session would be answered
         // from its reply cache.
         let done = if !self.worded_or_stopped() {
@@ -518,6 +528,7 @@ impl Client {
             let sent = &mut pending.sent;
             let (seen, reply) = match received {
                 Ok(reply) => {
+                    self.gone.store(false, Ordering::Release);
                     let Judged { seen, at, flags } = judge(reply.body())?;
                     if flags & STATE_REVOKED != 0 {
                         self.revoked.store(true, Ordering::Release);
@@ -574,7 +585,13 @@ impl Client {
                     if let Some(answer) = &reply {
                         answer.reply.retire_connection("the server refused it");
                     }
-                    if !backoff.wait() {
+                    // A write back waits no longer for a server that
+                    // another has already given up on.
+                    let gone = pending.back && self.gone.load(Ordering::Acquire);
+                    if gone || !backoff.wait() {
+                        if pending.back {
+                            self.gone.store(true, Ordering::Release);
+                        }
                         return Err(match seen {
                             Seen::Refused(status) => refused_by_sequence(status),
                             Seen::Nothing | Seen::Ran(_) | Seen::Changed => {

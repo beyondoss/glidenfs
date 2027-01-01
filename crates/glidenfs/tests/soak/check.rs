@@ -259,13 +259,16 @@ pub(crate) struct Growth {
 const WARM: usize = 2;
 const JUDGED: usize = 9;
 
-fn slack(metric: &str) -> u64 {
+fn slack(metric: &str, of: &str) -> u64 {
     match metric {
         "fds" => 12,
         // A cache that lags or leads the tree by a little.
         "fds_beyond_names" => 128,
         "threads" => 12,
-        "rss_kb" => 48 << 10,
+        // Clean runs: after its first ten minutes the server moved by under
+        // 3 MiB, a client by under 7 MiB as its caches filled.
+        "anon_kb" if of.starts_with("server ") => 8 << 10,
+        "anon_kb" => 16 << 10,
         "inodes_beyond_tree" => 100,
         "staged_names" => 20,
         // Bytes on disk.
@@ -279,7 +282,7 @@ fn median(of: &[u64]) -> u64 {
     sorted.get(sorted.len() / 2).copied().unwrap_or(0)
 }
 
-pub(crate) fn grows(metric: &str, samples: &[u64]) -> bool {
+pub(crate) fn grows(metric: &str, of: &str, samples: &[u64]) -> bool {
     let judged = samples.get(WARM..).unwrap_or_default();
     let third = judged.len() / 3;
     if judged.len() < JUDGED {
@@ -292,7 +295,7 @@ pub(crate) fn grows(metric: &str, samples: &[u64]) -> bool {
         first.iter().copied().max().unwrap_or(0),
         last.iter().copied().min().unwrap_or(0),
     );
-    let slack = slack(metric);
+    let slack = slack(metric, of);
     low > high.saturating_add(slack)
         && median(middle) > median(first).saturating_add(slack / 2)
         && median(last) > median(middle).saturating_add(slack / 2)
@@ -303,7 +306,7 @@ impl Growth {
     pub(crate) fn add(&mut self, metric: &'static str, of: &str, value: u64) -> io::Result<()> {
         let series = self.series.entry((metric, of.to_owned())).or_default();
         series.push(value);
-        check(!grows(metric, series), || {
+        check(!grows(metric, of, series), || {
             format!("GROWTH of {metric} of {of}: {series:?}")
         })
     }
@@ -335,7 +338,7 @@ impl Growth {
     }
 }
 
-/// `(resident KiB, descriptors, threads)` of a process.
+/// `(anonymous resident KiB, descriptors, threads)` of a process.
 pub(crate) fn process(pid: u32) -> io::Result<(u64, u64, u64)> {
     let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
     let field = |name: &str| {
@@ -352,9 +355,31 @@ pub(crate) fn process(pid: u32) -> io::Result<(u64, u64, u64)> {
     };
     let fds = fs::read_dir(format!("/proc/{pid}/fd"))?.count();
     Ok((
-        field("VmRSS:"),
+        // What it allocated: not its code or the files it maps.
+        field("RssAnon:"),
         u64::try_from(fds).unwrap_or(0),
         field("Threads:"),
+    ))
+}
+
+/// `(unreclaimable slab KiB, FUSE inodes)` of the whole machine: what the
+/// kernel holds, recorded and not judged, since others' work is in it too.
+pub(crate) fn kernel() -> io::Result<(u64, u64)> {
+    let word = |file: &str, line: &str| -> io::Result<u64> {
+        Ok(fs::read_to_string(file)?
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix(line)?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0))
+    };
+    Ok((
+        word("/proc/meminfo", "SUnreclaim:")?,
+        word("/proc/slabinfo", "fuse_inode ")?,
     ))
 }
 

@@ -39,7 +39,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     io,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, Weak, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -63,6 +66,8 @@ enum Reply {
 enum Step {
     /// It is over.
     Done(Reply),
+    /// The process is to end: the call waits for the next one.
+    Leave,
     /// It waits for an event of the server; `seen` is [`Owner`]'s count of them
     /// when it was told to.
     Park { seen: u64 },
@@ -176,6 +181,10 @@ pub struct Mount {
     /// This mount's name, which its entries in the ring carry.
     mount: ring::Mount,
     notes: Mutex<HashMap<u64, rule::Note>>,
+    /// The process is to end: no more `O_APPEND` writes are sent.
+    ending: AtomicBool,
+    /// Those sent and not yet answered, which no successor can make again.
+    appends: AtomicUsize,
     /// Each RELEASE not yet answered: its number and its file.
     releases: Mutex<BTreeMap<u64, NodeId>>,
     /// Who holds and who waits for the programs' locks ([`waits`]).
@@ -225,6 +234,8 @@ impl Mount {
             owner,
             mount,
             notes: Mutex::default(),
+            ending: AtomicBool::new(false),
+            appends: AtomicUsize::new(0),
             releases: Mutex::default(),
             programs: Mutex::default(),
             opens: Mutex::default(),
@@ -429,6 +440,14 @@ impl Mount {
         };
         let pause = |tries: u32| PAUSE.saturating_mul(1 << tries.min(7)).min(LONGEST_PAUSE);
         match step {
+            Step::Leave => {
+                drop(asked);
+                match request.wait() {
+                    // Never taken up: it stays where it waits.
+                    Some(waiting) => std::mem::forget(waiting),
+                    None => self.answered(header),
+                }
+            }
             Step::Done(reply) => {
                 let once = asked.once;
                 probe::at(Point::Replying, unique);
@@ -562,6 +581,9 @@ impl Mount {
             ));
         }
         let note = lock(&self.notes).remove(&unique);
+        if note.is_some_and(|note| note.appended) {
+            self.appends.fetch_sub(1, Ordering::SeqCst);
+        }
         if let Some(folder) = note.and_then(|note| note.wants) {
             // Still not to be asked for: the request in the way wants it too.
             let _asked = self.ask_for(folder);
@@ -581,6 +603,21 @@ impl Mount {
             }
             Ok(false) => {}
             Err(e) => log(format_args!("a lost log could not be set aside: {e}")),
+        }
+    }
+
+    /// For good, before the process ends: send no more `O_APPEND` writes, and
+    /// wait until `by` for those sent to be answered. One cut off between the
+    /// two could only be answered EIO; one not sent waits for the successor.
+    /// Returns how many are still out.
+    pub(crate) fn finish_appends(&self, by: Instant) -> usize {
+        self.ending.store(true, Ordering::SeqCst);
+        loop {
+            let left = self.appends.load(Ordering::SeqCst);
+            if left == 0 || Instant::now() >= by {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 

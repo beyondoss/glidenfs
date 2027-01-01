@@ -708,6 +708,12 @@ impl Tree {
                 .is_some_and(|known| valid::is_source(known.changed, Some(mark.durable)))
     }
 
+    /// Whether the log was replaced since `mark`: a node kept over an answer
+    /// asked then may be older than the answer, and only a new one tells.
+    pub fn relogged(&self, mark: Mark) -> bool {
+        mark.log != self.log
+    }
+
     /// Lay the server's answer over `node`, unless it was asked before a change
     /// made here, or the node is already up to date under `held`, the grant it
     /// is held under now. Shown to the guest kernel so that it notices a

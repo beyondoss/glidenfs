@@ -2,7 +2,7 @@
 //! rename and another claims by rename, and logs all append to. What each was
 //! told is done, the harness reconciles with what the server has.
 use crate::common::{
-    Class, MOUNTS, Program, Stamp, at, check, close, fail, pattern, put, same, sleep_ms,
+    BUSY, Class, Program, Stamp, at, check, close, fail, pattern, put, same, sleep_ms,
 };
 use crate::pace::Load;
 use std::{
@@ -19,8 +19,6 @@ pub(crate) const KINDS: &[&str] = &[
     "shared_append",
     "shared_append_fsync",
     "shared_log_read",
-    // Not planned: see `--tolerate`.
-    "~stale_append_reads",
     "shared_list",
 ];
 
@@ -76,7 +74,7 @@ struct Shared {
 
 impl Shared {
     fn mount(&mut self) -> usize {
-        self.program.rng.index(MOUNTS)
+        self.program.rng.index(BUSY)
     }
 
     fn folder(&self, m: usize) -> PathBuf {
@@ -275,13 +273,6 @@ impl Shared {
                         },
                     )
                 };
-                let on_disk = fs::read(self.program.run.served().join(format!("shared/log{k}")))
-                    .is_ok_and(|d| self.own_records(k, &d).is_ok());
-                // `--tolerate stale-append`: the known fault of an old read,
-                // counted. The server has the record; a loss still stops.
-                if on_disk && self.program.flag("tolerate-stale-append").is_some() {
-                    return self.program.count("~stale_append_reads");
-                }
                 return Err(fail(format!(
                     "{e} (log{k} through mount {reader}, {} bytes read; read again: {}; the server's disk: {})",
                     data.len(),
@@ -353,8 +344,12 @@ pub(crate) fn run(program: Program, load: Load) -> io::Result<()> {
         lines: Vec::new(),
     };
     loop {
-        if shared.program.flag("pause").is_some() {
-            shared.report()?;
+        if let Some(said) = shared.program.flag("pause") {
+            // Only a checkpoint, which is numbered, reads the report: one
+            // written for another pause would be written over.
+            if said.parse::<u64>().is_ok() {
+                shared.report()?;
+            }
             if shared.program.flag("stop").is_some() {
                 return shared.program.finish();
             }

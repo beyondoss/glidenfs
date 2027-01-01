@@ -14,6 +14,7 @@ const GETATTR: u32 = 3;
 const SETATTR: u32 = 4;
 const MKDIR: u32 = 9;
 const UNLINK: u32 = 10;
+const RMDIR: u32 = 11;
 const RENAME: u32 = 12;
 const LINK: u32 = 13;
 const OPEN: u32 = 14;
@@ -212,6 +213,10 @@ impl Kernel {
 
     pub(crate) fn unlink(&self, folder: u64, name: &str) -> Result<(), i32> {
         self.ask(UNLINK, folder, &[name.as_bytes(), &[0]]).map(drop)
+    }
+
+    pub(crate) fn rmdir(&self, folder: u64, name: &str) -> Result<(), i32> {
+        self.ask(RMDIR, folder, &[name.as_bytes(), &[0]]).map(drop)
     }
 
     pub(crate) fn rename(&self, folder: u64, name: &str, to: u64, new: &str) -> Result<(), i32> {

@@ -5,6 +5,7 @@ use super::execute::Pinned;
 use super::redo::{MADE, made_value};
 use super::staged::staged_name;
 use super::*;
+use crate::core::Core;
 use crate::owner::{Ownership, applied::Made, parents::Changed, touched::Written};
 use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
 use disk::entry::Staged;
@@ -532,6 +533,9 @@ impl Volume {
     /// The link count of `id` as a client is told it: the root's leaves out
     /// the kept folder, which no client is shown.
     pub(super) fn links_shown(&self, id: ObjectId, links: u64) -> Result<u64> {
+        if self.is_plain_kept(id) {
+            return Ok(links.saturating_sub(1));
+        }
         // Two links are a folder with none under it, the kept one included.
         if id != self.root.id || links <= 2 {
             return Ok(links);
@@ -582,6 +586,138 @@ impl Volume {
             }
         }
         Ok(false)
+    }
+
+    /// Before `name` goes from `dir`: a file a client has open is given a
+    /// hidden name as well. Only a file with a name outlasts the instance, so
+    /// without one a planned stop would take it from whoever has it open.
+    /// [`Self::forget_unopened`] removes the name once nobody has. True if it
+    /// was kept; where it cannot be, its name goes all the same.
+    pub(super) fn keep_open(&self, core: &Core, dir: &File, name: &[u8]) -> bool {
+        self.try_keep_open(core, dir, name)
+            .unwrap_or_else(|status| {
+                crate::report::report(format_args!("an open file was not kept: {}", status.0));
+                false
+            })
+    }
+
+    fn try_keep_open(&self, core: &Core, dir: &File, name: &[u8]) -> Result<bool> {
+        let server = AsServer::server();
+        let pin = match disk::server::lookup(&server, dir, name, None) {
+            // The change itself says so.
+            Err(NOENT) => return Ok(false),
+            found => found?,
+        };
+        let metadata = Self::metadata(&pin)?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Ok(false);
+        }
+        let object = self.identify(pin.try_clone()?)?.id;
+        if !core.is_open(object)? {
+            return Ok(false);
+        }
+        let hidden = self.kept_folder()?;
+        let _one = self.one_plain_name();
+        match disk::entry::link(&server, &pin, &hidden, &kept_name(PLAIN, metadata.ino())) {
+            // A change refused after this left it.
+            Ok(()) | Err(EXIST) => {}
+            Err(e) => return Err(e),
+        }
+        let mut kept = self.plain_kept();
+        kept.insert(object, metadata.ino());
+        self.plain_count.store(kept.len(), Ordering::Release);
+        Ok(true)
+    }
+
+    /// Held while a file's hidden name is made or removed. Not the lock of
+    /// [`Self::plain_kept`], which every GETATTR may take: removing the last
+    /// name of a large file is slow.
+    fn one_plain_name(&self) -> MutexGuard<'_, ()> {
+        self.plain_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The files [`Self::keep_open`] keeps, by object: those an earlier
+    /// instance left are read when first asked for. Locked for no I/O after.
+    fn plain_kept(&self) -> MutexGuard<'_, HashMap<ObjectId, u64>> {
+        self.plain_kept
+            .get_or_init(|| {
+                let found = self.kept_names().unwrap_or_else(|status| {
+                    crate::report::report(format_args!("open files not read: {}", status.0));
+                    Vec::new()
+                });
+                let kept: HashMap<ObjectId, u64> = found
+                    .into_iter()
+                    .filter(|(owner, ..)| *owner == PLAIN)
+                    .filter_map(|(_, name, object)| Some((object, kept_id(&name)?)))
+                    .collect();
+                self.plain_count.store(kept.len(), Ordering::Release);
+                Mutex::new(kept)
+            })
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_plain_kept(&self, object: ObjectId) -> bool {
+        // Read first where nothing was yet.
+        if self.plain_kept.get().is_some() && self.plain_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.plain_kept().contains_key(&object)
+    }
+
+    /// Remove the name [`Self::keep_open`] gave `object`, if nobody has it
+    /// open now.
+    pub(crate) fn forget_unopened(&self, core: &Core, object: ObjectId) {
+        if !self.is_plain_kept(object) {
+            return;
+        }
+        let forgotten = (|| {
+            let _one = self.one_plain_name();
+            if core.is_open(object)? {
+                return Ok(());
+            }
+            let Some(inode) = self.plain_kept().get(&object).copied() else {
+                return Ok(());
+            };
+            let name = kept_name(PLAIN, inode);
+            let hidden = self.kept_folder()?;
+            // The one name left, and not one of two after a refused change.
+            let last = match disk::server::stat(&AsServer::server(), &hidden, &name) {
+                Ok(stat) => stat.st_nlink == 1,
+                Err(Errno::NOENT) => false,
+                Err(e) => return Err(e.into()),
+            };
+            self.forget_kept(&name)?;
+            let mut kept = self.plain_kept();
+            kept.remove(&object);
+            self.plain_count.store(kept.len(), Ordering::Release);
+            drop(kept);
+            if last {
+                core.name_gone(object);
+            }
+            Ok(())
+        })();
+        if let Err(status) = forgotten.map_err(|status: Status| status) {
+            crate::report::report(format_args!("an open file was not forgotten: {}", status.0));
+        }
+    }
+
+    /// Once a second, for what no CLOSE ended: a lease that ran out, and what
+    /// an earlier instance left, once whoever had it open has had its grace to
+    /// reclaim.
+    pub(crate) fn sweep_opened(&self, core: &Core) {
+        if self.plain_kept.get().is_some() && self.plain_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let kept: Vec<ObjectId> = self.plain_kept().keys().copied().collect();
+        if kept.is_empty() || core.in_grace() {
+            return;
+        }
+        for object in kept {
+            self.forget_unopened(core, object);
+        }
     }
 
     /// Remove a hidden name; its file goes with its last link.
@@ -793,10 +929,20 @@ impl Volume {
     }
 }
 
+/// In place of an owner, in the name of a file kept for the opens of plain
+/// clients.
+pub(crate) const PLAIN: u128 = 0;
+
 pub(super) fn kept_folder_name() -> Vec<u8> {
     let mut name = glidenfs_state::STAGED_PREFIX.to_vec();
     name.extend_from_slice(KEPT);
     name
+}
+
+/// The id of [`kept_name`].
+fn kept_id(name: &[u8]) -> Option<u64> {
+    let (_, id) = std::str::from_utf8(name).ok()?.split_once('-')?;
+    u64::from_str_radix(id, 16).ok()
 }
 
 pub(super) fn kept_name(owner: u128, id: u64) -> Vec<u8> {

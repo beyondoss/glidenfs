@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -285,6 +285,10 @@ impl Drop for Server {
     }
 }
 
+/// One [`ShortLease`] at a time: the lease is the whole process's, and the
+/// first to end would give the other its 90 s back.
+static SHORTENED: Mutex<()> = Mutex::new(());
+
 /// The server in this process with a lease of `seconds`, which the binary
 /// cannot be given.
 #[allow(dead_code, reason = "not every test shortens a lease")]
@@ -293,11 +297,14 @@ pub(crate) struct ShortLease {
     port: u16,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<Result<()>>>,
+    /// Let go last, once the lease is the real one again.
+    _alone: MutexGuard<'static, ()>,
 }
 
 #[allow(dead_code, reason = "not every test shortens a lease")]
 impl ShortLease {
     pub(crate) fn new(name: &str, seconds: u32) -> Result<Self> {
+        let alone = SHORTENED.lock().unwrap_or_else(PoisonError::into_inner);
         glidenfs::set_fixture_lease_seconds(seconds);
         let root = fresh_root(name)?;
         let port = free_port()?;
@@ -315,6 +322,7 @@ impl ShortLease {
             port,
             stop,
             thread: Some(thread),
+            _alone: alone,
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         while TcpStream::connect(server.address()).is_err() {

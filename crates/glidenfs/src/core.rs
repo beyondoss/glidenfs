@@ -604,6 +604,11 @@ impl Core {
         });
     }
 
+    /// [`State::name_gone`], told once the disk has changed.
+    pub(crate) fn name_gone(&self, object: ObjectId) {
+        self.drive(None, None, |state, now| state.name_gone(now, object));
+    }
+
     /// [`State::made_outside`], told once the disk has changed.
     pub(crate) fn made_outside(&self, moved: &[state::Moved<ObjectId>]) {
         self.drive(None, None, |state, now| state.made_outside(now, moved));
@@ -680,6 +685,12 @@ impl Core {
     pub(crate) fn held_by_others(&self, client: ClientId) -> Result<Vec<ObjectId>> {
         let state = self.lock().ok_or(status::SERVERFAULT)?;
         Ok(state.held_by_others(client))
+    }
+
+    /// Whether any client has `object` open.
+    pub(crate) fn is_open(&self, object: ObjectId) -> Result<bool> {
+        let state = self.lock().ok_or(status::SERVERFAULT)?;
+        Ok(state.is_open(object))
     }
 
     /// Whether clients may still be reclaiming.

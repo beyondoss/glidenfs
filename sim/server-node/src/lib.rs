@@ -15,6 +15,8 @@ pub unsafe extern "C" fn sim_server_run(args: *const c_char, len: usize, stop: *
     let (args, stop) = unsafe { (std::slice::from_raw_parts(args.cast::<u8>(), len), &*stop) };
     let args: Vec<OsString> = args.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| OsString::from_vec(w.to_vec())).collect();
     glidenfs::set_fixture_lease_seconds(lease);
+    // A story's folders are small: a walk of one still takes more than a step.
+    glidenfs::watch::set_walk_slice(1);
     match glidenfs::run(&args, stop) {
         Ok(()) => 0,
         Err(e) => {

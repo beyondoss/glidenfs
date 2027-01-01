@@ -99,7 +99,7 @@ pub fn unmounted(fuse: std::os::fd::OwnedFd) -> io::Result<Device> {
 pub fn serve(device: &Arc<Device>, settings: &Settings) -> io::Result<()> {
     let (over, told) = std::sync::mpsc::channel();
     let end = End::new(move |why| drop(over.send(why)));
-    match work(device, settings, || (), &end) {
+    match work(device, settings, || (), &end, &Arc::default()) {
         Ok(()) => told.recv().map_err(io::Error::other)?,
         Err(Failed::Starting(e) | Failed::Serving(e)) => Err(e),
     }
@@ -174,15 +174,15 @@ pub enum Failed {
 
 /// Have the mount of `device` served until it is unmounted or something
 /// fails, which `over` then hears. `serving` is called once what a program asks
-/// is about to be answered.
+/// is about to be answered. The mount is put in `leaving` once it is made.
 pub(crate) fn work(
     device: &Arc<Device>,
     settings: &Settings,
     serving: impl FnOnce(),
     over: &Arc<End>,
+    leaving: &Arc<OnceLock<Arc<Mount>>>,
 ) -> Result<(), Failed> {
-    let leaving = Arc::new(OnceLock::<Arc<Mount>>::new());
-    let (left, over) = (Arc::clone(&leaving), Arc::clone(over));
+    let (left, over) = (Arc::clone(leaving), Arc::clone(over));
     let end = End::new(move |why: io::Result<()>| {
         if why.is_ok()
             && let Some(mount) = left.get()

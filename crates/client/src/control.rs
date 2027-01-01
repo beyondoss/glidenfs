@@ -51,6 +51,7 @@ mod word {
     pub(super) const READY: u32 = 8;
     /// The old process serves no more.
     pub(super) const COMMIT: u32 = 9;
+    pub(super) const UNMOUNT: u32 = 10;
 }
 
 fn message(of: u32, body: &[u8]) -> Vec<u8> {
@@ -83,6 +84,9 @@ pub enum Command {
     Add(Box<Spec>),
     /// Unmount what is at the path.
     Remove(PathBuf),
+    /// Unmount every mount of the process and answer at once, for a shutdown:
+    /// what each holds is sent as it ends.
+    Unmount,
 }
 
 impl Command {
@@ -102,6 +106,7 @@ impl Command {
             Self::Remove(target) => {
                 Ok(message(word::REMOVE, target.as_os_str().as_encoded_bytes()))
             }
+            Self::Unmount => Ok(message(word::UNMOUNT, &[])),
         }
     }
 }
@@ -222,6 +227,10 @@ fn serve_one(mounts: &Mounts, gate: &RwLock<()>, line: &OwnedFd) -> io::Result<(
                 std::ffi::OsString::from(String::from_utf8(body).map_err(io::Error::other)?);
             mounts.remove(Path::new(&target))?;
         }
+        word::UNMOUNT => {
+            let _changing = changing();
+            mounts.unmount()?;
+        }
         word::TAKE_OVER => {
             let _alone = gate
                 .write()
@@ -269,5 +278,6 @@ pub fn serve(socket: &Path, from: bool) -> io::Result<()> {
             log(format_args!("no more commands are heard: {e}"));
         }
     })?;
+    Store::from_env().ready()?;
     mounts.wait(true)
 }

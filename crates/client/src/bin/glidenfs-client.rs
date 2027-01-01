@@ -4,6 +4,7 @@
 //!   glidenfs-client serve SOCKET [--take-over]
 //!   glidenfs-client add SOCKET TARGET SERVER:PORT FOLDER RING
 //!   glidenfs-client remove SOCKET TARGET
+//!   glidenfs-client unmount SOCKET
 use glidenfs_client::{
     control::{self, Command},
     mount, mounts,
@@ -52,9 +53,10 @@ fn main() -> io::Result<()> {
             let remove = Command::Remove(std::path::absolute(target)?);
             control::ask(Path::new(socket), &remove)
         }
+        ["unmount", socket] => control::ask(Path::new(socket), &Command::Unmount),
         _ => Err(io::Error::other(
             "glidenfs-client serve SOCKET [--take-over] | add SOCKET TARGET SERVER:PORT FOLDER RING \
-             | remove SOCKET TARGET",
+             | remove SOCKET TARGET | unmount SOCKET",
         )),
     }
 }

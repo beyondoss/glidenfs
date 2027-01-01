@@ -45,7 +45,7 @@ pub unsafe extern "C" fn sim_client_run(fuse: i32, memory: i32, port: u16, machi
             ring: PathBuf::from(format!("machine-{machine}/ring")),
             patience: PATIENCE,
             boot_id: PathBuf::from(format!("machine-{machine}/boot")),
-            snapshots: mount::Snapshots::Never,
+            snapshots: mount::Snapshots::Told(PathBuf::from(format!("machine-{machine}/vmclock"))),
         };
         mount::serve(&device, &settings)
     };

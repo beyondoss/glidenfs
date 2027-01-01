@@ -23,8 +23,8 @@ mod shared;
 mod state;
 
 use crate::common::{
-    MOUNTS, Program, Rng, Run, Trouble, at, borrows, check as holds, close, fail, now_ms, put,
-    sleep_ms,
+    BUSY, DIES, MOUNTS, Program, Rng, Run, Trouble, at, borrows, check as holds, close, fail,
+    now_ms, put, sleep_ms,
 };
 use crate::pace::Load;
 use crate::report::{Json, map, text};
@@ -34,7 +34,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -52,7 +52,7 @@ const STALE: &str = "count files ~estale_retried";
 
 /// Every program of a run: its kind, its number among its kind, and the mount
 /// it keeps to, if it does.
-const PROGRAMS: [(&str, u32, usize); 14] = [
+const PROGRAMS: [(&str, u32, usize); 16] = [
     ("files", 0, 0),
     ("files", 1, 1),
     ("files", 2, 2),
@@ -67,6 +67,9 @@ const PROGRAMS: [(&str, u32, usize); 14] = [
     ("sqlite", 1, 1),
     ("sqlite", 2, 2),
     ("tree", 0, 1),
+    // Alone on their mounts, in folders of their own: see `common::BUSY`.
+    ("tree", 1, 4),
+    ("files", 4, 5),
 ];
 
 const FAULTS: [&str; 8] = [
@@ -79,6 +82,46 @@ const FAULTS: [&str; 8] = [
     "full",
     "remount",
 ];
+
+/// The least a lending run does in lent folders for each hour, about a
+/// fifteenth of what was measured at `--load small`: grants taken, and changes
+/// answered from one. Under [`LONG_ENOUGH`] seconds any at all will do.
+const GRANTS_AN_HOUR: u64 = 10;
+const LENT_CHANGES_AN_HOUR: u64 = 300;
+const LONG_ENOUGH: u64 = 900;
+
+/// What a lending run did too little of in lent folders.
+fn little_lent(all: &state::State) -> Vec<String> {
+    let seconds = all.get("seconds");
+    let floor = |an_hour: u64| {
+        if seconds < LONG_ENOUGH {
+            1
+        } else {
+            seconds.saturating_mul(an_hour) / 3600
+        }
+    };
+    let mut little = Vec::new();
+    for (what, an_hour) in [
+        ("lent taken", GRANTS_AN_HOUR),
+        (
+            "lent changes answered from a lent folder",
+            LENT_CHANGES_AN_HOUR,
+        ),
+    ] {
+        let (n, floor) = (all.get(what), floor(an_hour));
+        if n < floor {
+            little.push(format!("{what}: {n}, under {floor}"));
+        }
+    }
+    // The mounts with a program alone on them, in a run long enough to say.
+    // What mounts 0 and 1 are lent is up to the other programs.
+    for m in (BUSY..MOUNTS).filter(|_| seconds >= LONG_ENOUGH) {
+        if borrows(m) && all.get(&format!("applied {m}")) == 0 {
+            little.push(format!("work in a lent folder on mount {m}"));
+        }
+    }
+    little
+}
 
 struct Options {
     /// Run time wanted over all parts; 0: until stopped.
@@ -96,11 +139,14 @@ struct Options {
     state: state::State,
 }
 
+/// A fault of the schedule that is not made: see [`Harness::scheduled`].
+const SPARED: &str = "spared";
+
 const USAGE: &str = "soak --for 8h|forever [--seed N] [--load small|full] [--lend on|off] \
 [--faults all|none|a,b] [--every 4m] [--checkpoint 10m] [--calm 15m] [--deadline 4m] \
-[--estale retry|stop] [--tolerate stale-append] [--volume-mib N] [--work DIR] [--state DIR] [--server GLIDENFS]; or soak --resume DIR [--work DIR]";
+[--estale retry|stop] [--volume-mib N] [--work DIR] [--state DIR] [--server GLIDENFS]; or soak --resume DIR [--work DIR]";
 
-const FLAGS: [&str; 16] = [
+const FLAGS: [&str; 15] = [
     "--for",
     "--seed",
     "--load",
@@ -116,7 +162,6 @@ const FLAGS: [&str; 16] = [
     "--server",
     "--resume",
     "--estale",
-    "--tolerate",
 ];
 
 fn duration(text: &str) -> io::Result<u64> {
@@ -172,14 +217,6 @@ fn begun(given: &BTreeMap<String, String>, work: &std::path::Path) -> io::Result
     state.set("full", u64::from(load == "full"));
     state.set("faults", mask);
     state.set("estale_stop", u64::from(text("--estale") == Some("stop")));
-    holds(
-        text("--tolerate").is_none_or(|t| t == "stale-append"),
-        || USAGE.into(),
-    )?;
-    state.set(
-        "tolerate_stale_append",
-        u64::from(text("--tolerate").is_some()),
-    );
     Ok(state)
 }
 
@@ -237,6 +274,33 @@ fn options() -> io::Result<Options> {
     })
 }
 
+/// Refuse a machine where a FUSE write is out and stays out: before Linux 6.16
+/// every lock of every GlideNFS mount would wait for it, and the run would hang
+/// for a fault that is not its own.
+fn no_write_out() -> io::Result<()> {
+    let began = now_ms();
+    loop {
+        fs::read("/proc/sys/vm/stat_refresh")?;
+        let info = fs::read_to_string("/proc/meminfo")?;
+        let out: u64 = info
+            .lines()
+            .find_map(|l| l.strip_prefix("WritebackTmp:")?.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| fail("no WritebackTmp in /proc/meminfo"))?;
+        if out == 0 {
+            return Ok(());
+        }
+        if now_ms() > began + 10_000 {
+            return Err(fail(format!(
+                "NOT STARTED: {out} kB of FUSE writes have been out on this machine for 10 s, and \
+                 nothing of this run is mounted: every GlideNFS lock would wait for them. A dead \
+                 mount? Look in /sys/fs/fuse/connections/*/waiting and write to its `abort`."
+            )));
+        }
+        sleep_ms(100);
+    }
+}
+
 /// The longest the harness may be in one call of its own without looking
 /// around: past it a start, a stop or an upgrade has hung.
 const STUCK_MS: u64 = 600_000;
@@ -288,6 +352,11 @@ struct Harness {
     growth: check::Growth,
     ledger: check::Ledger,
     faults: BTreeMap<&'static str, u64>,
+    /// Faults during which a mount had changes of a lent folder unsent.
+    unsent: BTreeMap<&'static str, u64>,
+    /// Whether to look for that now, and whether it was seen.
+    watching: bool,
+    struck: bool,
     checkpoints: u64,
     began: u64,
     stated: u64,
@@ -359,9 +428,6 @@ impl Harness {
         if o.state.get("estale_stop") == 1 {
             put(&run.ctl("estale-stop"), b"stop")?;
         }
-        if o.state.get("tolerate_stale_append") == 1 {
-            put(&run.ctl("tolerate-stale-append"), b"yes")?;
-        }
         Ok(Self {
             events,
             samples,
@@ -378,6 +444,9 @@ impl Harness {
             growth: check::Growth::default(),
             ledger: check::Ledger::default(),
             faults: o.faults.iter().map(|f| (*f, 0)).collect(),
+            unsent: BTreeMap::new(),
+            watching: false,
+            struck: false,
             checkpoints: 0,
             began: now_ms(),
             stated: now_ms(),
@@ -447,6 +516,21 @@ impl Harness {
         for (m, n) in self.applied()?.iter().enumerate() {
             all.add(format!("applied {m}"), *n);
         }
+        for (name, n) in self
+            .said
+            .lent
+            .lock()
+            .map_or_else(|_| BTreeMap::new(), |l| l.clone())
+        {
+            all.add(name, n);
+        }
+        all.add("lent changes answered from a lent folder", self.logged()?);
+        if self.o.lends {
+            for kind in self.faults.keys() {
+                let n = self.unsent.get(kind).copied().unwrap_or(0);
+                all.add(format!("lent {kind} with changes unsent"), n);
+            }
+        }
         Ok(all)
     }
 
@@ -488,8 +572,41 @@ impl Harness {
     }
 
     /// Everything that must hold at every moment.
+    /// Changes every client has logged in a lent folder, in this part.
+    fn logged(&self) -> io::Result<u64> {
+        let mut all = 0;
+        for entry in fs::read_dir(self.run.ctl(""))? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with("lent.") {
+                let said = fs::read_to_string(entry.path()).unwrap_or_default();
+                all += said
+                    .split(' ')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Whether a mount, `one` or any, has changes of a lent folder the server
+    /// has not answered for, as it last said.
+    fn unsent(&self, one: Option<usize>) -> bool {
+        self.clients
+            .iter()
+            .filter(|c| one.is_none_or(|m| c.m == m))
+            .filter_map(|c| Some((c.m, c.pid()?)))
+            .any(|(m, pid)| {
+                fs::read_to_string(self.run.ctl(&format!("lent.{m}.{pid}")))
+                    .is_ok_and(|said| said.ends_with(" 1"))
+            })
+    }
+
     fn tick(&mut self) -> io::Result<()> {
         self.beat.store(now_ms(), Ordering::Release);
+        if self.watching && !self.struck {
+            self.struck = self.unsent(None);
+        }
         if now_ms() >= self.governed + 10_000 {
             self.governed = now_ms();
             self.governor.step(self.o.load, self.meter.used());
@@ -549,14 +666,14 @@ impl Harness {
             all.save()?;
             let ops: u64 = self.counts()?.values().sum();
             let faults: u64 = self.faults.values().sum();
-            let (rss, fds, _) = check::process(self.server.pid).unwrap_or_default();
+            let (anon, fds, _) = check::process(self.server.pid).unwrap_or_default();
             let line = format!(
-                "status: {ops} operations, {faults} faults, {} checkpoints, {} ESTALE retried; {}, wait {} ms; server {} MiB {fds} fds; {} s run in {} parts, seed {}",
+                "status: {ops} operations, {faults} faults, {} checkpoints, {} ESTALE retried; {}, wait {} ms; server {} MiB anon {fds} fds; {} s run in {} parts, seed {}",
                 self.checkpoints,
                 all.get(STALE),
                 self.usage(),
                 self.governor.wait_ms,
-                rss >> 10,
+                anon >> 10,
                 all.get("seconds"),
                 all.get("parts"),
                 all.get("seed")
@@ -589,13 +706,28 @@ impl Harness {
             }
         }
         if self.o.lends {
-            for m in (0..MOUNTS).filter(|m| borrows(*m)) {
-                if all.get(&format!("applied {m}")) == 0 {
-                    never.push(format!("work in a lent folder on mount {m}"));
-                }
-            }
+            never.extend(little_lent(all));
+            never.extend(Self::killed_with_all_sent(all));
         }
         never
+    }
+
+    /// The kinds of kill that met a mount with changes of a lent folder
+    /// unsent less than half the times they were made. Not one a cycle: the
+    /// server does not always lend the folder a kill asks for.
+    fn killed_with_all_sent(all: &state::State) -> Vec<String> {
+        let mut little = Vec::new();
+        for kind in ["client-kill", "server-kill"] {
+            let made = all.get(&format!("fault {kind}"));
+            let floor = (made / 2).max(made.min(1));
+            let n = all.get(&format!("lent {kind} with changes unsent"));
+            if n < floor {
+                little.push(format!(
+                    "{kind} with changes unsent: {n} of {made}, under {floor}"
+                ));
+            }
+        }
+        little
     }
 
     /// Write `status.json`.
@@ -626,10 +758,10 @@ impl Harness {
             let warm = |metric| number(self.growth.warm(metric, &series));
             map([
                 ("of", text(of)),
-                ("rss_mb", number(now.map(|n| n.0 >> 10))),
+                ("anon_mb", number(now.map(|n| n.0 >> 10))),
                 (
-                    "rss_mb_warm",
-                    number(self.growth.warm("rss_kb", &series).map(|kb| kb >> 10)),
+                    "anon_mb_warm",
+                    number(self.growth.warm("anon_kb", &series).map(|kb| kb >> 10)),
                 ),
                 ("fds", number(now.map(|n| n.1))),
                 ("fds_warm", warm("fds")),
@@ -677,6 +809,7 @@ impl Harness {
                 ("operations", Json::Number(operations)),
                 ("operations_by_kind", Json::Map(by("count "))),
                 ("faults", Json::Map(by("fault "))),
+                ("lent", Json::Map(by("lent "))),
                 (
                     "not_seen_yet",
                     Json::List(self.never(&all).into_iter().map(text).collect()),
@@ -712,9 +845,9 @@ impl Harness {
         let part = self.o.state.get("parts");
         for (of, pid) in self.processes() {
             // It may be between two processes.
-            if let Ok((rss, fds, threads)) = check::process(pid) {
+            if let Ok((anon, fds, threads)) = check::process(pid) {
                 self.samples.line(&format!(
-                    "part {part} second {seconds} {of} pid {pid} rss_kb {rss} fds {fds} threads {threads}"
+                    "part {part} second {seconds} {of} pid {pid} anon_kb {anon} fds {fds} threads {threads}"
                 ))?;
             }
         }
@@ -883,7 +1016,14 @@ impl Harness {
     fn fault(&mut self, kind: &'static str, rng: &mut Rng) -> io::Result<()> {
         self.last_fault = Some((kind.to_owned(), report::unix_seconds(), None));
         self.healed = 0;
+        // A kill looks for itself, at the mount it was made to meet.
+        self.watching = !matches!(kind, "client-kill" | "server-kill");
+        self.struck = self.watching && self.unsent(None);
         self.inject(kind, rng)?;
+        self.watching = false;
+        if std::mem::take(&mut self.struck) {
+            *self.unsent.entry(kind).or_default() += 1;
+        }
         // A remount is timed by the checkpoint it is made in.
         let took = now_ms().saturating_sub(self.healed);
         if let Some(last) = &mut self.last_fault {
@@ -895,30 +1035,47 @@ impl Harness {
     fn inject(&mut self, kind: &'static str, rng: &mut Rng) -> io::Result<()> {
         match kind {
             "client-kill" => {
-                let m = if rng.one_in(2) { 1 } else { 3 };
+                // A lending run kills a mount that can have changes unsent.
+                let lends = self.o.lends;
+                let of: Vec<usize> = DIES.into_iter().filter(|m| !lends || borrows(*m)).collect();
+                let m = *rng.pick(&of).ok_or_else(|| fail("no mount to kill"))?;
                 self.say(&format!("fault: SIGKILL the client of mount {m}"))?;
                 let windows = self.run.windows();
                 windows.open(Trouble::ClientDeath(m))?;
+                let struck = self.strike(m, rng)?;
+                self.struck = self.unsent(Some(m));
                 if let Some(client) = self.clients.get(m) {
                     client.kill()?;
                 }
+                self.pass(m);
                 self.healed = now_ms();
                 self.probe(true)?;
+                if let Some(made) = struck {
+                    self.arrived(&made)?;
+                }
                 self.wait(1000)?;
                 windows.close(Trouble::ClientDeath(m))?;
             }
             "server-kill" => {
                 let down = 100 + rng.below(8000);
+                // One that is lent much: alone on it, or killed and back.
+                let m = *rng.pick(&[1, 4, 5]).ok_or_else(|| fail("no mount"))?;
                 self.say(&format!("fault: SIGKILL the server, down {down} ms"))?;
                 let windows = self.run.windows();
                 windows.open(Trouble::ServerDeath)?;
+                let struck = self.strike(m, rng)?;
+                self.struck = self.unsent(Some(m));
                 self.changing_server = true;
                 self.server.kill()?;
+                self.pass(m);
                 self.wait(down)?;
                 self.healed = now_ms();
                 self.server.start()?;
                 self.changing_server = false;
                 self.probe(true)?;
+                if let Some(made) = struck {
+                    self.arrived(&made)?;
+                }
                 self.wait(1000)?;
                 windows.close(Trouble::ServerDeath)?;
             }
@@ -952,7 +1109,7 @@ impl Harness {
                 let ms = 15_000 + rng.below(30_000);
                 let one = rng.index(MOUNTS + 1);
                 self.say(&format!(
-                    "fault: {each} ms slow, mount {one} (4: every), for {ms} ms"
+                    "fault: {each} ms slow, mount {one} ({MOUNTS}: every), for {ms} ms"
                 ))?;
                 self.relay(one, each, ms)?;
             }
@@ -972,6 +1129,113 @@ impl Harness {
             _ => return Err(fail(format!("no such fault: {kind}"))),
         }
         Ok(())
+    }
+
+    /// Leave mount `m` with a change the server has not had, for a kill to
+    /// meet. A server with work in hand lends little, so the programs pause
+    /// while a new folder of the mount gets lent, and go on before the kill.
+    /// Says which directory that is, with the mount's connection cut or
+    /// stalled.
+    fn strike(&mut self, m: usize, rng: &mut Rng) -> io::Result<Option<PathBuf>> {
+        if !self.o.lends {
+            return Ok(None);
+        }
+        let n = format!("struck-{m}-{}", self.o.state.get("scheduled"));
+        put(&self.run.ctl("pause"), n.as_bytes())?;
+        self.until("every program to pause", 600, |h| h.all_said("paused", &n))?;
+        let made = self.lent_and_unsent(m, &n, rng);
+        fs::remove_file(self.run.ctl("pause"))?;
+        made
+    }
+
+    /// Make directories in the new folder `name` of mount `m` until one is
+    /// made while the mount's connection passes nothing: a server that hears
+    /// nothing answers nothing, so that one was answered from the log.
+    fn lent_and_unsent(
+        &mut self,
+        m: usize,
+        name: &str,
+        rng: &mut Rng,
+    ) -> io::Result<Option<PathBuf>> {
+        // A folder the server refused, or took back, it does not lend again
+        // for a while: each try has its own.
+        for attempt in 0..12 {
+            let name = format!("{name}-{attempt}");
+            let path = self.run.mount(m).join(&name);
+            let folder = Arc::new(self.bounded("a folder to be lent", 240, move || {
+                fs::create_dir(&path)?;
+                // By this handle from here on: a look of its name asks the
+                // server, which takes the folder back for it.
+                File::open(path)
+            })?);
+            let mkdir = |child: &'static str| {
+                let folder = Arc::clone(&folder);
+                thread::spawn(move || {
+                    rustix::fs::mkdirat(&*folder, child, rustix::fs::Mode::from_raw_mode(0o755))
+                })
+            };
+            let joined = |made: thread::JoinHandle<rustix::io::Result<()>>| {
+                made.join()
+                    .map_err(|_| fail("mkdir panicked"))?
+                    .map_err(|e| fail(format!("a directory in {name}: {e}")))
+            };
+            // The first of these asks for the folder; the grant comes by
+            // itself.
+            for child in ["first", "second", "third"] {
+                let made = mkdir(child);
+                self.until("a directory made", 240, |_| made.is_finished())?;
+                joined(made)?;
+                self.wait(200)?;
+            }
+            let mode = if rng.one_in(2) { rig::CUT } else { rig::STALL };
+            if let Some(relay) = self.relays.get(m) {
+                relay.mode.store(mode, Ordering::Release);
+            }
+            let made = mkdir("unsent");
+            let until = now_ms() + 1000;
+            while !made.is_finished() && now_ms() < until {
+                self.wait(20)?;
+            }
+            let lent = made.is_finished();
+            if !lent {
+                self.pass(m);
+                self.until("a directory made", 240, |_| made.is_finished())?;
+            }
+            joined(made)?;
+            if lent {
+                // The mount says so every 100 ms.
+                let until = now_ms() + 1000;
+                while !self.unsent(Some(m)) && now_ms() < until {
+                    self.wait(20)?;
+                }
+                return Ok(Some(PathBuf::from(name).join("unsent")));
+            }
+            let path = self.run.mount(m).join(&name);
+            self.bounded("removing a folder not lent", 240, move || {
+                fs::remove_dir_all(path)
+            })?;
+        }
+        self.say(&format!(
+            "no folder of mount {m} was lent: this kill meets nothing unsent"
+        ))?;
+        Ok(None)
+    }
+
+    /// What a program was answered has reached the server, though the kill met
+    /// it unsent: a mount that lives the whole run sees it.
+    fn arrived(&mut self, made: &Path) -> io::Result<()> {
+        let made = self.run.mount(2).join(made);
+        self.bounded("a change unsent at a kill to arrive", 240, move || {
+            fs::metadata(&made)?;
+            made.parent().map_or(Ok(()), fs::remove_dir_all)
+        })
+    }
+
+    /// Mount `m`'s connection as it should be.
+    fn pass(&self, m: usize) {
+        if let Some(relay) = self.relays.get(m) {
+            relay.mode.store(rig::PASS, Ordering::Release);
+        }
     }
 
     fn relay(&mut self, one: usize, mode: u64, ms: u64) -> io::Result<()> {
@@ -1021,11 +1285,8 @@ impl Harness {
         self.quiet_sample(names)?;
         if std::mem::take(&mut self.remount) {
             // A mount that is killed too: the others live the whole run.
-            let m = if self.checkpoints.is_multiple_of(2) {
-                1
-            } else {
-                3
-            };
+            let turn = usize::try_from(self.checkpoints).unwrap_or(0) % DIES.len();
+            let m = *DIES.get(turn).ok_or_else(|| fail("no mount to remount"))?;
             self.say(&format!("fault: unmount and mount again, mount {m}"))?;
             let relay = self.relays.get(m).map(|r| r.address);
             let (Some(client), Some(relay)) = (self.clients.get_mut(m), relay) else {
@@ -1056,10 +1317,19 @@ impl Harness {
         // about, and the trees fill for hours at a small load: what is judged
         // is what it holds beyond the most names there have been.
         self.most_names = self.most_names.max(u64::try_from(names).unwrap_or(0));
+        let second = (now_ms() - self.began) / 1000;
+        let part = self.o.state.get("parts");
+        let (slab, inodes) = check::kernel()?;
+        self.samples.line(&format!(
+            "quiet part {part} second {second} kernel sunreclaim_kb {slab} fuse_inodes {inodes}"
+        ))?;
         for (of, pid) in self.processes() {
-            let (rss, fds, threads) = check::process(pid)?;
+            let (anon, fds, threads) = check::process(pid)?;
             let of = format!("{of} pid {pid}");
-            self.growth.add("rss_kb", &of, rss)?;
+            self.samples.line(&format!(
+                "quiet part {part} second {second} {of} anon_kb {anon} fds {fds} threads {threads} names {names}"
+            ))?;
+            self.growth.add("anon_kb", &of, anon)?;
             if of.starts_with("server ") {
                 self.growth.note("fds", &of, fds);
                 let beyond = fds.saturating_sub(self.most_names);
@@ -1084,6 +1354,11 @@ impl Harness {
     /// Fault number `n` of the run, over all its parts: every kind once a
     /// cycle, in an order the seed and the cycle decide, so that a resumed run
     /// goes on where it was. With it, the wait before the next.
+    ///
+    /// A process is judged for growth only after many checkpoints, so cycles 1
+    /// to 4 of every 8 leave the server's alone: their `server-kill` and
+    /// `upgrade` are [`SPARED`]. The cycle before ends with the one that starts
+    /// that long life: a kill, then 8 cycles on an upgrade, in turn.
     fn scheduled(&self, n: u64) -> Option<(&'static str, u64)> {
         let each = u64::try_from(self.o.faults.len()).ok()?;
         let cycle = n.checked_div(each)?;
@@ -1093,6 +1368,19 @@ impl Harness {
         let mut rng = Rng::new(seed, 1000 + cycle);
         for i in (1..order.len()).rev() {
             order.swap(i, rng.index(i + 1));
+        }
+        let replaces = |kind: &str| matches!(kind, "server-kill" | "upgrade");
+        if cycle % 8 == 0 {
+            let starts = if cycle % 16 == 0 {
+                "server-kill"
+            } else {
+                "upgrade"
+            };
+            order.sort_by_key(|kind| *kind == starts);
+        } else if cycle % 8 <= 4 {
+            for kind in order.iter_mut().filter(|kind| replaces(kind)) {
+                *kind = SPARED;
+            }
         }
         let every = self.o.every * 1000;
         let mut gap = every / 2 + Rng::new(seed, (1 << 40) + n).below(every);
@@ -1124,6 +1412,10 @@ impl Harness {
                 continue;
             };
             if now_ms() < fault || now_ms() >= end {
+                continue;
+            }
+            if kind == SPARED {
+                self.o.state.set("scheduled", n + 1);
                 continue;
             }
             // A fault's own choices do not move the schedule's.
@@ -1207,12 +1499,13 @@ impl Harness {
             "looks made again after ESTALE (Linux, see README): {}\n",
             all.get(STALE)
         );
-        if all.get("tolerate_stale_append") == 1 {
-            said += &format!(
-                "TOLERATED stale reads after an append, a known fault: {}\n",
-                all.get("count shared ~stale_append_reads")
-            );
+        said += "lending:";
+        for (name, n) in &all.totals {
+            if let Some(what) = name.strip_prefix("lent ") {
+                said += &format!(" [{what}: {n}]");
+            }
         }
+        said += "\n";
         let never = self.never(&all);
         let counters = self
             .said
@@ -1326,6 +1619,7 @@ fn parent() -> io::Result<()> {
     holds(rustix::process::geteuid().is_root(), || {
         "the soak mounts: run it as root".into()
     })?;
+    no_write_out()?;
     // A server's successor after an upgrade becomes this process's child.
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
     fs::create_dir_all(&o.work)?;
@@ -1421,7 +1715,8 @@ fn program() -> io::Result<()> {
         "sqlite" => outside::SQLITE_KINDS,
         _ => outside::TREE_KINDS,
     };
-    let program = Program::new(id, run.clone(), seed, kinds)?;
+    let mut program = Program::new(id, run.clone(), seed, kinds)?;
+    program.rests = mount < BUSY;
     let done = match kind.as_str() {
         "files" => files::run(program, mount, load),
         "shared" => shared::run(program, load),

@@ -31,7 +31,25 @@ pub enum What {
     /// The machine goes down with its programs, and boots again `down_ms` later. Its disk is as it was.
     Reboot { machine: u8, down_ms: u32 },
     KillServer { down_ms: u32 },
+    /// The server is killed as it next answers that a lent folder went back.
+    KillServerAtRelease { down_ms: u32 },
+    /// The server is stopped as a planned one is, and the next takes up what
+    /// it saved.
+    StopServer { down_ms: u32 },
+    /// The machine's mount is told it is to sleep, and `ms` later that it woke, as `wake` says.
+    Sleep { machine: u8, ms: u32, wake: Wake },
     Link { machine: u8, state: LinkState, ms: u32 },
+}
+
+/// What a machine that slept wakes as. It is copied only once its mount has said it slept.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Wake {
+    /// The one that slept.
+    Same,
+    /// A copy of it, restored from a snapshot, and the platform says so.
+    Copy,
+    /// A copy that nobody tells anything: it sees its generation counter move.
+    CopyUntold,
 }
 
 /// What a program does. `name` is `folder * NAMES + name in it`.
@@ -52,6 +70,9 @@ pub enum Act {
     Rename { name: u8, to: u8 },
     Link { name: u8, to: u8 },
     List { folder: u8 },
+    /// The next thing done to a folder inside `folder`: it is made with a file
+    /// in it, moved, and removed.
+    Fold { folder: u8 },
 }
 
 /// One request of a guest kernel. `node` is what a LOOKUP on that machine named a file; `open` is the id of the open.
@@ -76,8 +97,12 @@ pub enum Op {
     Rename { name: u8, to: u8 },
     Link { node: u64, name: u8 },
     List { folder: u8 },
+    /// What [`Act::Fold`] asks: no name a story looks at changes.
+    Fold { folder: u8 },
     /// Never asked: the program died with its machine, and its locks go.
     Gone,
+    /// Never asked: the program goes on in a copy of its machine, and its locks are lost.
+    Copied,
 }
 
 impl Op {
@@ -126,6 +151,13 @@ pub enum Event {
     Booted { machine: u8, at_us: u64 },
     ServerKilled { at_us: u64 },
     ServerStarted { at_us: u64 },
+    /// A planned stop that saved everything, and the start that took it up.
+    ServerStopped { at_us: u64 },
+    ServerResumed { at_us: u64 },
+    /// The machine's mount said it has given everything back, and later woke.
+    Slept { machine: u8, at_us: u64 },
+    /// What slept goes on as a copy from now.
+    Copied { machine: u8, at_us: u64 },
     Link { machine: u8, state: LinkState, at_us: u64 },
     /// The acts are over: what follows looks at everything, from each machine.
     Looking { at_us: u64 },

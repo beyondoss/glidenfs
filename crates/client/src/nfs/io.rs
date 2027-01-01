@@ -11,7 +11,7 @@ use super::{
     session::{Answer, Backoff, Finished, Patience, Pending},
 };
 use glidenfs_kernels::opcode::OpCode;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::atomic::Ordering};
 
 fn read_ops(open: &Target, offset: u64, count: u32) -> Result<Ops> {
     let mut ops = Ops::on(&open.handle, OpCode::Read)?;
@@ -127,8 +127,35 @@ impl Client {
     /// Answers how much was written: less than all of `data` when the server
     /// took the start of it and then refused the rest, as a full disk does.
     pub fn write(&self, open: OpenId, offset: u64, data: &[u8]) -> Result<usize> {
+        self.write_as(open, offset, data, false)
+    }
+
+    /// [`Client::write`] of the kernel's pages, which no program waits in.
+    /// Once one has run out of patience, these fail at once until the server
+    /// answers again: a lock of any mount may be waiting for every write back
+    /// on the machine, and one program's steady writes to a volume that is
+    /// gone would hold it for good. The kernel keeps the failure for the
+    /// program's `fsync` or `close`.
+    pub fn write_back(&self, open: OpenId, offset: u64, data: &[u8]) -> Result<usize> {
+        let done = self.write_as(open, offset, data, true);
+        if matches!(done, Err(Error::Unreachable(_))) {
+            self.gone.store(true, Ordering::Release);
+        }
+        done
+    }
+
+    /// [`Error::Unreachable`] for a write back while the server is known to be
+    /// gone.
+    fn wanted(&self, back: bool) -> Result<()> {
+        if back && self.gone.load(Ordering::Acquire) {
+            return Err(Error::Unreachable(None));
+        }
+        Ok(())
+    }
+
+    fn write_as(&self, open: OpenId, offset: u64, data: &[u8], back: bool) -> Result<usize> {
         let mut stored = 0;
-        let done = self.write_rounds(open, offset, data, &mut stored);
+        let done = self.write_rounds(open, offset, data, back, &mut stored);
         counted(done.map(|()| data.len()), stored)
     }
 
@@ -139,12 +166,15 @@ impl Client {
         open: OpenId,
         offset: u64,
         data: &[u8],
+        back: bool,
         stored: &mut usize,
     ) -> Result<()> {
         let mut patience = Patience::new(self.patience);
         loop {
+            self.wanted(back)?;
             let session = self.session()?;
-            match self.write_round(session, open, offset, data, stored)? {
+            let whole = Part { offset, data };
+            match self.write_round(session, open, whole, back, stored)? {
                 Round::Done => {
                     self.check_revoked();
                     return Ok(());
@@ -234,12 +264,12 @@ impl Client {
         &self,
         session: Whole,
         open: OpenId,
-        offset: u64,
-        data: &[u8],
+        whole: Part<'_>,
+        back: bool,
         stored: &mut usize,
     ) -> Result<Round> {
         let mut out = VecDeque::new();
-        let round = self.write_parts(&mut out, session, open, offset, data, stored);
+        let round = self.write_parts(&mut out, session, open, whole, back, stored);
         for (_, mut pending) in out {
             // What it answers no longer matters.
             drop(self.finish(&mut pending));
@@ -252,10 +282,11 @@ impl Client {
         out: &mut VecDeque<(Part<'a>, Pending)>,
         session: Whole,
         open: OpenId,
-        offset: u64,
-        data: &'a [u8],
+        whole: Part<'a>,
+        back: bool,
         stored: &mut usize,
     ) -> Result<Round> {
+        let Part { offset, data } = whole;
         let open = self.target(open)?;
         let most = self.limits()?.write as usize;
         let mut parts: VecDeque<_> = data
@@ -282,9 +313,12 @@ impl Client {
                 let Some(slot) = slot else {
                     break;
                 };
+                // The wait for a slot may have been long.
+                self.wanted(back)?;
                 let ops = write_ops(&open, part)?;
                 let class = Class::Write;
-                let pending = self.start(slot, session, ops, &open.cred, class, None)?;
+                let mut pending = self.start(slot, session, ops, &open.cred, class, None)?;
+                pending.back = back;
                 if let Some(part) = parts.pop_front() {
                     out.push_back((part, pending));
                 }

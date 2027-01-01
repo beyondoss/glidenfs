@@ -19,6 +19,7 @@ use glidenfs_kernels::ownership::{
     server::{Event, Reply, Server},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// What of a table a restart keeps (the server kernel's caller contract).
@@ -61,6 +62,13 @@ struct Host {
     applying: BTreeMap<u128, (u64, bool)>,
     /// The owners whose change under way makes a file.
     making: BTreeSet<u128>,
+    /// The furthest each owner had run, and had by the last restart.
+    ran: BTreeMap<u128, u64>,
+    ran_before: BTreeMap<u128, u64>,
+    /// The grants whose return was answered, and whether the last of those
+    /// was the last thing saved.
+    returned: BTreeSet<(u128, u64)>,
+    returned_last: bool,
     /// The furthest each owner was asked to be flushed, has had run, and has had saved.
     flushing: BTreeMap<u128, u64>,
     applied: BTreeMap<u128, u64>,
@@ -86,6 +94,8 @@ struct Machine {
     release: BTreeSet<u64>,
     /// The opens and locks of the last ADOPT of each grant.
     adoption: BTreeMap<u64, usize>,
+    /// It has said it sleeps, and has not been told it woke.
+    asleep: bool,
 }
 
 #[derive(Default)]
@@ -93,8 +103,32 @@ struct Check {
     host: Host,
     machines: [Machine; 2],
     steps: BTreeMap<String, u64>,
+    /// The situations a sweep counts that only both ends tell.
+    reached: BTreeSet<&'static str>,
     /// The first of each rule broken.
     broken: BTreeMap<&'static str, String>,
+}
+
+/// How many returns of a lent folder the server has answered.
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn releases() -> u64 {
+    RELEASES.load(Ordering::Relaxed)
+}
+
+/// The mount of machine `m` said it has slept: the server has heard, and has none of its grants (ARCHITECTURE.md, "The server lends a sleeper
+/// nothing until WOKE").
+pub(crate) fn slept(m: usize) {
+    if let Some(check) = check().as_mut() {
+        check.slept(m);
+    }
+}
+
+/// The machine is about to be told it woke, or boots again.
+pub(crate) fn woke(m: usize) {
+    if let Some(check) = check().as_mut() {
+        check.machines[m].asleep = false;
+    }
 }
 
 static CHECK: Mutex<Option<Check>> = Mutex::new(None);
@@ -111,6 +145,9 @@ pub(crate) fn told() {
     let Some(check) = check.as_ref() else { return };
     for (rule, what) in &check.broken {
         eprintln!("replay: {rule}: {what}");
+    }
+    for reached in &check.reached {
+        eprintln!("replay-reach {reached}");
     }
     for (kind, n) in &check.steps {
         eprintln!("replay-steps {kind} {n}");
@@ -134,11 +171,23 @@ impl Check {
         self.broken.entry(rule).or_insert_with(what);
     }
 
+    fn slept(&mut self, m: usize) {
+        self.count("machine slept".into());
+        let machine = &mut self.machines[m];
+        machine.asleep = true;
+        let (Some(owner), Some(table)) = (machine.owner, self.host.table.as_ref()) else { return };
+        let held: Vec<u64> = table.grants.iter().filter(|g| g.owner.0 == owner).map(|g| g.number.0).collect();
+        if !held.is_empty() {
+            self.broke("slept-holding-a-grant", || format!("machine {m} owner {owner:x}: {held:?}"));
+        }
+    }
+
     fn server(&mut self, fact: &Fact<'_>) {
         match *fact {
             Fact::Step { table, event } => self.step(table, event),
             Fact::Stepped { table, reply } => self.stepped(table, reply),
             Fact::Saved { table } => {
+                self.host.returned_last = false;
                 let now = durable(table);
                 let on_disk = &mut self.host.on_disk;
                 if let Some(at) = on_disk.iter().rposition(|d| *d == now) {
@@ -153,6 +202,12 @@ impl Check {
                 }
             }
             Fact::Loaded { table } => self.loaded(table),
+            Fact::Walking => drop(self.reached.insert("a lent folder indexed in more than one step")),
+            Fact::Released { owner, number } => {
+                RELEASES.fetch_add(1, Ordering::Relaxed);
+                self.host.returned.insert((owner, number));
+                self.host.returned_last = true;
+            }
             Fact::Running { id, node, moves } => {
                 self.count("server running".into());
                 self.host.running.insert(id, (node.clone(), moves));
@@ -177,6 +232,11 @@ impl Check {
             }
             Fact::Ran { owner, seq, makes } => {
                 self.count("server change carried out".into());
+                if self.host.ran_before.get(&owner).is_some_and(|ran| seq <= *ran) {
+                    self.reached.insert("a change run again by a restarted server");
+                }
+                let ran = self.host.ran.entry(owner).or_default();
+                *ran = (*ran).max(seq);
                 if makes {
                     self.host.making.insert(owner);
                 }
@@ -236,7 +296,7 @@ impl Check {
                     running: self.host.running.values().cloned().collect(),
                 };
                 if asked.running.iter().any(|(_, moves)| *moves) {
-                    self.count("server grant lists, while a folder moves".into());
+                    self.reached.insert("a folder moved while a grant was decided");
                 }
                 self.host.asked.insert(owner, asked);
             }
@@ -259,9 +319,15 @@ impl Check {
     }
 
     fn stepped(&mut self, table: &Server, reply: &Reply) {
+        if let (Reply::Granted { number, .. }, Some((_, owner))) = (reply, &self.host.event) {
+            let owner = *owner;
+            if self.machines.iter().any(|m| m.asleep && m.owner == Some(owner)) {
+                self.broke("lent-to-a-sleeper", || format!("owner {owner:x} grant {}", number.0));
+            }
+        }
         let again = matches!(*reply, Reply::Position { .. } | Reply::Failed { .. });
         if again && self.host.event.as_ref().is_some_and(|(kind, _)| kind == "Change") {
-            self.count("server change not the next".into());
+            self.reached.insert("a change sent again to a server that had run it");
         }
         let host = &mut self.host;
         if let Some((kind, owner)) = host.event.take() {
@@ -301,10 +367,8 @@ impl Check {
         let now = durable(table);
         let host = &mut self.host;
         let lost = !host.on_disk.is_empty() && !host.on_disk.contains(&now);
-        let past = table.logs.iter().find(|l| l.durable.0 > host.applied.get(&l.owner.0).copied().unwrap_or(0));
-        let past = past.map(|l| (l.owner, l.durable));
+        let past = !rules::saved_ran(table, |owner| host.applied.get(&owner.0).copied().unwrap_or(0));
         let had = host.table.as_ref().map(|t| format!("{t:?}"));
-        let loaded = format!("{table:?}");
         host.on_disk = vec![now];
         host.table = Some(table.clone());
         host.running.clear();
@@ -314,10 +378,19 @@ impl Check {
         host.flushing.clear();
         host.event = None;
         if lost {
-            self.broke("restart-keeps-another-table", || format!("had {had:?}, loaded {loaded}"));
+            self.broke("restart-keeps-another-table", || format!("had {had:?}, loaded {table:?}"));
         }
-        if let Some((owner, durable)) = past {
-            self.broke("restart-saved-what-never-ran", || format!("owner {:x} at {}", owner.0, durable.0));
+        let returned = &self.host.returned;
+        let back = rules::brought_back(table, |owner, number| returned.contains(&(owner.0, number.0)));
+        if let Some((owner, number)) = back {
+            self.broke("restart-brings-back-a-return", || format!("owner {:x} grant {}", owner.0, number.0));
+        }
+        if std::mem::take(&mut self.host.returned_last) {
+            self.reached.insert("a server restarted with a return the last thing it saved");
+        }
+        self.host.ran_before = self.host.ran.clone();
+        if past {
+            self.broke("restart-saved-what-never-ran", || format!("{table:?}"));
         }
     }
 
@@ -418,15 +491,15 @@ impl Check {
             Heard::Granted { number, .. } => !host.granted.contains(&(owner, number.0)),
             // With nothing to hand over no page is sent, and none is owed.
             Heard::Adopted { number } => {
-                let nothing = self.machines[m].adoption.get(&number.0) == Some(&0)
-                    && holder.grants.iter().all(|g| g.number != number || g.opens == 0)
-                    && holder.locks.iter().all(|l| l.number != number);
-                !nothing && !host.adopted.contains(&(owner, number.0))
+                let paged = self.machines[m].adoption.get(&number.0).copied();
+                let opens: u64 = holder.grants.iter().filter(|g| g.number == number).map(|g| g.opens).sum();
+                let locks = holder.locks.iter().filter(|l| l.number == number).count();
+                !rules::nothing_to_adopt(opens as usize + paged.unwrap_or(1), locks) && !host.adopted.contains(&(owner, number.0))
             }
-            Heard::Position { upto } => upto.0 > host.applied.get(&owner).copied().unwrap_or(0),
-            Heard::Synced { upto } => upto.0 > host.saved.get(&owner).copied().unwrap_or(0),
+            Heard::Position { upto } => !rules::told_is_so(upto.0, host.applied.get(&owner).copied().unwrap_or(0)),
+            Heard::Synced { upto } => !rules::told_is_so(upto.0, host.saved.get(&owner).copied().unwrap_or(0)),
             Heard::Renewed { .. } => !host.renewed.iter().any(|(of, _)| *of == owner),
-            Heard::Stale { number } => live(host.table.as_ref(), owner, number),
+            Heard::Stale { number } => host.table.as_ref().is_some_and(|t| !rules::stale_is_so(t, OwnerId(owner), number)),
             _ => false,
         };
         if wrong {
@@ -479,10 +552,6 @@ fn differ(a: &impl std::fmt::Debug, b: &impl std::fmt::Debug) -> (String, String
     let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
     let from = |s: &str| s.chars().skip(same.saturating_sub(80)).take(300).collect();
     (from(&a), from(&b))
-}
-
-fn live(table: Option<&Server>, owner: u128, number: GrantId) -> bool {
-    table.is_some_and(|t| t.grants.iter().any(|g| g.owner.0 == owner && g.number == number))
 }
 
 /// What the server's library tells.

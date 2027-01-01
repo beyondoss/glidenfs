@@ -257,6 +257,7 @@ impl Files<'_> {
         let Res::Stateid(invalid) = self.run(Op::Close { file, stateid }, no_work)? else {
             return Err(SERVERFAULT);
         };
+        self.volume.forget_unopened(self.core, file);
         self.state = None;
         StateId::from_state(invalid, self.volume.boot).encode(out);
         Ok(())

@@ -164,13 +164,27 @@ impl Mount {
     }
 
     /// Show the server's attributes of the node asked about, or ours where
-    /// they are newer.
-    fn attributes(&self, node: NodeId, attr: glidenfs_wire::attr::Attr, mark: Mark) -> Handled {
-        let shown = {
-            let mut state = self.owner.state();
-            let held = self.holding_in(&state, node);
-            let open = || self.is_open(node);
-            state.tree.refresh(node, attr, mark, held, open)?.shown()
+    /// they are newer. An answer from before the log was replaced is asked
+    /// for again: what we kept may be older than it.
+    fn attributes(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        handle: Handle,
+        mut attr: glidenfs_wire::attr::Attr,
+        mut mark: Mark,
+    ) -> Handled {
+        let node = asked.node;
+        let shown = loop {
+            {
+                let mut state = self.owner.state();
+                if !state.tree.relogged(mark) {
+                    let held = self.holding_in(&state, node);
+                    let open = || self.is_open(node);
+                    break state.tree.refresh(node, attr, mark, held, open)?.shown();
+                }
+            }
+            mark = self.mark();
+            attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         };
         let reply = reply::attributes(valid(), &stat(&shown));
         Ok(Reply::Data(reply.to_vec()))
@@ -181,7 +195,7 @@ impl Mount {
         let handle = self.target(asked)?;
         let mark = self.mark();
         let attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
-        self.attributes(asked.node, attr, mark)
+        self.attributes(asked, handle, attr, mark)
     }
 
     /// Clear the set-id bits, when the kernel says a change takes them.
@@ -225,7 +239,7 @@ impl Mount {
         let attr = asked
             .once
             .setattr(asked.caller.cred(), &handle.0, open.map(OpenId), &set)?;
-        self.attributes(asked.node, attr, mark)
+        self.attributes(asked, handle, attr, mark)
     }
 
     pub(super) fn readlink(&self, asked: &mut Asked<'_, '_>) -> Handled {

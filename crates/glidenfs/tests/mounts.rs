@@ -26,11 +26,11 @@ use rustix::{
 use server::{FILE_LIMIT, Server, ShortLease};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     net::SocketAddr,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -41,11 +41,16 @@ const SERVER: &str = "GNFS_MOUNTS_SERVER";
 const COUNT: &str = "GNFS_MOUNTS_COUNT";
 const WRITER: &str = "GNFS_MOUNTS_WRITER";
 const TAKE: &str = "GNFS_MOUNTS_TAKE";
+const CROSS: &str = "GNFS_MOUNTS_CROSS";
 const KILLS: u32 = 20;
 /// Mounts of one server: each has two connections, and a server takes 32 from
 /// one address (`CONNECTIONS_PER_SOURCE`).
 const PER_SERVER: usize = 16;
 const PATIENCE: Duration = Duration::from_secs(60);
+/// [`PATIENCE`], the client's here for a server that cannot be had (120 s in
+/// the product), with the 20 s a connection may be silent on either side of it,
+/// and room.
+const GIVEN_UP: Duration = Duration::from_secs(120);
 
 fn check(what: impl FnOnce() -> String, held: bool) -> io::Result<()> {
     held.then_some(()).ok_or_else(|| io::Error::other(what()))
@@ -377,6 +382,164 @@ fn frozen(dir: &Path, stuck: &Server, other: &Server) -> io::Result<()> {
     Ok(())
 }
 
+/// Dirty a mapped page of `argv[1]`, say so, and `msync` it once told.
+const DIRTIED: &str = "
+import mmap, sys
+with open(sys.argv[1], 'r+b') as f, mmap.mmap(f.fileno(), 0) as m:
+    m[:] = b'd' * len(m)
+    print(flush=True)
+    sys.stdin.readline()
+    m.flush()
+";
+
+/// [`DIRTIED`] that does not stop: told once, it dirties a page after another
+/// of a mapping of `argv[1]` and starts each one's writeback. Told again, that
+/// the server is back, its `fsync` says a write back failed, and then a write
+/// succeeds.
+const STEADY: &str = "
+import mmap, os, sys, threading, time
+fd = os.open(sys.argv[1], os.O_RDWR)
+os.fsync(fd)
+m = mmap.mmap(fd, 0)
+pages = len(m) // 4096
+for n in range(pages):
+    m[n * 4096]
+print(flush=True)
+sys.stdin.readline()
+stop = threading.Event()
+def dirty():
+    for n in range(pages):
+        if stop.is_set():
+            break
+        m[n * 4096:(n + 1) * 4096] = b'd' * 4096
+        os.posix_fadvise(fd, n * 4096, 4096, os.POSIX_FADV_DONTNEED)
+        time.sleep(0.05)
+writing = threading.Thread(target=dirty)
+writing.start()
+sys.stdin.readline()
+stop.set()
+writing.join()
+try:
+    os.fsync(fd)
+except OSError:
+    pass
+else:
+    sys.exit('fsync did not say a write back failed')
+for tried in range(90):
+    try:
+        again = os.open(sys.argv[1], os.O_RDWR)
+        os.pwrite(again, b'again', 0)
+        os.fsync(again)
+        os.close(again)
+        break
+    except OSError:
+        time.sleep(1)
+else:
+    sys.exit('no write succeeds once the server is back')
+";
+
+/// A record unlock while a mapped write of its mount cannot be answered waits
+/// for it, in the client, and goes once it is answered.
+///
+/// With `GNFS_MOUNTS_CROSS` set the program goes on writing ([`STEADY`]), and
+/// an unlock of another mount, of another server, is held on Linux before 6.16
+/// (ARCHITECTURE.md). It goes within [`GIVEN_UP`]: once one write back has run
+/// out of patience the next fail at once. The program hears of it at `fsync`,
+/// and writes again once the server is back. Over a minute, so not run unless
+/// asked for.
+fn held(dir: &Path, stuck: &Server, other: &Server, cross: bool) -> io::Result<()> {
+    folders(dir, 2)?;
+    let socket = dir.join("control");
+    let said = dir.join("said");
+    let mut process = again("controlled", dir)?
+        .stderr(File::create(&said)?)
+        .spawn()?;
+    until("listening", || socket.exists())?;
+    for (n, server) in [(0, stuck), (1, other)] {
+        control::ask(&socket, &Ask::Add(Box::new(spec(dir, server.address(), n))))?;
+    }
+    let locked = |n: usize| -> io::Result<File> {
+        let mut how = OpenOptions::new();
+        how.read(true).write(true).create(true).truncate(false);
+        let file = how.open(target(dir, n).join("locked"))?;
+        fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        Ok(file)
+    };
+    let (own, others) = (locked(0)?, locked(1)?);
+    let mapped = target(dir, 0).join("mapped");
+    // Enough that the steady writer never runs out of pages.
+    let (program, pages) = if cross { (STEADY, 8192) } else { (DIRTIED, 1) };
+    fs::write(&mapped, vec![0; pages * 4096])?;
+    let mut dirtied = Command::new("python3")
+        .args(["-I", "-c", program])
+        .arg(&mapped)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let ready = dirtied.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    BufReader::new(ready).read_line(&mut String::new())?;
+    // By a call of its own: a child started now would close the files it
+    // inherits, and wait on the frozen server to flush them.
+    let signal = |signal| -> io::Result<()> {
+        let server = i32::try_from(stuck.id()).ok().and_then(Pid::from_raw);
+        let server = server.ok_or(io::ErrorKind::InvalidData)?;
+        Ok(kill_process(server, signal)?)
+    };
+    signal(Signal::STOP)?;
+    let mut told = dirtied.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    told.write_all(b"\n")?;
+    thread::sleep(Duration::from_millis(500));
+
+    let unlock = |file: File| {
+        let (done, ended) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let began = Instant::now();
+            let unlocked = fcntl_lock(&file, FlockOperation::NonBlockingUnlock);
+            let _ = done.send((unlocked, began.elapsed()));
+            drop(file);
+        });
+        ended
+    };
+    let own = unlock(own);
+    // Said by the client after 10 s of waiting: the wait is its own, not the
+    // frozen server's answer to the unlock.
+    let waited = until("the unlock said it waits", || {
+        fs::read_to_string(&said).is_ok_and(|s| s.contains("waits: writes are still out"))
+    });
+    let early = own.try_recv().is_ok();
+    let others = cross.then(|| unlock(others).recv_timeout(GIVEN_UP));
+    signal(Signal::CONT)?;
+    if cross {
+        told.write_all(b"\n")?;
+    }
+    waited?;
+    check(|| "unlocked with a write out".into(), !early)?;
+    let ended = own.recv_timeout(PATIENCE).map_err(io::Error::other)?;
+    let synced = dirtied.wait()?.success();
+    match others {
+        // The write was given up: its own program was told so.
+        Some(others) => {
+            let (unlocked, took) = others.map_err(|_| {
+                io::Error::other("a healthy mount's unlock still waits for another's write")
+            })?;
+            unlocked?;
+            check(|| "the steady writer failed".into(), synced)?;
+            println!("MOUNTS a healthy unlock went after {took:?} behind a frozen server's writes");
+        }
+        None => {
+            ended.0?;
+            check(|| "msync failed".into(), synced)?;
+        }
+    }
+    for n in 0..2 {
+        control::ask(&socket, &Ask::Remove(target(dir, n)))?;
+    }
+    process.kill()?;
+    process.wait()?;
+    println!("MOUNTS a held write: its mount's unlock waited for it");
+    Ok(())
+}
+
 /// What `count` idle mounts cost the one process.
 fn idle(dir: &Path, count: usize) -> io::Result<()> {
     let servers = (0..count.div_ceil(PER_SERVER))
@@ -546,6 +709,10 @@ fn parent() -> io::Result<()> {
     upgraded(&each("upgrade")?, &server)?;
     let stuck = Server::lending("mounts-stuck")?;
     frozen(&each("frozen")?, &stuck, &server)?;
+    let cross = std::env::var_os(CROSS).is_some();
+    // Servers that lend nothing: a lent file's write is answered from the log.
+    let (stuck, other) = (Server::new("mounts-held")?, Server::new("mounts-by")?);
+    held(&each("held")?, &stuck, &other, cross)?;
     for count in [1, 10, 100] {
         idle(&each(&format!("idle{count}"))?, count)?;
     }
@@ -564,7 +731,7 @@ fn main() -> io::Result<()> {
         Ok("parent") => parent(),
         _ => {
             // Fails, never skips, where there is no sudo.
-            let kept = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME"]
+            let kept = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", CROSS]
                 .into_iter()
                 .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
             let status = Command::new("sudo")

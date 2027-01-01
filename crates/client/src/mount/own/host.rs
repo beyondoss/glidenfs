@@ -524,6 +524,19 @@ impl Mount {
     /// as the server goes on taking it; one that takes nothing more for
     /// [`LEAVE`] is left to the lease.
     pub fn leave(self: &Arc<Self>) {
+        self.hand_back(None);
+    }
+
+    /// The process is to end and the mount to go on: send the log and give
+    /// what is lent back, as [`Mount::leave`] does, and by `by` at the latest.
+    /// The session stays, and with it every open and lock, for the next
+    /// process.
+    pub(crate) fn give_all_back(self: &Arc<Self>, by: Instant) {
+        self.hand_back(Some(by));
+    }
+
+    /// `stop`: by when a stopping process gives up. `None`: an unmount.
+    fn hand_back(self: &Arc<Self>, stop: Option<Instant>) {
         let (done, told) = mpsc::channel();
         let mount = Arc::clone(self);
         let link = lock(&self.link).clone();
@@ -532,12 +545,15 @@ impl Mount {
             pool.run(move || {
                 if line.is_none_or(|link| link.leave()) {
                     // Nobody listens once it is given up.
-                    let _ = done.send(mount.client.depart());
+                    let _ = done.send(match stop {
+                        None => mount.client.depart(),
+                        Some(_) => Ok(()),
+                    });
                 }
             });
         });
         let why = match left {
-            Ok(()) => self.while_taken(&told),
+            Ok(()) => self.while_taken(&told, stop),
             Err(e) => Some(e.to_string()),
         };
         let Some(why) = why else {
@@ -549,6 +565,14 @@ impl Mount {
         };
         if let Some(link) = link {
             link.stop();
+        }
+        if stop.is_some() {
+            log(format_args!(
+                "stopped_unfinished: not everything was given back ({why}); the next process \
+                 sends what stays in the log, unless the lease ends first and somebody else \
+                 is lent the folder"
+            ));
+            return;
         }
         let total = nfs::counted(&self.client.counts.left_unfinished);
         let given_back = self
@@ -567,7 +591,7 @@ impl Mount {
 
     /// Wait for the goodbye as long as something of it gets done. `None`: it
     /// is said; else why not.
-    fn while_taken(&self, told: &Receiver<nfs::Result<()>>) -> Option<String> {
+    fn while_taken(&self, told: &Receiver<nfs::Result<()>>, by: Option<Instant>) -> Option<String> {
         let left = || {
             let progress = self.owner.progress();
             let grants = self.owner.holder(|h| h.grants.len());
@@ -589,6 +613,9 @@ impl Mount {
                 (last, since) = (now, Instant::now());
             } else if since.elapsed() >= LEAVE {
                 return Some(format!("the server took nothing more for {LEAVE:?}"));
+            }
+            if by.is_some_and(|by| Instant::now() >= by) {
+                return Some("the stop may take no longer".to_owned());
             }
         }
     }

@@ -69,7 +69,9 @@ pub(super) enum Greeting {
     },
 }
 
-type Sample = (Vec<(ObjectId, Node)>, bool);
+/// For a watcher, before a GRANT is decided: what other clients use, and
+/// whether State waits for reclaims.
+type Sample = (Vec<ObjectId>, bool);
 
 /// An attested peer is the only kind of client that can be an owner.
 pub(super) fn attested(principal: &glidenfs_kernels::admission::Principal) -> Result<Principal> {
@@ -247,30 +249,42 @@ impl Ownership {
         Ok(made)
     }
 
-    /// What other clients than `client` use and where, and whether State
-    /// waits for reclaims, for a watcher; nothing while nobody watches.
+    /// What other clients than `client` use, and whether State waits for
+    /// reclaims, for a watcher; nothing while nobody watches.
     fn sample(&self, export: &Export, client: ClientId) -> Result<Option<Sample>> {
         if !crate::watch::watched() {
             return Ok(None);
         }
         let used = export.core.held_by_others(client)?;
-        let chains = export.volume.chains_of(&export.core, self, &used);
-        let used = used.into_iter().zip(chains).collect();
         Ok(Some((used, export.core.in_grace())))
     }
 
     /// What the watcher is to hold the GRANT just decided to: what was so both
-    /// before it was asked and after.
-    fn tell_sample(&self, export: &Export, caller: &Caller, before: Option<Sample>) -> Result<()> {
+    /// before it was asked and after. Where each file is, is taken from `read`,
+    /// what the GRANT itself was asked with: a file that could not be placed a
+    /// moment earlier may be placed by then.
+    fn tell_sample(
+        &self,
+        export: &Export,
+        caller: &Caller,
+        before: Option<Sample>,
+        read: &[(ObjectId, Node)],
+    ) -> Result<()> {
         let Some((used, waited)) = before else {
             return Ok(());
         };
         let still = export.core.held_by_others(caller.client)?;
-        let used: Vec<Node> = used
-            .into_iter()
-            .filter(|(id, _)| still.contains(id))
-            .map(|(_, chain)| chain)
-            .collect();
+        let mut used: Vec<ObjectId> = used;
+        // Each file once: one of two opens may end while the GRANT reads.
+        used.sort_unstable();
+        used.dedup();
+        used.retain(|id| still.contains(id));
+        // One the GRANT did not read is placed now.
+        let place = |id: &ObjectId| match read.iter().find(|(had, _)| had == id) {
+            Some((_, chain)) => chain.clone(),
+            None => export.volume.chains_of(&export.core, self, &[*id]).concat(),
+        };
+        let used: Vec<Node> = used.iter().map(place).collect();
         crate::watch::tell(&crate::watch::Fact::Granted {
             owner: caller.owner.0,
             used: &used,
@@ -317,7 +331,13 @@ impl Ownership {
         let held = export.core.held_by_others(caller.client)?;
         // A file another client holds that cannot be placed may be anywhere:
         // its chain is empty.
-        let held = export.volume.chains_of(&export.core, self, &held);
+        let chains = export.volume.chains_of(&export.core, self, &held);
+        let read: Vec<(ObjectId, Node)> = if crate::watch::watched() {
+            held.into_iter().zip(chains.iter().cloned()).collect()
+        } else {
+            Vec::new()
+        };
+        let held = chains;
         let revoked = export.core.client_revoked(caller.client);
         let free = export.volume.free_disk()?;
         let now = self.now();
@@ -360,7 +380,7 @@ impl Ownership {
             (out.reply, Self::effects(&mut table, &out.proceed, false))
         };
         self.apply(&export.core, effects)?;
-        self.tell_sample(export, &caller, before)?;
+        self.tell_sample(export, &caller, before, &read)?;
         // Before the holder hears of it, so that a small folder is indexed
         // before anything is asked of it.
         if let Reply::Granted { number, .. } = reply {
@@ -486,9 +506,15 @@ impl Ownership {
         })?;
         self.apply(&export.core, effects)?;
         match reply {
-            Reply::Released { .. } => Ok(wire::Released {
-                changed: wire::List::new(changed).ok_or(SERVERFAULT)?,
-            }),
+            Reply::Released { .. } => {
+                crate::watch::tell(&crate::watch::Fact::Released {
+                    owner: caller.owner.0,
+                    number: number.0,
+                });
+                Ok(wire::Released {
+                    changed: wire::List::new(changed).ok_or(SERVERFAULT)?,
+                })
+            }
             _ => Err(DELAY),
         }
     }

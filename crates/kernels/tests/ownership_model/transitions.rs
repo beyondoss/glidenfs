@@ -769,7 +769,24 @@ impl World {
     fn reply(&mut self, owner: u64, msg: Msg) {
         let h = World::holder_of(owner);
         if self.owner(h) == owner {
+            self.say_true(owner, &msg);
             self.net.insert(msg);
+        }
+    }
+
+    /// What the server says of the log and the grants is so as it says it.
+    fn say_true(&mut self, owner: u64, msg: &Msg) {
+        let log = self.server.logs.iter().find(|l| l.owner == oid(owner));
+        let so = match msg {
+            Msg::Position { upto, .. } => log.is_none_or(|l| rules::told_is_so(*upto, l.applied.0)),
+            Msg::Synced { upto, .. } => log.is_none_or(|l| rules::told_is_so(*upto, l.durable.0)),
+            Msg::Renewed { stale, .. } => stale
+                .iter()
+                .all(|&n| rules::stale_is_so(&self.server, oid(owner), GrantId(n))),
+            _ => true,
+        };
+        if !so {
+            self.broken = Some("the server said what is not so");
         }
     }
 
@@ -1113,6 +1130,7 @@ impl World {
                 msg
             })
             .collect();
+        let had: Vec<_> = self.server.grants.iter().map(|g| g.number).collect();
         self.server.rooms = rooms_reloaded(&self.table_rooms, &self.listed);
         // A restarted server keeps for no grant more than its mark listed.
         for grant in &self.server.grants {
@@ -1142,6 +1160,16 @@ impl World {
                 self.lends = false;
                 self.stopped_over_grants |= !self.server.grants.is_empty();
             }
+        }
+        if rules::brought_back(&self.server, |_, number| !had.contains(&number)).is_some() {
+            self.broken = Some("a restart brought back a grant");
+        }
+        let ran = |owner| {
+            let log = self.server.logs.iter().find(|l| l.owner == owner);
+            log.map_or(0, |l| l.applied.0)
+        };
+        if !rules::saved_ran(&self.server, ran) {
+            self.broken = Some("a restart holds as saved what never ran");
         }
     }
 
@@ -2224,14 +2252,20 @@ impl World {
             Due::Adopt { number } => {
                 let locks = &self.holders[h].h.locks;
                 let lock = locks.iter().any(|l| l.number == number || l.linked);
-                self.net.insert(Msg::Adopt {
-                    owner,
-                    number: number.0,
-                    lock,
-                    // The page holds the opens the server does not have.
-                    open: self.holders[h].open && self.holders[h].under == Some(number),
-                    kept: self.deleted_open(h).map(|c| c.id).collect(),
-                });
+                // The page holds the opens the server does not have.
+                let open = self.holders[h].open && self.holders[h].under == Some(number);
+                let kept: BTreeSet<u8> = self.deleted_open(h).map(|c| c.id).collect();
+                if rules::nothing_to_adopt(usize::from(open) + kept.len(), usize::from(lock)) {
+                    self.tell(h, holder::Event::Adopted { number });
+                } else {
+                    self.net.insert(Msg::Adopt {
+                        owner,
+                        number: number.0,
+                        lock,
+                        open,
+                        kept,
+                    });
+                }
             }
             Due::Renew => {
                 let (sent, generation) = (self.clock(h).now.0, self.holders[h].generation);

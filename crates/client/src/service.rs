@@ -41,6 +41,11 @@ impl Store {
         self.to.is_some()
     }
 
+    /// Say the process serves (`Type=notify`).
+    pub fn ready(&self) -> io::Result<()> {
+        self.say("READY=1\n", &[])
+    }
+
     /// Have `fd` outlive the process, under `name`. `FDPOLL=0`: a descriptor
     /// that reports an error stays, so that a mount aborted by hand is ended
     /// by us and said.

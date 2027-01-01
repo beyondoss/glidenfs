@@ -358,7 +358,14 @@ clients, their sessions' CREATE_SESSION replay, stateids and lock ranges of an
 export at rest: nothing running or waiting, no record write, no grace period,
 nothing failed. An open whose file has no name left at the stop is saved
 revoked (one `stat` of each open's pin, no I/O): nobody else can ever open that
-file, so no record changes. `State::resume` loads it: a peer no longer admitted
+file, so no record changes. REMOVE and RENAME give none to a file a client has
+open: before its last name goes it gets a hidden one in the private folder of
+kept files, which it loses at its last CLOSE, or else when a look once a second
+(after a start, once grace is over) finds nobody has it open (`volume/entry.rs`,
+`keep_open`). A client is told no link for the hidden name. So a file
+deleted through the server and still open outlasts a planned stop; the revoked
+kind is one whose name went behind the server's back, or that could not be
+given one. `State::resume` loads it: a peer no longer admitted
 is not loaded, a revoked open and its lock states stay revoked, a courtesy
 client keeps its age, and no stateid `other` is given out again. Sessions and
 slots are not kept: the client gets BADSESSION and sends CREATE_SESSION on the
@@ -2757,12 +2764,13 @@ description) and the mount's root folder. A process started with them
 last one was killed or is being replaced by a newer binary. A layout another
 version made is refused, loudly. Under systemd: `Restart=on-failure`,
 `NotifyAccess=main` and `FileDescriptorStoreMax=` of three for each mount. Any
-init that offers the same two words will do.
+init that offers the same two words will do. The client says
+`READY=1` once it hears commands (`Type=notify`).
 
 **Control socket** ([`control.rs`](crates/client/src/control.rs)):
 `glidenfs-client serve SOCKET` is told its mounts over it, one
 `SOCK_SEQPACKET` message a command and one an answer, as the server's is
-([`unix.rs`](crates/wire/src/unix.rs)). `add` and `remove` are idempotent, each
+([`unix.rs`](crates/wire/src/unix.rs)). `add`, `remove` and `unmount` (every mount) are idempotent, each
 on a thread of its own, so one that waits for its server holds up no other.
 
 **Upgrade.** Under systemd a restart of the service is the upgrade: the new
@@ -2774,6 +2782,10 @@ ended. Who serves is decided by the server's own handover kernel
 ([`handover.rs`](crates/kernels/src/handover.rs)); any failure before the
 commit leaves the old one serving. No mount or add is under way meanwhile.
 
+A process killed while its threads wait in `NOTIFY_INVAL_INODE` for pages only
+it can answer stays a zombie with its mount until a successor serves it, or the
+connection is aborted (`umount -f`, or `abort` in fusectl).
+
 The root folder is for `syncfs` (below). A process killed while it waits for an
 answer of its own cannot die, and with the device kept no successor would be
 started to answer, so it is opened once, as the mount is made, before anything
@@ -2783,8 +2795,42 @@ busy, by a thread whose table of descriptors does not hold the device
 table has its folder closed, the store's copy first, which ends its file system;
 what it holds is then sent and given back.
 
+### A stop
+
+**SIGTERM or SIGINT sends what the logs hold before the process ends.** Every
+mount at once does what an unmount does up to the goodbye
+([`mounts.rs`](crates/client/src/mounts.rs), `Mount::give_all_back`): its log is
+sent and synced, the opens and locks answered here are given to the server, and
+every grant goes back. Then the process exits 0, the mounts still mounted and
+the session still there, for the next process. Without this a client stopped for
+longer than the lease (90 s) kept its folders from everyone else for that long,
+and then lost what it had not sent. Nothing `fsync` had acknowledged was ever
+among that: an `fsync` answers only once the server has the change.
+
+Calls go on being answered while the log is sent, from the server once their
+folder has gone back; what arrives after the exit waits in the kernel for the
+next process. An `O_APPEND` write is the one call that a successor cannot make
+again: once the log is sent no more of them are sent, each waiting for the next
+process, and those out are answered before the exit (up to 10 s).
+
+The stop gives up on a server that takes nothing more for 10 s, and after 60 s
+whatever the server does (`stopped_unfinished`): what is left is in the log and
+the memory file, as at any death. A second signal ends the process at once.
+
+[`deploy/glidenfs-client.service`](deploy/glidenfs-client.service) keeps the
+descriptors over a stop (`FileDescriptorStorePreserve=`, systemd 254, for a
+unit that is enabled: one nothing refers to is dropped from memory with its
+store, as under an older systemd, and the mounts end, their logs sent). At a
+shutdown its `ExecStop=` unmounts the process's own mounts first
+(`glidenfs-client unmount`), so each says its goodbye while the network is
+still there. [`verify/service/client.sh`](verify/service/client.sh) runs the
+unit under a real systemd: restarts under a writing program, a stop, and a
+shutdown's stop (with `systemctl` made to say so; no machine is shut down).
+
 | Failure | What happens |
 |---|---|
+| The process is stopped (SIGTERM) | its logs are sent and grants given back first; the next process takes every mount up |
+| The process is stopped with the server gone | it ends after 10 s without progress; the logs stay for the next process |
 | The process dies, with a store | the next takes every mount up: a program sees a pause, no error |
 | The process dies, with no store | every mount ends (`ENOTCONN`); the next mounts again, and sends what the logs hold. What `fsync` acknowledged is at the server or in the log: not lost |
 | One mount fails or panics | that mount is aborted, its stored descriptors dropped, and said (`mount_ended_total`); the others go on |
@@ -2902,7 +2948,43 @@ request. `fsync` waits for the requests but takes the file's inode lock, which
 the very call that needs the give-back may hold. So the wait takes no lock
 ([`syncer.rs`](crates/client/src/syncer.rs)): `syncfs` of the mount starts the
 writeback of every dirty page, then `WritebackTmp` in `/proc/meminfo`, which
-counts the pages of every unanswered FUSE write, is waited for to be 0. The
+counts the pages of every unanswered FUSE write, is waited for to be 0.
+
+**This wait is the machine's, not the mount's, on Linux before 6.16.** A write
+of any FUSE mount that is never answered (a dead mount left behind, a volume of
+the same process whose server is gone) holds every unlock and give-back of
+every mount. There is no exact count of one mount's writes to read there:
+FUSE ends a page's writeback early, and a write queued behind a truncate or an
+`fsync` of its file is in no count but that one (`fuse_flush_writepages`), not
+even in `/sys/fs/fuse/connections/N/waiting`. The kernel keeps the exact wait
+(its sync buckets, asked by `syncfs`) only for virtiofs. A guest kernel that
+sets `fc->sync_fs` for `fuse` would give it: `syncfs` then waits for this
+mount's writes and sends `FUSE_SYNCFS`, after which `WritebackTmp` need not be
+read.
+
+How long another mount's write holds a wait, when its volume is one this
+process serves and that volume's server is gone: about the client's patience
+(120 s) and a `stall` on each side of it. The first write back to run out of
+patience is given up with EIO, and from then until the server answers anything
+every write back of that volume fails at once (`Client::write_back`), those
+queued behind it and those a program goes on making: its program hears it at
+`fsync` or `close`. The lease's renewal asks every second meanwhile. A call a
+program waits in, an `O_DIRECT` write among them, keeps its own patience. A
+`mounts` run with 60 s of patience and a mapping written without pause saw a
+healthy unlock go after 72 s. Two things have no bound: a server that answers
+every WRITE with "ask again" is waited for, as by a hard mount, and one that
+answers other requests but no WRITE gives each write back its patience in turn.
+
+To get out of a wait held by a dead mount, abort it
+(`/sys/fs/fuse/connections/N/abort`) or `umount -f` it.
+
+| Linux | What is waited for |
+|---|---|
+| before 6.16 | `WritebackTmp`: exact, but every mount's |
+| 6.16 and later | `syncfs` itself, this mount's: a page is under writeback until answered, and `WritebackTmp` is always 0 |
+| 6.18.8 to 6.18.20, 6.19.0 to 6.19.10 | nothing: `syncfs` skips FUSE. No volume is mounted (`fuse/mount.rs`) |
+
+The
 `syncfs` is made on the folder kept since the mount was made: it asks nothing
 of the mount.
 
@@ -2931,7 +3013,7 @@ of length of an open file reaches past the grant. It is counted and logged
 |---|---|
 | A write failed | it is answered: the program's `fsync` or `close` says it. `syncfs` answers with it too, whosever file it was; that fails no lock call and holds back no grant |
 | The writeback cannot be started (`syncfs` has no folder to work on) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits_total`) and logged |
-| Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Another FUSE file system that answers no write holds it up too |
+| Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Before Linux 6.16, another FUSE mount that answers no write holds it up too |
 | A write back cannot be answered here | the grant goes back without the wait and the page reaches the server after it: counted and logged |
 | The process dies meanwhile | its successor is asked to drain again |
 
