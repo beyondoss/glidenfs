@@ -105,6 +105,83 @@ Choose an empty mount point and run
 sudo mount -t nfs4 -o vers=4.1,port=2049,proto=tcp,sec=sys,hard SERVER_IP:/v000 /mnt
 ```
 
+## Metrics
+
+Both programs print Prometheus text over their control socket. Neither opens a
+port.
+
+```sh
+sudo glidenfs metrics --control /run/glidenfs.sock
+sudo glidenfs-client metrics /run/glidenfs-client.sock
+```
+
+To scrape them, write the output where your collector reads files, such as the
+node exporter's textfile directory. `HELP` in the output says what each name
+means and what healthy looks like. A server volume is `volume="ADDRESS:PORT"`.
+A mount is `mount="MAJOR:MINOR"`, its device number: find its path with
+`grep ' MAJOR:MINOR ' /proc/self/mountinfo`.
+
+A number that could not be read is left out and `unread` names the part. It is
+never printed as 0.
+
+| Server, `glidenfs_` | Client, `glidenfs_client_` | Question |
+| --- | --- | --- |
+| `volume_serving`, `volume_fenced_total`, `fsync_seconds` | `connected`, `connection_errors_total`, `rpc_seconds` | Is it GlideNFS, the disk or the network? |
+| `errors_total{op,status}` | `errors_total{op,errno,from}` | What do programs see, and which side decided it? |
+| `operations_total`, `request_seconds`, `requests_in_flight`, `oldest_request_seconds` | `call_seconds{op,at}`, `wait_seconds{on}`, `calls_in_flight{on}`, `oldest_call_seconds{on}` | Where is the time? |
+| `grants`, `grants_asked_back`, `oldest_ask_back_seconds`, `give_back_seconds`, `grants_refused_total` | `grants`, `grants_asked_back`, `givebacks_total` | Is a folder stuck? |
+| | `unsent_entries`, `unsent_bytes`, `oldest_unsent_seconds`, `lost_total` | Is data at risk? |
+| `used`, `limit`, `refused_total`, `volumes_refused_total` | `used`, `limit` | Is something running out? |
+| `build_info`, `start_time_seconds`, `volume_instance` | `build_info`, `start_time_seconds`, `recoveries_total` | What changed? |
+
+Both also have `unread`.
+
+### A program hangs
+
+1. On the client, find the mount with a growing `oldest_call_seconds`. Its `on`
+   label says what the call waits for. If no mount has one, the call is not
+   waiting in GlideNFS.
+2. `on="running"` with `connected 0`, or the command on the server does not
+   answer: the server or the network is down. Check
+   `systemctl status gnfs` and the route. Calls continue once it answers.
+3. `on="running"` with the server answering: read its
+   `oldest_request_seconds`. Growing, with `fsync_seconds` in seconds: the
+   server's disk. Check the kernel log there. Near zero on the server: the
+   network, and `rpc_seconds` shows it.
+4. `on="lent_folder"` or `on="server_later"`: see
+   [a folder does not come back](#a-folder-does-not-come-back).
+5. `on="kernel_pages"`: the guest kernel is writing pages out. Check
+   `unsent_entries` against its limit and `connected`.
+
+### A program got an error
+
+Read `errors_total` on the client. `from="server"`: the server decided it, and
+its `errors_total` has the same operation under `status`. `from="client"`: the
+client decided it, and its log says why. `noent` from `lookup` is a program
+asking for a missing file. A rising `lost_total` means the server refused
+changes made on this mount; programs got `EIO`, and the server's log names the
+change.
+
+### A folder does not come back
+
+1. On the server, `grants_asked_back` above 0 with a growing
+   `oldest_ask_back_seconds` means a mount has not returned a folder.
+2. Read each client's metrics. The holder has `grants_asked_back` above 0. A
+   client that does not answer the command is stopped or gone.
+3. If the holder's `unsent_entries` falls, wait: it is sending its changes. If
+   it does not, check its `connected` and its log.
+4. A holder that is silent for 90 seconds loses the folder to whoever waits,
+   and its unsent changes are lost.
+
+### May I restart?
+
+* The server: `sudo systemctl reload glidenfs` hands over to the new binary
+  without ending connections. A `restart` makes calls wait until each volume is
+  added again.
+* The client under systemd with its descriptor store: restart it. Unsent
+  changes are on its disk and the new process sends them.
+* The client's machine: first check that every mount has `unsent_entries 0`.
+
 ## Server upgrades
 
 For planned upgrades, use the [systemd service](deploy/glidenfs.service)
