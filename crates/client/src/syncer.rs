@@ -18,7 +18,7 @@
 //!
 //! From Linux 6.16 a page stays under writeback until its write is answered
 //! and `WritebackTmp` is always 0: `syncfs` alone waits, for this mount only.
-//! Where its `syncfs` skips FUSE, nothing is mounted (`fuse/mount.rs`).
+//! From 6.18.8 its `syncfs` skips FUSE, and nothing is mounted (`fuse/mount.rs`).
 use crate::fuse::Device;
 use std::{
     io, thread,

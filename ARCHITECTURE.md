@@ -3065,8 +3065,8 @@ To get out of a wait held by a dead mount, abort it
 | Linux | What is waited for |
 |---|---|
 | before 6.16 | `WritebackTmp`: exact, but every mount's |
-| 6.16 and later | `syncfs` itself, this mount's: a page is under writeback until answered, and `WritebackTmp` is always 0 |
-| 6.18.8 to 6.18.20, 6.19.0 to 6.19.10 | nothing: `syncfs` skips FUSE. No volume is mounted (`fuse/mount.rs`) |
+| 6.16 to 6.18.7 | `syncfs` itself, this mount's: a page is under writeback until answered, and `WritebackTmp` is always 0 |
+| 6.18.8 and later | nothing: `syncfs` skips FUSE. No volume is mounted (`fuse/mount.rs`) |
 
 The
 `syncfs` is made on the folder kept since the mount was made: it asks nothing
