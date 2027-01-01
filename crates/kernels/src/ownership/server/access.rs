@@ -118,6 +118,7 @@ pub open spec fn clear_of(
             who,
             (#[trigger] touched[t])@,
             false,
+            false,
         )
     &&& forall|w: int| 0 <= w < waiters.len() ==> (#[trigger] waiters[w]).who != who
 }

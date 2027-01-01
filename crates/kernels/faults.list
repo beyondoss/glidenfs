@@ -81,6 +81,7 @@ mut_ownership_release_unsynced
 mut_ownership_release_undrained
 mut_ownership_numbers_restart
 mut_ownership_plain_passes
+mut_ownership_own_arrival_passes
 mut_ownership_revoked_granted
 mut_ownership_room_ignored
 mut_ownership_room_unpromised

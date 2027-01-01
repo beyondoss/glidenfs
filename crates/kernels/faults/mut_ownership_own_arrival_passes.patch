@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::own_rename_into_a_folder_asked_for
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -89,7 +89,7 @@
+                     0 <= u < t ==> !in_the_way(*grant, who, (#[trigger] touched@[u])@, moves, arrives),
+             decreases touched.len() - t,
+         {
+-            if ((grant.owner.0 != who.0 || arrives) && (touched[t].len() == 0 || is_covered(
++            if (grant.owner.0 != who.0 && (touched[t].len() == 0 || is_covered(
+                 &grant.node,
+                 &touched[t],
+             ))) || (moves && is_covered(&touched[t], &grant.node)) {
