@@ -184,8 +184,12 @@ change.
 * The server: `sudo systemctl reload glidenfs` hands over to the new binary
   without ending connections. A `restart` makes calls wait until each volume is
   added again.
-* The client under systemd with its descriptor store: restart it. Unsent
-  changes are on its disk and the new process sends them.
+* The client under systemd with its descriptor store: yes, while the server
+  answers (`connected 1`, and `oldest_call_seconds` not growing). Unsent
+  changes are on its disk and the new process sends them. Not while a read
+  waits for a slow or silent server: if another program locks that file, the
+  old process cannot end, the new one cannot serve, and the mount hangs until
+  it is aborted. What `fsync` reported as saved stays saved.
 * The client's machine: first check that every mount has `unsent_entries 0`.
 
 ## Server upgrades
