@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! header: magic, version, capacities | high-water marks | tables
+//!                           after the tables: a count for each node record
 //! record: version | copy 0 | copy 1          copy: length | XDR of the value
 //! ```
 //!
@@ -11,8 +12,13 @@
 //! that dies at any instant leaves the old value or the new one. A length of 0
 //! is a free record. Nothing relies on two records changing together.
 //!
-//! Every write is made with `pwrite`, so a write is in the file when the call
-//! returns and the order of the calls is the order a successor sees.
+//! Every write of a record is made with `pwrite`, so a write is in the file when
+//! the call returns and the order of the calls is the order a successor sees.
+//!
+//! A node's lookup count changes at every LOOKUP, so it is no part of its
+//! record: it is one word ([`Counts`]), which the service maps and stores with
+//! no system call. The store is in the file when it is made, before whatever
+//! the process does next.
 mod holder;
 mod store;
 mod table;
@@ -33,7 +39,7 @@ use std::{
 };
 
 /// The layout's version. A successor that speaks another refuses the file.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const MAGIC: [u8; 8] = *b"GNFSKEPT";
 /// Magic, version and the four capacities.
 const PREFIX: usize = 28;
@@ -52,6 +58,19 @@ pub trait Medium: Send + Sync {
     fn read_at(&self, into: &mut [u8], at: u64) -> io::Result<()>;
     /// Write all of `from` at `at`.
     fn write_at(&self, from: &[u8], at: u64) -> io::Result<()>;
+
+    /// The little-endian word at `at`, 8 bytes aligned.
+    fn word(&self, at: u64) -> io::Result<u64> {
+        let mut word = [0; 8];
+        self.read_at(&mut word, at)?;
+        Ok(u64::from_le_bytes(word))
+    }
+
+    /// Store it: a successor reads the old value or this one, and this one
+    /// once the caller has done anything after.
+    fn set_word(&self, at: u64, value: u64) -> io::Result<()> {
+        self.write_at(&value.to_le_bytes(), at)
+    }
 }
 
 impl Medium for File {
@@ -96,8 +115,8 @@ pub struct Kept {
 impl Kept {
     /// The bytes a file of `geometry` has. Only what is written takes memory.
     pub fn length(geometry: Geometry) -> u64 {
-        let [.., last] = places(geometry);
-        last.at + u64::from(last.records) * last.stride
+        let (at, len) = Self::counted(geometry);
+        at + len
     }
 
     /// Lay a new file out. `medium` reads as zeros, [`Kept::length`] long.
@@ -169,9 +188,56 @@ impl Kept {
         Records::open(Arc::clone(&self.medium), self.place(Table::Holder))
     }
 
+    /// The lookup counts of the node records.
+    pub fn counts(&self) -> Counts {
+        let (at, _) = Self::counted(self.geometry);
+        Counts {
+            medium: Arc::clone(&self.medium),
+            at,
+            records: self.geometry.nodes,
+        }
+    }
+
+    /// Where the counts are and how long they are: what a medium maps.
+    pub fn counted(geometry: Geometry) -> (u64, u64) {
+        let [.., last] = places(geometry);
+        let tables = last.at + u64::from(last.records) * last.stride;
+        (tables, u64::from(geometry.nodes) * COUNT)
+    }
+
     /// The table of node records, with the live ones.
     pub fn nodes<T: Record>(&self) -> io::Result<Opened<T>> {
         Records::open(Arc::clone(&self.medium), self.place(Table::Nodes))
+    }
+}
+
+/// A word for each node record, by its number: how often the kernel was told of
+/// the node.
+pub struct Counts {
+    medium: Arc<dyn Medium>,
+    at: u64,
+    records: u32,
+}
+
+impl Counts {
+    fn word(&self, slot: Slot) -> io::Result<u64> {
+        if slot.0 >= self.records {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a record number past its table",
+            ));
+        }
+        Ok(self.at + u64::from(slot.0) * COUNT)
+    }
+
+    /// The count of the node in `slot`.
+    pub fn get(&self, slot: Slot) -> io::Result<u64> {
+        self.medium.word(self.word(slot)?)
+    }
+
+    /// Keep it.
+    pub fn set(&self, slot: Slot, count: u64) -> io::Result<()> {
+        self.medium.set_word(self.word(slot)?, count)
     }
 }
 
@@ -197,7 +263,9 @@ const CAPACITIES: [usize; 6] = [
 ];
 
 /// The largest node record.
-pub const NODE_CAPACITY: usize = 192;
+pub const NODE_CAPACITY: usize = 188;
+/// The bytes of a count.
+const COUNT: u64 = 8;
 
 fn places(geometry: Geometry) -> [Place; 6] {
     let counts = [

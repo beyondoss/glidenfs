@@ -1,0 +1,13 @@
+A lookup is answered before its count is kept, as a worker that dies in between leaves it.
+lent: shared
+diff --git a/crates/client/src/tree/mod.rs b/crates/client/src/tree/mod.rs
+--- a/crates/client/src/tree/mod.rs
++++ b/crates/client/src/tree/mod.rs
+@@ -913,7 +913,6 @@
+         let known = self.nodes.get_mut(&node).ok_or(Error::Unknown)?;
+         known.told = true;
+         known.lookups = known.lookups.saturating_add(1);
+-        self.counts.set(known.slot, known.lookups)?;
+         Ok(())
+     }
+ 
