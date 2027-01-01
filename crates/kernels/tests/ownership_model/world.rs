@@ -102,6 +102,8 @@ pub const ALL_LINKS: u8 = 0b1111;
 
 pub const CRASHED_BETWEEN: u8 = 1;
 pub const MOVED_BETWEEN: u8 = 2;
+/// A later mount listed a folder the file had left.
+pub const MOUNTED_BETWEEN: u8 = 4;
 
 /// The [`LINKS`] between `at` and the top: each is one folder to list.
 pub fn links_to(at: At) -> u8 {
@@ -793,7 +795,7 @@ pub struct World {
     /// [`Scenario::moves_away`] has moved.
     pub away: bool,
     /// What came between two listings of a walk: [`CRASHED_BETWEEN`],
-    /// [`MOVED_BETWEEN`].
+    /// [`MOVED_BETWEEN`]; and [`MOUNTED_BETWEEN`].
     pub between: u8,
     /// A GRANT for it was asked after that.
     pub asked_vanished: bool,

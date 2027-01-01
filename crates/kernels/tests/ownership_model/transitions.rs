@@ -26,8 +26,8 @@ use glidenfs_kernels::status::NO_GRACE;
 use crate::rules;
 use crate::world::{
     Action, At, BORDER, CRASHED_BETWEEN, Change, Claim, Cross, Flight, HOLDERS, Item, Keep, LINKS,
-    MOVED_BETWEEN, Msg, OTHER, PLAIN, Paused, Scenario, TICK, Use, World, class_of, id_of,
-    links_to, oid, touch_of,
+    MOUNTED_BETWEEN, MOVED_BETWEEN, Msg, OTHER, PLAIN, Paused, Scenario, TICK, Use, World,
+    class_of, id_of, links_to, oid, touch_of,
 };
 use crate::{
     LAPSED_AFTER, Owned, RENEW_GONE, REPEAT_SEEN, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP,
@@ -743,6 +743,10 @@ impl World {
         side.connecting = false;
         side.adopt_refused = None;
         side.greet = true;
+        // The memory file is new, and with it the tree: no name, no record,
+        // no walk and nothing looked at.
+        (side.learnt, side.walk) = (None, None);
+        (side.named, side.recorded) = (0, 0);
         side.lent.clear();
         side.locked = false;
         side.no_session = false;
@@ -1558,7 +1562,7 @@ impl World {
         self.holders[h].h = next;
         match answer {
             Answer::Local => {
-                self.opened_here(h);
+                self.opened_here(s, h);
                 self.holders[h].under = over;
             }
             Answer::Server => self.open_at_server(s, h),
@@ -1797,7 +1801,7 @@ impl World {
         if self.admitted(s, self.owner(h), s.opened_by(h), None, None)
             && self.new_state() != Admission::Wait
         {
-            self.opened_here(h);
+            self.opened_here(s, h);
             self.holders[h].under = None;
             self.opened[h] = true;
         }
@@ -1831,6 +1835,9 @@ impl World {
         if let Some(&l) = lent.get(done) {
             let bit = 1 << l;
             let listed = !(self.away && s.moves_away == Some(LINKS[l].1));
+            if !listed && self.holders[h].mount > 1 {
+                self.between |= MOUNTED_BETWEEN;
+            }
             let side = &mut self.holders[h];
             // Listing anew drops a name it had, and with it the record's
             // folder (`Tree::refill`); one it never had stays in the record.
@@ -1896,8 +1903,18 @@ impl World {
                 .is_some_and(|m| at.node().starts_with(&m.node()))
     }
 
-    fn opened_here(&mut self, h: usize) {
+    fn opened_here(&mut self, s: &Scenario, h: usize) {
+        // A later mount has only what it looks up, and a program looks a file
+        // up to open it: by a name that moved, only until it moves.
+        let found = s.opens_of[h]
+            .filter(|_| s.moves_away.is_some() && self.holders[h].mount > 1)
+            .map_or(0, links_to);
+        let gone = (0..LINKS.len())
+            .filter(|&l| self.away && s.moves_away == Some(LINKS[l].1))
+            .fold(0, |bits, l| bits | 1 << l);
         let side = &mut self.holders[h];
+        side.named |= found & !gone;
+        side.recorded |= found & !gone;
         (side.open, side.since, side.broke) = (true, side.h.losses, false);
     }
 
@@ -3154,7 +3171,9 @@ impl World {
         if granted {
             self.holders[h].skipped += self.holders[h].h.base.0 - base;
         }
-        if rejoining && !self.holders[h].h.rejoining && holder::log_end(&self.holders[h].h).0 > 0 {
+        // Also where the server had nothing: what the disk did not keep leaves the
+        // history before its positions are logged again.
+        if rejoining && !self.holders[h].h.rejoining {
             let upto = self.holders[h].h.base.0;
             self.rejoined(h, upto);
         }

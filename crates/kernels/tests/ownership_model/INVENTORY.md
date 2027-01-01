@@ -168,13 +168,25 @@ between any two. Each plant is red in each:
 | `a_folder_moved_and_the_worker_restarted` | a folder over the open file renamed by another client; two records, two listings | `mut_ownership_record_alone_claims`, `mut_ownership_earlier_name_claims` |
 | `a_file_with_two_names_and_the_worker_restarted` | a record with two folders, one the file has left | `mut_ownership_record_alone_claims` |
 
+A new mount has a new memory file, so no name and no record (`mount_again`);
+it has what it lists and what it looks up to open. Both are bounded to one
+change after the grant, for the run time: a change before the new mount and
+another after it are not explored beside a move.
+
+| Scenario | What it adds | Red with |
+|---|---|---|
+| `a_file_moved_and_mounted_again` | the same boot, mounted again | `mut_ownership_earlier_name_claims` |
+| `a_folder_moved_and_booted_again` | booted again, the disk keeping all or what was durable; a folder moves | `mut_ownership_earlier_name_claims` |
+
+No plant is caught by these two alone: the one above is red without a new mount
+too.
+
 ## Not covered
 
 - The client's tree is modelled, not run: the model calls only `vouched` and
   `may_claim`. A holder's own rename (`Tree::renamed`), a rename that stays
   under the lent folder, and a third folder for one record are not modelled.
 - The guest kernel knows the moved file from the start, opened or not.
-- A remount or reboot beside a move by another client.
 - `mut_ownership_sleep_outlives_boot` and `own_welcome_compares_nothing` are
   caught by a witness alone: no broken promise yet.
 - Four client fault patches no longer apply.

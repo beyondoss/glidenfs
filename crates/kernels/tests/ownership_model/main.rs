@@ -52,8 +52,8 @@ use glidenfs_kernels::ownership::{
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
 use world::{
-    Action, At, CRASHED_BETWEEN, Change, Claim, Flight, HOLDERS, IDS, Item, Keep, MOVED_BETWEEN,
-    Msg, Paused, Scenario, Side, World, id_of, oid,
+    Action, At, CRASHED_BETWEEN, Change, Claim, Flight, HOLDERS, IDS, Item, Keep, MOUNTED_BETWEEN,
+    MOVED_BETWEEN, Msg, Paused, Scenario, Side, World, id_of, oid,
 };
 
 struct Owned(Scenario);
@@ -1240,6 +1240,9 @@ impl Model for Owned {
             Property::sometimes(MOVED_BETWEEN_LISTINGS, |_, w: &World| {
                 w.between & MOVED_BETWEEN != 0
             }),
+            Property::sometimes(LEFT_BEFORE_MOUNT, |_, w: &World| {
+                w.between & MOUNTED_BETWEEN != 0
+            }),
             Property::sometimes(CARRIED, |_, w: &World| {
                 w.carried && w.again && !w.server.grants.is_empty()
             }),
@@ -1474,6 +1477,7 @@ const VANISHED: &str = "a folder with no name is asked for";
 const RUNS_SWAPPED: &str = "a move runs on a name that shows another folder";
 const DIED_BETWEEN: &str = "a worker dies between two listings";
 const MOVED_BETWEEN_LISTINGS: &str = "another client moves between two listings";
+const LEFT_BEFORE_MOUNT: &str = "a later mount lists a folder the file has left";
 const CARRIED: &str = "a plain change is placed again once its folder is under a lent one";
 const MADE_UNDER: &str = "a claimed move finds a folder lent under its name";
 const ASIDE: &str = "the folder beside the touched file is lent again";
