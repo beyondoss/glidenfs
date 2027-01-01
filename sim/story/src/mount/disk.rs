@@ -66,6 +66,11 @@ impl Disk {
         self.opens.get(&open).is_some_and(|(file, _)| self.lost.contains(&(program, *file)))
     }
 
+    /// Whether `program` holds a lock on the file of `open`.
+    pub fn locked(&self, program: u8, open: u64) -> bool {
+        self.opens.get(&open).is_some_and(|(file, _)| self.locks.contains_key(&(*file, program)))
+    }
+
     /// `op` done, whoever was told what. False: it could not be.
     pub fn done(&mut self, machine: u8, program: u8, id: u64, op: Op) -> bool {
         match op {

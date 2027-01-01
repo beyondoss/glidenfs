@@ -83,8 +83,8 @@ impl Call {
             return with(&|d| !lets_go || d.done(self.machine, self.program, self.id, self.op)).into_iter().collect();
         }
         // ARCHITECTURE.md, on a copy: "costs the locks and not the other opens [...] An open with a locked range is marked lost and counted:
-        // another may have been given the range."
-        if failed && self.op.open().is_some_and(|open| disk.lost(self.program, open)) {
+        // another may have been given the range." A call out over the snapshot may already find its open marked.
+        if failed && self.op.open().is_some_and(|open| disk.lost(self.program, open) || self.in_copy && disk.locked(self.program, open)) {
             let lets_go = matches!(self.op, Op::Close { .. } | Op::Flush { .. });
             return with(&|d| !lets_go || d.done(self.machine, self.program, self.id, self.op)).into_iter().collect();
         }
