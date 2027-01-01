@@ -7,19 +7,23 @@
 //! What it finds is said on stderr when the story is over, so that watching
 //! changes no schedule: `replay: RULE: what` for a step the model cannot take,
 //! `replay-steps KIND N` for what was judged and what could not be.
+//!
+//! It also answers which [`State`] a machine is in, for the faults aimed at one (`aim.rs`), from the same holders and facts.
 
 #[path = "../../../crates/kernels/tests/ownership_model/rules.rs"]
 mod rules;
 
+use crate::aim;
+use crate::history::History;
 use glidenfs::watch::Fact;
-use glidenfs_client::probe::{Lent, Sent};
+use glidenfs_client::probe::{Lent, Point, Sent};
 use glidenfs_kernels::ownership::{
     GrantId, Node, OwnerId,
     holder::{Due, Event as Heard, Holder, Tell},
     server::{Event, Reply, Server},
 };
+use sim_story::mount::{By, Event as Told, Facts, Known, Stage, State};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// What of a table a restart keeps (the server kernel's caller contract).
@@ -96,6 +100,12 @@ struct Machine {
     adoption: BTreeMap<u64, usize>,
     /// It has said it sleeps, and has not been told it woke.
     asleep: bool,
+    /// The holder was asked whether a name may be lent, and has not said.
+    lending: bool,
+    /// What the holder is taking, or took last.
+    taking: String,
+    /// Which way the change of each request went, by its `unique`.
+    by: BTreeMap<u64, By>,
 }
 
 #[derive(Default)]
@@ -104,16 +114,63 @@ struct Check {
     machines: [Machine; 2],
     steps: BTreeMap<String, u64>,
     /// The situations a sweep counts that only both ends tell.
-    reached: BTreeSet<&'static str>,
+    reached: BTreeSet<Known>,
     /// The first of each rule broken.
     broken: BTreeMap<&'static str, String>,
+    /// The states met since they were last asked for.
+    met: Vec<(u8, State)>,
+    history: Option<History>,
 }
 
-/// How many returns of a lent folder the server has answered.
-static RELEASES: AtomicU64 = AtomicU64::new(0);
+/// Where what no program can see, and a check may need, is written: losses.
+pub(crate) fn begin(history: &History) {
+    if let Some(check) = check().as_mut() {
+        check.history = Some(history.clone());
+    }
+}
 
-pub(crate) fn releases() -> u64 {
-    RELEASES.load(Ordering::Relaxed)
+/// The machine booted again: its kernel numbers requests from the start.
+pub(crate) fn booted(m: usize) {
+    if let Some(check) = check().as_mut() {
+        check.machines[m].by.clear();
+    }
+}
+
+/// Which way the change of one of these requests of machine `m` went.
+pub(crate) fn by(m: usize, uniques: &[u64]) -> By {
+    let mut check = check();
+    let Some(check) = check.as_mut() else { return By::Unsaid };
+    let said: Vec<By> = uniques.iter().filter_map(|u| check.machines[m].by.remove(u)).collect();
+    said.iter().find(|by| matches!(by, By::Holder(_))).or(said.first()).copied().unwrap_or(By::Unsaid)
+}
+
+/// What the holder of machine `m` has. Its requests out are the kernel's to say.
+pub(crate) fn facts(m: usize) -> Facts {
+    let check = check();
+    let Some(h) = check.as_ref().and_then(|c| c.machines[m].holder.as_ref()) else { return Facts::default() };
+    let count = |n: usize| n as u32;
+    Facts {
+        unsent: h.written.0.saturating_sub(h.applied.0) as u32,
+        unsaved: h.written.0.saturating_sub(h.base.0) as u32,
+        own_locks: count(h.locks.len()),
+        grants: count(h.grants.len()),
+        recalled: count(h.grants.iter().filter(|g| g.recalled.is_some()).count()),
+        calls_out: 0,
+    }
+}
+
+/// The states a holder as it stands is in.
+fn states(h: &Holder) -> impl Iterator<Item = State> {
+    let unnamed = (h.base.0 + 1..).zip(&h.entries).any(|(at, e)| at > h.applied.0 && at <= h.written.0 && e.takes.inodes > 0);
+    [
+        (State::Unsent, h.written.0 > h.applied.0),
+        (State::Unsaved, h.applied.0 > h.base.0),
+        (State::Unnamed, unnamed),
+        (State::OwnLock, !h.locks.is_empty()),
+        (State::Recalled, h.grants.iter().any(|g| g.recalled.is_some())),
+    ]
+    .into_iter()
+    .filter_map(|(state, is)| is.then_some(state))
 }
 
 /// The mount of machine `m` said it has slept: the server has heard, and has none of its grants (ARCHITECTURE.md, "The server lends a sleeper
@@ -147,7 +204,7 @@ pub(crate) fn told() {
         eprintln!("replay: {rule}: {what}");
     }
     for reached in &check.reached {
-        eprintln!("replay-reach {reached}");
+        eprintln!("replay-reach {}", reached.name());
     }
     for (kind, n) in &check.steps {
         eprintln!("replay-steps {kind} {n}");
@@ -202,9 +259,9 @@ impl Check {
                 }
             }
             Fact::Loaded { table } => self.loaded(table),
-            Fact::Walking => drop(self.reached.insert("a lent folder indexed in more than one step")),
+            Fact::Walking => drop(self.reached.insert(Known::IndexedInSteps)),
             Fact::Released { owner, number } => {
-                RELEASES.fetch_add(1, Ordering::Relaxed);
+                self.meets(owner, State::Releasing);
                 self.host.returned.insert((owner, number));
                 self.host.returned_last = true;
             }
@@ -231,9 +288,10 @@ impl Check {
                 }
             }
             Fact::Ran { owner, seq, makes } => {
+                self.meets(owner, State::Ran);
                 self.count("server change carried out".into());
                 if self.host.ran_before.get(&owner).is_some_and(|ran| seq <= *ran) {
-                    self.reached.insert("a change run again by a restarted server");
+                    self.reached.insert(Known::RanAgain);
                 }
                 let ran = self.host.ran.entry(owner).or_default();
                 *ran = (*ran).max(seq);
@@ -263,6 +321,34 @@ impl Check {
                 }
             }
         }
+    }
+
+    /// The machine that is `owner` is in `state`.
+    fn meets(&mut self, owner: u128, state: State) {
+        let met = (0..).zip(&self.machines).filter(|(_, m)| m.owner == Some(owner)).map(|(n, _)| (n, state));
+        self.met.extend(met);
+    }
+
+    /// A change of machine `m` is at `point`.
+    fn point(&mut self, m: usize, point: Point, unique: u64) {
+        let machine = &mut self.machines[m];
+        let stage = match point {
+            Point::Logged => {
+                if let Some(h) = machine.holder.as_ref().filter(|_| unique != 0) {
+                    machine.by.insert(unique, By::Holder(h.base.0 + h.entries.len() as u64));
+                }
+                Some(Stage::Logged)
+            }
+            Point::Shown => Some(Stage::Shown),
+            // Of a change only: every request is replied to.
+            Point::Replying => machine.by.contains_key(&unique).then_some(Stage::Replying),
+            Point::Plain => {
+                machine.by.insert(unique, By::Server);
+                None
+            }
+            Point::Written | Point::Replied | Point::Applied => None,
+        };
+        self.met.extend(stage.map(|s| (m as u8, State::Asked(s))));
     }
 
     fn step(&mut self, table: &Server, event: &Event) {
@@ -296,7 +382,7 @@ impl Check {
                     running: self.host.running.values().cloned().collect(),
                 };
                 if asked.running.iter().any(|(_, moves)| *moves) {
-                    self.reached.insert("a folder moved while a grant was decided");
+                    self.reached.insert(Known::MovedWhileGranting);
                 }
                 self.host.asked.insert(owner, asked);
             }
@@ -327,7 +413,7 @@ impl Check {
         }
         let again = matches!(*reply, Reply::Position { .. } | Reply::Failed { .. });
         if again && self.host.event.as_ref().is_some_and(|(kind, _)| kind == "Change") {
-            self.reached.insert("a change sent again to a server that had run it");
+            self.reached.insert(Known::SentAgain);
         }
         let host = &mut self.host;
         if let Some((kind, owner)) = host.event.take() {
@@ -386,7 +472,7 @@ impl Check {
             self.broke("restart-brings-back-a-return", || format!("owner {:x} grant {}", owner.0, number.0));
         }
         if std::mem::take(&mut self.host.returned_last) {
-            self.reached.insert("a server restarted with a return the last thing it saved");
+            self.reached.insert(Known::RestartedAfterReturn);
         }
         self.host.ran_before = self.host.ran.clone();
         if past {
@@ -398,15 +484,18 @@ impl Check {
         match *fact {
             Lent::Opened { holder, resumed } => self.opened(m, holder, resumed),
             Lent::Event { holder, event } => {
+                self.machines[m].taking = case(event);
                 self.count(format!("holder {}", case(event)));
                 self.same_holder(m, holder);
                 self.heard(m, holder, event);
             }
             Lent::Call { holder } => {
+                self.machines[m].taking = "a call".into();
                 self.count("holder call".into());
                 self.same_holder(m, holder);
             }
             Lent::Lend { holder } => {
+                self.machines[m].lending = true;
                 self.count("holder lend".into());
                 self.same_holder(m, holder);
             }
@@ -415,6 +504,20 @@ impl Check {
                 if let Some(Tell::Release { number }) = tell {
                     machine.release.insert(number.0);
                 }
+                let lending = std::mem::take(&mut machine.lending);
+                if let Some(was) = &machine.holder {
+                    if holder.losses > was.losses
+                        && let Some(history) = &self.history
+                    {
+                        let (from, why) = (was.base.0, machine.taking.clone());
+                        history.tell(Told::Lost { machine: m as u8, from, why, at_us: history.now() });
+                    }
+                    // A lend that changed nothing lent nothing.
+                    if lending && was != holder {
+                        self.met.push((m as u8, State::Lent));
+                    }
+                }
+                self.met.extend(states(holder).map(|s| (m as u8, s)));
                 machine.before = machine.holder.replace(holder.clone());
             }
             Lent::Connected => {
@@ -554,18 +657,34 @@ fn differ(a: &impl std::fmt::Debug, b: &impl std::fmt::Debug) -> (String, String
     (from(&a), from(&b))
 }
 
+/// Take what `tell` finds, and then, with nothing locked, say which states were met.
+fn hear(tell: impl FnOnce(&mut Check)) {
+    let met = {
+        let mut check = check();
+        let Some(check) = check.as_mut() else { return };
+        tell(check);
+        let met = std::mem::take(&mut check.met);
+        for (_, state) in &met {
+            check.count(format!("state {state:?}"));
+        }
+        met
+    };
+    met.into_iter().for_each(|(machine, state)| aim::now(machine, state));
+}
+
 /// What the server's library tells.
 pub(crate) fn server(fact: &Fact<'_>) {
-    if let Some(check) = check().as_mut() {
-        check.server(fact);
-    }
+    hear(|check| check.server(fact));
 }
 
 /// What the client's library of each machine tells.
 fn machine<const M: usize>(fact: &Lent<'_>) {
-    if let Some(check) = check().as_mut() {
-        check.client(M, fact);
-    }
+    hear(|check| check.client(M, fact));
 }
 
-pub(crate) const MACHINES: [glidenfs_client::probe::Lending; 2] = [machine::<0>, machine::<1>];
+fn point<const M: usize>(point: Point, unique: u64) {
+    hear(|check| check.point(M, point, unique));
+}
+
+pub(crate) const MACHINES: [(glidenfs_client::probe::Lending, glidenfs_client::probe::Watch); 2] =
+    [(machine::<0>, point::<0>), (machine::<1>, point::<1>)];

@@ -7,6 +7,8 @@ mod generate;
 mod observed;
 mod reach;
 
+pub use reach::{Known, Situation};
+
 use crate::Story;
 use crate::check::Violation;
 use crate::plan::{LinkState, Plan, Step};
@@ -27,21 +29,118 @@ pub const BLOCKS: u8 = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum What {
     Act { program: u8, act: Act },
-    /// The client's process on `machine` is killed, and another takes the mount up `down_ms` later.
-    KillClient { machine: u8, down_ms: u32 },
+    /// `fault`, of `machine` if it is one machine's, at the step's time.
+    Fault { machine: u8, fault: Fault },
+    /// `fault` when `machine` is next in `state`; not at all if that does not come within `within_ms`.
+    When { machine: u8, state: State, fault: Fault, within_ms: u32 },
+}
+
+/// What goes wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Fault {
+    /// The client's process is killed, and another takes the mount up `down_ms` later.
+    KillClient { down_ms: u32 },
     /// The machine goes down with its programs, and boots again `down_ms` later. Its disk is as it was.
-    Reboot { machine: u8, down_ms: u32 },
+    Reboot { down_ms: u32 },
     KillServer { down_ms: u32 },
-    /// The server is killed as it next answers that a lent folder went back.
-    KillServerAtRelease { down_ms: u32 },
     /// The server is stopped as a planned one is, and the next takes up what
     /// it saved.
     StopServer { down_ms: u32 },
     /// The machine's mount is told it is to sleep, and `ms` later that it woke, as `wake` says.
-    Sleep { machine: u8, ms: u32, wake: Wake },
+    Sleep { ms: u32, wake: Wake },
     /// The machine is copied as it runs, having said nothing first, and goes on as the copy, told so or not. The original never runs again.
-    Snapshot { machine: u8, told: bool },
-    Link { machine: u8, state: LinkState, ms: u32 },
+    Snapshot { told: bool },
+    Link { state: LinkState, ms: u32 },
+}
+
+impl Fault {
+    pub fn trouble(self) -> Trouble {
+        match self {
+            Self::KillClient { .. } => Trouble::Client,
+            Self::Reboot { .. } => Trouble::Reboot,
+            Self::KillServer { .. } => Trouble::Server,
+            Self::StopServer { .. } => Trouble::Planned,
+            Self::Sleep { wake: Wake::Same, .. } => Trouble::Sleep,
+            Self::Sleep { wake: Wake::Copy | Wake::CopyUntold, .. } => Trouble::Copy,
+            Self::Snapshot { .. } => Trouble::Snapshot,
+            Self::Link { state: LinkState::Cut, .. } => Trouble::Cut,
+            Self::Link { state: LinkState::Silent, .. } => Trouble::Silent,
+            Self::Link { state: LinkState::LoseReplies | LinkState::Healthy, .. } => Trouble::LoseReplies,
+        }
+    }
+}
+
+/// The kind of a [`Fault`], without how long and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Trouble {
+    Client,
+    Reboot,
+    Server,
+    Planned,
+    Sleep,
+    Copy,
+    Snapshot,
+    Cut,
+    Silent,
+    LoseReplies,
+}
+
+/// Where a change is on its way from the log to its program (`probe::Point`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Stage {
+    Logged,
+    Shown,
+    Replying,
+}
+
+/// A state of a machine that a fault can be aimed at: a question asked of the holder and the server as the replay keeps them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum State {
+    /// A change is between two points of its way.
+    Asked(Stage),
+    /// Entries written that the server has not applied.
+    Unsent,
+    /// Applied, and not yet durable.
+    Unsaved,
+    /// A create the server has not answered, so its handle has not come.
+    Unnamed,
+    /// A lock only the holder knows.
+    OwnLock,
+    /// A name went to the guest kernel just now.
+    Lent,
+    /// A grant was asked back and is not given back.
+    Recalled,
+    /// The server ran a change of this machine and has not answered.
+    Ran,
+    /// The server is about to answer that a folder of this machine went back.
+    Releasing,
+}
+
+/// What a machine's holder had when a fault began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Facts {
+    /// Entries the server has not applied.
+    pub unsent: u32,
+    /// Entries it has not said are durable.
+    pub unsaved: u32,
+    /// Locks only the holder knows.
+    pub own_locks: u32,
+    pub grants: u32,
+    /// Of those, asked back.
+    pub recalled: u32,
+    /// Requests of the machine's kernel the client has not answered.
+    pub calls_out: u32,
+}
+
+/// Which way a call's change went, where the client says.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum By {
+    /// The holder logged it, at this place of its log.
+    Holder(u64),
+    /// It was asked of the server the plain way.
+    Server,
+    /// The client says nothing of it: a read, a lock, or an answer from what is held.
+    Unsaid,
 }
 
 /// What a machine that slept wakes as. It is copied only once its mount has said it slept.
@@ -143,7 +242,7 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     Asked { program: u8, id: u64, at_us: u64, op: Op },
-    Answered { program: u8, id: u64, at_us: u64, outcome: Outcome },
+    Answered { program: u8, id: u64, at_us: u64, outcome: Outcome, by: By },
     Unanswered { program: u8, id: u64, at_us: u64 },
     Skipped { program: u8, act: String },
     /// `waiting`: how many requests of that machine the client had not answered.
@@ -162,6 +261,10 @@ pub enum Event {
     /// What slept goes on as a copy from now.
     Copied { machine: u8, slept: bool, at_us: u64 },
     Link { machine: u8, state: LinkState, at_us: u64 },
+    /// A fault began; `state`: the one it was aimed at. `facts`: of each machine, just before.
+    Fault { machine: u8, fault: Fault, state: Option<State>, facts: [Facts; MACHINES as usize], at_us: u64 },
+    /// The holder of `machine` lost what it had past `from` of its log, as it took `why`.
+    Lost { machine: u8, from: u64, why: String, at_us: u64 },
     /// The acts are over: what follows looks at everything, from each machine.
     Looking { at_us: u64 },
     Over { at_us: u64 },
@@ -172,7 +275,15 @@ pub struct Mount;
 impl Story for Mount {
     type What = What;
     type Event = Event;
-    const SITUATIONS: &'static [&'static str] = &reach::SITUATIONS;
+    type Situation = Situation;
+    const FAILS_UNREACHED: bool = true;
+
+    fn situations() -> Vec<Situation> {
+        reach::situations()
+    }
+    fn excused(situation: Situation) -> Option<&'static str> {
+        reach::excused(situation)
+    }
 
     fn plan(seed: u64) -> Plan<What> {
         generate::plan(seed)
@@ -180,11 +291,11 @@ impl Story for Mount {
     fn judge(history: &[Event]) -> Result<(), Violation> {
         check::judge(history)
     }
-    fn heard(line: &str) -> Option<&'static str> {
+    fn heard(line: &str) -> Option<Situation> {
         reach::heard(line)
     }
 
-    fn reach(history: &[Event]) -> BTreeSet<&'static str> {
+    fn reach(history: &[Event]) -> BTreeSet<Situation> {
         reach::reach(history)
     }
     fn observed(history: &[Event]) -> String {
