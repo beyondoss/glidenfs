@@ -2,8 +2,9 @@
 //! also have. The model asks its own steps (so none of these is stricter than
 //! the model), and the simulator's stories ask each step the code took.
 use glidenfs_kernels::ownership::{
-    Node,
+    GrantId, Node, OwnerId,
     holder::{Due, link_sends},
+    server::Server,
 };
 
 /// Whether a link may send `due`, or with `None` a GRANT, a RELEASE or a
@@ -41,4 +42,42 @@ pub fn grant_lists(
         return Some("a use of another client's is not among the held");
     }
     (reclaiming && !grace).then_some("no wait for reclaims is said while one lasts")
+}
+
+/// Whether the server may answer STALE for the grant: the table has it no more.
+pub fn stale_is_so(table: &Server, owner: OwnerId, number: GrantId) -> bool {
+    !table
+        .grants
+        .iter()
+        .any(|grant| grant.owner == owner && grant.number == number)
+}
+
+/// Whether a holder may be told its log has run, or is saved, up to `upto`:
+/// the server has `ran`, or has saved, that far.
+pub fn told_is_so(upto: u64, reached: u64) -> bool {
+    upto <= reached
+}
+
+/// Whether a table holds no log as saved past what has run of it.
+pub fn saved_ran(table: &Server, ran: impl Fn(OwnerId) -> u64) -> bool {
+    table
+        .logs
+        .iter()
+        .all(|log| told_is_so(log.durable.0, ran(log.owner)))
+}
+
+/// The first grant of `loaded` that is `gone`: given back and answered, or
+/// not there before the restart.
+pub fn brought_back(
+    loaded: &Server,
+    gone: impl Fn(OwnerId, GrantId) -> bool,
+) -> Option<(OwnerId, GrantId)> {
+    let mut grants = loaded.grants.iter().map(|g| (g.owner, g.number));
+    grants.find(|(owner, number)| gone(*owner, *number))
+}
+
+/// Whether an ADOPT would say nothing: the link sends none, and takes the
+/// grant as adopted.
+pub fn nothing_to_adopt(opens: usize, locks: usize) -> bool {
+    opens == 0 && locks == 0
 }

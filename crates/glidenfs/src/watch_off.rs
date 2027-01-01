@@ -45,6 +45,15 @@ pub(crate) enum Fact<'a> {
         listed: &'a [u64],
         found: &'a [u64],
     },
+    Walking,
+    Released {
+        owner: u128,
+        number: u64,
+    },
+}
+
+pub(crate) const fn walk_slice(whole: usize) -> usize {
+    whole
 }
 
 pub(crate) const fn watched() -> bool {

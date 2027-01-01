@@ -358,7 +358,14 @@ clients, their sessions' CREATE_SESSION replay, stateids and lock ranges of an
 export at rest: nothing running or waiting, no record write, no grace period,
 nothing failed. An open whose file has no name left at the stop is saved
 revoked (one `stat` of each open's pin, no I/O): nobody else can ever open that
-file, so no record changes. `State::resume` loads it: a peer no longer admitted
+file, so no record changes. REMOVE and RENAME give none to a file a client has
+open: before its last name goes it gets a hidden one in the private folder of
+kept files, which it loses at its last CLOSE, or else when a look once a second
+(after a start, once grace is over) finds nobody has it open (`volume/entry.rs`,
+`keep_open`). A client is told no link for the hidden name. So a file
+deleted through the server and still open outlasts a planned stop; the revoked
+kind is one whose name went behind the server's back, or that could not be
+given one. `State::resume` loads it: a peer no longer admitted
 is not loaded, a revoked open and its lock states stay revoked, a courtesy
 client keeps its age, and no stateid `other` is given out again. Sessions and
 slots are not kept: the client gets BADSESSION and sends CREATE_SESSION on the
@@ -2757,12 +2764,13 @@ description) and the mount's root folder. A process started with them
 last one was killed or is being replaced by a newer binary. A layout another
 version made is refused, loudly. Under systemd: `Restart=on-failure`,
 `NotifyAccess=main` and `FileDescriptorStoreMax=` of three for each mount. Any
-init that offers the same two words will do.
+init that offers the same two words will do. The client says
+`READY=1` once it hears commands (`Type=notify`).
 
 **Control socket** ([`control.rs`](crates/client/src/control.rs)):
 `glidenfs-client serve SOCKET` is told its mounts over it, one
 `SOCK_SEQPACKET` message a command and one an answer, as the server's is
-([`unix.rs`](crates/wire/src/unix.rs)). `add` and `remove` are idempotent, each
+([`unix.rs`](crates/wire/src/unix.rs)). `add`, `remove` and `unmount` (every mount) are idempotent, each
 on a thread of its own, so one that waits for its server holds up no other.
 
 **Upgrade.** Under systemd a restart of the service is the upgrade: the new
@@ -2787,8 +2795,42 @@ busy, by a thread whose table of descriptors does not hold the device
 table has its folder closed, the store's copy first, which ends its file system;
 what it holds is then sent and given back.
 
+### A stop
+
+**SIGTERM or SIGINT sends what the logs hold before the process ends.** Every
+mount at once does what an unmount does up to the goodbye
+([`mounts.rs`](crates/client/src/mounts.rs), `Mount::give_all_back`): its log is
+sent and synced, the opens and locks answered here are given to the server, and
+every grant goes back. Then the process exits 0, the mounts still mounted and
+the session still there, for the next process. Without this a client stopped for
+longer than the lease (90 s) kept its folders from everyone else for that long,
+and then lost what it had not sent. Nothing `fsync` had acknowledged was ever
+among that: an `fsync` answers only once the server has the change.
+
+Calls go on being answered while the log is sent, from the server once their
+folder has gone back; what arrives after the exit waits in the kernel for the
+next process. An `O_APPEND` write is the one call that a successor cannot make
+again: once the log is sent no more of them are sent, each waiting for the next
+process, and those out are answered before the exit (up to 10 s).
+
+The stop gives up on a server that takes nothing more for 10 s, and after 60 s
+whatever the server does (`stopped_unfinished`): what is left is in the log and
+the memory file, as at any death. A second signal ends the process at once.
+
+[`deploy/glidenfs-client.service`](deploy/glidenfs-client.service) keeps the
+descriptors over a stop (`FileDescriptorStorePreserve=`, systemd 254, for a
+unit that is enabled: one nothing refers to is dropped from memory with its
+store, as under an older systemd, and the mounts end, their logs sent). At a
+shutdown its `ExecStop=` unmounts the process's own mounts first
+(`glidenfs-client unmount`), so each says its goodbye while the network is
+still there. [`verify/service/client.sh`](verify/service/client.sh) runs the
+unit under a real systemd: restarts under a writing program, a stop, and a
+shutdown's stop (with `systemctl` made to say so; no machine is shut down).
+
 | Failure | What happens |
 |---|---|
+| The process is stopped (SIGTERM) | its logs are sent and grants given back first; the next process takes every mount up |
+| The process is stopped with the server gone | it ends after 10 s without progress; the logs stay for the next process |
 | The process dies, with a store | the next takes every mount up: a program sees a pause, no error |
 | The process dies, with no store | every mount ends (`ENOTCONN`); the next mounts again, and sends what the logs hold. What `fsync` acknowledged is at the server or in the log: not lost |
 | One mount fails or panics | that mount is aborted, its stored descriptors dropped, and said (`mount_ended_total`); the others go on |

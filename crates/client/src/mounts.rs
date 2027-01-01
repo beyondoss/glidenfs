@@ -8,7 +8,7 @@
 use crate::{
     fuse::{self, Device},
     log, mount,
-    mount::{FUSE, Failed, Settings, Snapshots},
+    mount::{FUSE, Failed, Mount, Settings, Snapshots},
     nfs::Route,
     pool::{self, End},
     service::{self, Store},
@@ -30,13 +30,19 @@ use std::{
     },
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, atomic::AtomicBool, mpsc},
+    thread,
+    time::{Duration, Instant},
 };
 
 /// How long a mount taken up again, with no server to be had, answers what is
 /// asked of it with EIO before it tries the server again.
 const RETRY: Duration = Duration::from_secs(10);
+/// The longest a stopping process goes on sending its logs, however well the
+/// server takes them. Shorter than the lease, and than a unit's stop.
+const STOP: Duration = Duration::from_secs(60);
+/// The longest a stop waits for a mount that was unmounted to end.
+const UNMOUNTED: Duration = Duration::from_secs(10);
 /// The most bytes of a path or a name in a mount's description.
 const WORD: usize = 4096;
 /// The most names of a folder.
@@ -182,6 +188,8 @@ struct Live {
     /// The name its descriptors are kept under.
     name: String,
     done: Arc<Done>,
+    /// The mount itself, once it serves.
+    mount: Arc<OnceLock<Arc<Mount>>>,
 }
 
 /// Set once a mount is served no more.
@@ -225,6 +233,7 @@ fn run(
     settings: &Settings,
     mut first: Option<mpsc::Sender<io::Result<()>>>,
     over: &Arc<End>,
+    mount: &Arc<OnceLock<Arc<Mount>>>,
 ) {
     loop {
         let added = first.clone();
@@ -234,7 +243,7 @@ fn run(
                 let _ = added.send(Ok(()));
             }
         };
-        match mount::work(device, settings, serving, over) {
+        match mount::work(device, settings, serving, over, mount) {
             Ok(()) => return,
             Err(Failed::Serving(e)) => return over.raise(Err(e)),
             Err(Failed::Starting(e)) => {
@@ -454,9 +463,11 @@ impl Mounts {
             }
         });
         let (serving, settings) = (Arc::clone(&device), settings);
+        let mount = Arc::new(OnceLock::new());
+        let made = Arc::clone(&mount);
         pool::pool()?.run(move || {
             let ran = catch_unwind(AssertUnwindSafe(|| {
-                run(&serving, &settings, first, &over);
+                run(&serving, &settings, first, &over, &made);
             }));
             if ran.is_err() {
                 over.raise(Err(io::Error::other("it panicked")));
@@ -469,6 +480,7 @@ impl Mounts {
             id,
             name,
             done,
+            mount,
         };
         lock(&self.live).insert(target, live);
         Ok(())
@@ -491,6 +503,28 @@ impl Mounts {
         }
         self.over(live);
         Ok(())
+    }
+
+    /// Take every mount of this process out of the mount table, and no other.
+    /// One still in use goes as its last file is closed. Nothing is waited for:
+    /// each ends as at any unmount, or is given back as the process stops.
+    pub fn unmount(&self) -> io::Result<()> {
+        let mut mounted: Vec<(PathBuf, String)> = lock(&self.live)
+            .iter()
+            .map(|(target, live)| (target.clone(), live.id.clone()))
+            .collect();
+        // Deepest first: one may be inside another.
+        mounted.sort_by_key(|(target, _)| std::cmp::Reverse(target.components().count()));
+        let mut failed = Ok(());
+        for (target, id) in &mounted {
+            if fuse::device_at(target)?.as_ref() == Some(id)
+                && let Err(e) = fuse::detach(target)
+            {
+                log(format_args!("{} stays mounted: {e}", target.display()));
+                failed = Err(e);
+            }
+        }
+        failed
     }
 
     /// Close the folder of a mount that left the mount table, the store's
@@ -516,15 +550,60 @@ impl Mounts {
         lock(&self.live).is_empty()
     }
 
+    /// The process is to end: every mount sends its log and gives its grants
+    /// back, all at once, and stays mounted for the next process. One that was
+    /// unmounted meanwhile is let end, as at any unmount. The `O_APPEND` writes
+    /// already sent are answered first. Then no more calls
+    /// are read, and those being answered are finished.
+    fn stop(&self) -> io::Result<()> {
+        self.look()?;
+        let by = Instant::now() + STOP;
+        let mounts: Vec<Arc<Mount>> = lock(&self.live)
+            .values()
+            .filter_map(|live| live.mount.get().cloned())
+            .collect();
+        thread::scope(|scope| {
+            for mount in &mounts {
+                let one = thread::Builder::new().spawn_scoped(scope, || mount.give_all_back(by));
+                if let Err(e) = one {
+                    log(format_args!("no thread to give a mount back on: {e}"));
+                    mount.give_all_back(by);
+                }
+            }
+        });
+        let by = Instant::now() + UNMOUNTED;
+        while Instant::now() < by {
+            self.look()?;
+            let table = std::fs::read_to_string("/proc/self/mountinfo")?;
+            let ending = |live: &Live| !fuse::listed(&table, &live.id);
+            if !lock(&self.live).values().any(ending) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let by = Instant::now() + UNMOUNTED;
+        let left: usize = mounts.iter().map(|mount| mount.finish_appends(by)).sum();
+        if left > 0 {
+            log(format_args!(
+                "stopped_unfinished: {left} O_APPEND writes are unanswered; their programs get EIO"
+            ));
+        }
+        Ok(())
+    }
+
     /// Serve until every mount is unmounted, or for good if `stay`: the folder
     /// of one that left the mount table is closed, which ends its file system.
+    /// SIGTERM or SIGINT ends it too, with the mounts given back what they
+    /// held and left mounted; a second one ends the process where it is.
     pub fn wait(&self, stay: bool) -> io::Result<()> {
         let table = std::fs::File::open("/proc/self/mountinfo")?;
+        let stopped = stop_asked()?;
         while stay || !self.is_empty() {
             let mut fds = [
                 // The kernel says a mount table changed as an error.
                 PollFd::new(&table, PollFlags::PRI),
                 PollFd::new(&self.ended.0, PollFlags::IN),
+                PollFd::new(&stopped, PollFlags::IN),
             ];
             let look = Timespec {
                 tv_sec: 1,
@@ -533,6 +612,9 @@ impl Mounts {
             match poll(&mut fds, Some(&look)) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
+            }
+            if fds.get(2).is_some_and(|fd| !fd.revents().is_empty()) {
+                return self.stop();
             }
             self.look()?;
         }
@@ -562,6 +644,21 @@ impl Mounts {
         done.into_iter().for_each(|mount| self.over(mount));
         Ok(())
     }
+}
+
+/// Readable once the process is asked to stop. A signal that follows one ends
+/// the process at once: what it holds is in the memory files and the logs, as
+/// at any death.
+fn stop_asked() -> io::Result<UnixStream> {
+    let (told, tell) = UnixStream::pair()?;
+    let asked = Arc::new(AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        // In this order: the first signal only arms the next.
+        signal_hook::flag::register_conditional_shutdown(signal, 0, Arc::clone(&asked))?;
+        signal_hook::flag::register(signal, Arc::clone(&asked))?;
+        signal_hook::low_level::pipe::register(signal, tell.try_clone()?)?;
+    }
+    Ok(told)
 }
 
 /// Each mount holds a dozen descriptors, and the usual soft limit is 1,024:

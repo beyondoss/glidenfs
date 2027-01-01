@@ -33,6 +33,8 @@ pub(super) struct Note {
     pub(super) written: Option<[u8; 8]>,
     /// The call is a write back, or holds some back ([`WriteBack`]).
     pub(super) write_back: Option<WriteBack>,
+    /// An `O_APPEND` write of it was sent: counted in `Mount::appends`.
+    pub(super) appended: bool,
 }
 
 /// Why a call had the kernel forget a file's pages.

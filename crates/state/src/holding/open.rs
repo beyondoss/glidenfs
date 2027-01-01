@@ -58,6 +58,11 @@ impl<T: Types> State<T> {
             .collect()
     }
 
+    /// Whether any client has `file` open.
+    pub fn is_open(&self, file: T::Object) -> bool {
+        self.on_file(file, Kind::Open, None).next().is_some()
+    }
+
     /// Install a finished OPEN. Room was charged when it reserved.
     pub(crate) fn opened(
         &mut self,

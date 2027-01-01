@@ -337,6 +337,17 @@ impl<T: Types> State<T> {
         })
     }
 
+    /// The last name of `object` is gone from the disk, and no plan took it:
+    /// it leaves with its last open.
+    pub fn name_gone(&mut self, now: u64, object: T::Object) -> Outcome<T> {
+        self.step(now, |state, ctx| {
+            if let Some(node) = state.nodes.get_mut(object) {
+                node.detached = true;
+            }
+            state.reap(&mut ctx.out, object);
+        })
+    }
+
     /// The periodic scan: leases, courtesy and grace.
     pub fn tick(&mut self, now: u64) -> Outcome<T> {
         self.step(now, |state, ctx| {
