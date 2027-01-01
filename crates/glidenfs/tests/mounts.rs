@@ -48,8 +48,9 @@ const KILLS: u32 = 20;
 const PER_SERVER: usize = 16;
 const PATIENCE: Duration = Duration::from_secs(60);
 /// [`PATIENCE`], the client's here for a server that cannot be had (120 s in
-/// the product), and the 20 s a connection may be silent, with room.
-const GIVEN_UP: Duration = Duration::from_secs(200);
+/// the product), with the 20 s a connection may be silent on either side of it,
+/// and room.
+const GIVEN_UP: Duration = Duration::from_secs(120);
 
 fn check(what: impl FnOnce() -> String, held: bool) -> io::Result<()> {
     held.then_some(()).ok_or_else(|| io::Error::other(what()))
@@ -391,13 +392,61 @@ with open(sys.argv[1], 'r+b') as f, mmap.mmap(f.fileno(), 0) as m:
     m.flush()
 ";
 
+/// [`DIRTIED`] that does not stop: told once, it dirties a page after another
+/// of a mapping of `argv[1]` and starts each one's writeback. Told again, that
+/// the server is back, its `fsync` says a write back failed, and then a write
+/// succeeds.
+const STEADY: &str = "
+import mmap, os, sys, threading, time
+fd = os.open(sys.argv[1], os.O_RDWR)
+os.fsync(fd)
+m = mmap.mmap(fd, 0)
+pages = len(m) // 4096
+for n in range(pages):
+    m[n * 4096]
+print(flush=True)
+sys.stdin.readline()
+stop = threading.Event()
+def dirty():
+    for n in range(pages):
+        if stop.is_set():
+            break
+        m[n * 4096:(n + 1) * 4096] = b'd' * 4096
+        os.posix_fadvise(fd, n * 4096, 4096, os.POSIX_FADV_DONTNEED)
+        time.sleep(0.05)
+writing = threading.Thread(target=dirty)
+writing.start()
+sys.stdin.readline()
+stop.set()
+writing.join()
+try:
+    os.fsync(fd)
+except OSError:
+    pass
+else:
+    sys.exit('fsync did not say a write back failed')
+for tried in range(90):
+    try:
+        again = os.open(sys.argv[1], os.O_RDWR)
+        os.pwrite(again, b'again', 0)
+        os.fsync(again)
+        os.close(again)
+        break
+    except OSError:
+        time.sleep(1)
+else:
+    sys.exit('no write succeeds once the server is back')
+";
+
 /// A record unlock while a mapped write of its mount cannot be answered waits
 /// for it, in the client, and goes once it is answered.
 ///
-/// With `GNFS_MOUNTS_CROSS` set, also: an unlock of another mount, of another
-/// server, is held on Linux before 6.16 (ARCHITECTURE.md), and goes once the
-/// client has given the frozen server's write up: within [`GIVEN_UP`] for the
-/// one page dirtied here. Over a minute, so not run unless asked for.
+/// With `GNFS_MOUNTS_CROSS` set the program goes on writing ([`STEADY`]), and
+/// an unlock of another mount, of another server, is held on Linux before 6.16
+/// (ARCHITECTURE.md). It goes within [`GIVEN_UP`]: once one write back has run
+/// out of patience the next fail at once. The program hears of it at `fsync`,
+/// and writes again once the server is back. Over a minute, so not run unless
+/// asked for.
 fn held(dir: &Path, stuck: &Server, other: &Server, cross: bool) -> io::Result<()> {
     folders(dir, 2)?;
     let socket = dir.join("control");
@@ -418,9 +467,11 @@ fn held(dir: &Path, stuck: &Server, other: &Server, cross: bool) -> io::Result<(
     };
     let (own, others) = (locked(0)?, locked(1)?);
     let mapped = target(dir, 0).join("mapped");
-    fs::write(&mapped, [0; 4096])?;
+    // Enough that the steady writer never runs out of pages.
+    let (program, pages) = if cross { (STEADY, 8192) } else { (DIRTIED, 1) };
+    fs::write(&mapped, vec![0; pages * 4096])?;
     let mut dirtied = Command::new("python3")
-        .args(["-I", "-c", DIRTIED])
+        .args(["-I", "-c", program])
         .arg(&mapped)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -458,18 +509,22 @@ fn held(dir: &Path, stuck: &Server, other: &Server, cross: bool) -> io::Result<(
     let early = own.try_recv().is_ok();
     let others = cross.then(|| unlock(others).recv_timeout(GIVEN_UP));
     signal(Signal::CONT)?;
+    if cross {
+        told.write_all(b"\n")?;
+    }
     waited?;
     check(|| "unlocked with a write out".into(), !early)?;
     let ended = own.recv_timeout(PATIENCE).map_err(io::Error::other)?;
     let synced = dirtied.wait()?.success();
     match others {
-        // The write was given up, and its own program may be told so.
+        // The write was given up: its own program was told so.
         Some(others) => {
             let (unlocked, took) = others.map_err(|_| {
                 io::Error::other("a healthy mount's unlock still waits for another's write")
             })?;
             unlocked?;
-            println!("MOUNTS a healthy unlock went after {took:?} behind a frozen server's write");
+            check(|| "the steady writer failed".into(), synced)?;
+            println!("MOUNTS a healthy unlock went after {took:?} behind a frozen server's writes");
         }
         None => {
             ended.0?;

@@ -146,7 +146,7 @@ impl Mount {
         while let Some(rest) = data.get(done..).filter(|rest| !rest.is_empty()) {
             done += self
                 .client
-                .write(OpenId(file), offset + done as u64, rest)?;
+                .write_back(OpenId(file), offset + done as u64, rest)?;
         }
         Ok(done)
     }
