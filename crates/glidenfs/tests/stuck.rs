@@ -532,6 +532,9 @@ fn killed_write(test: &str) -> io::Result<()> {
     fs::write(&at_server, b"first")?;
     let mounted = Mounted::new(test, &dir, server.address())?;
     let file = OpenOptions::new().write(true).open(mounted.at.join("w"))?;
+    // The other's open, made now: a lookup of the file waits for a change of
+    // it that is at the server.
+    let other = OpenOptions::new().write(true).open(mounted.at.join("w"))?;
     let _release = Release;
     // On the test's open, which stays: a close would have the server refuse
     // the held WRITE for its stateid, and nothing could come back.
@@ -543,12 +546,10 @@ fn killed_write(test: &str) -> io::Result<()> {
     // Long enough for the client to have sent it again and heard that the
     // server still runs it.
     thread::sleep(STUCK);
-    let at = mounted.at.join("w");
     let newer = thread::spawn(move || -> io::Result<File> {
-        let file = OpenOptions::new().write(true).open(at)?;
-        file.write_all_at(b"newer", 0)?;
-        file.sync_data()?;
-        Ok(file)
+        other.write_all_at(b"newer", 0)?;
+        other.sync_data()?;
+        Ok(other)
     });
     // In the kernel's queue for the file.
     thread::sleep(Duration::from_millis(500));
