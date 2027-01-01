@@ -12,13 +12,30 @@ use std::{
     time::Duration,
 };
 
-/// Mounts of one export. 0 and 2 live the whole run; 1 and 3 are killed and
-/// mounted again. 0 and 1 are lent folders when lending is on.
-pub(crate) const MOUNTS: usize = 4;
+/// Mounts of one export. 0, 2 and 4 live the whole run; [`DIES`] are killed and
+/// mounted again. [`borrows`] says which are lent folders when lending is on.
+pub(crate) const MOUNTS: usize = 6;
+
+/// Mounts below this run the programs that share and lock. Their calls give
+/// grants back all the time, and after such a one a mount asks for nothing for
+/// five seconds: with only these, next to no work is done in a lent folder.
+/// The mounts from this one up have one program each, in a folder of its own,
+/// which only a look from below takes back.
+pub(crate) const BUSY: usize = 4;
+
+/// The mounts that are killed and mounted again.
+pub(crate) const DIES: [usize; 3] = [1, 3, 5];
 
 /// Whether mount `m` borrows folders in a run with lending on.
 pub(crate) const fn borrows(m: usize) -> bool {
-    m < 2
+    m < 2 || m >= BUSY
+}
+
+/// One minute in three the programs below [`BUSY`] do nothing: the server
+/// lends no folder while their renames and links keep it from knowing where
+/// files are, and the programs alone on their mounts then work in lent ones.
+pub(crate) fn resting() -> bool {
+    now_ms() / 1000 % 180 >= 120
 }
 
 pub(crate) fn fail(what: impl Into<String>) -> io::Error {
@@ -348,6 +365,8 @@ pub(crate) struct Program {
     pub(crate) windows: Windows,
     pub(crate) log: Log,
     status: File,
+    /// Its mount is below [`BUSY`]: it rests now and then, see [`resting`].
+    pub(crate) rests: bool,
     counts: BTreeMap<&'static str, u64>,
     counted: u64,
 }
@@ -360,6 +379,7 @@ impl Program {
             windows: run.windows(),
             log: Log::new(run.log(&format!("p{id}.log")), 4 << 20)?,
             status: File::create(run.ctl(&format!("status.{id}")))?,
+            rests: false,
             counts: kinds.iter().map(|k| (*k, 0)).collect(),
             counted: 0,
             run,
@@ -467,6 +487,10 @@ impl Program {
         while left > 0 && self.flag("pause").is_none() && self.flag("idle").is_none() {
             sleep_ms(left.min(200));
             left = left.saturating_sub(200);
+        }
+        while self.rests && resting() && self.flag("pause").is_none() && self.flag("idle").is_none()
+        {
+            sleep_ms(200);
         }
     }
 

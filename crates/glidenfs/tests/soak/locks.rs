@@ -1,7 +1,7 @@
 //! Programs that take `flock` and record locks of the same files from any
 //! mount. A lock held is witnessed by a lock of the machine's own disk, which
 //! two holders cannot both have, and what a holder writes the next one reads.
-use crate::common::{Class, MOUNTS, Program, at, check, close, fail, now_ms, sleep_ms};
+use crate::common::{BUSY, Class, Program, at, check, close, fail, now_ms, sleep_ms};
 use nix::fcntl::{FcntlArg, fcntl};
 use rustix::fs::{FlockOperation, flock};
 use std::{
@@ -206,7 +206,7 @@ impl Locks {
             range,
             exclusive: !self.program.rng.one_in(3),
         };
-        let m = self.program.rng.index(MOUNTS);
+        let m = self.program.rng.index(BUSY);
         let Some(file) = self.open(m, &name)? else {
             return Ok(());
         };
@@ -235,8 +235,8 @@ impl Locks {
             range: 0,
             exclusive: true,
         };
-        let m = self.program.rng.index(MOUNTS);
-        let other = (m + 1) % MOUNTS;
+        let m = self.program.rng.index(BUSY);
+        let other = (m + 1) % BUSY;
         let Some(file) = self.open(m, &name)? else {
             return self.program.held("idle", "idling");
         };

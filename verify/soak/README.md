@@ -1,7 +1,7 @@
 # Soak
 
-The real server on ext4 and four mounts of the real client, each its own
-process, with 14 programs working over them for hours while faults come on a
+The real server on ext4 and six mounts of the real client, each its own
+process, with 16 programs working over them for hours while faults come on a
 seeded schedule. Needs Linux, root (`sudo -n`), FUSE, git, make and python3.
 No AWS.
 
@@ -23,7 +23,10 @@ meet a fault again.
 Options: `--load small|full` (small by default), `--lend on|off`,
 `--faults all|none|client-kill,server-kill,upgrade,cut,slow,idle,full,remount`,
 `--every 4m`, `--checkpoint 10m`, `--calm 15m`, `--deadline 4m`,
-`--estale retry|stop`, `--tolerate stale-append`.
+`--estale retry|stop`.
+
+It does not start while a FUSE write stays out on the machine (a dead mount):
+before Linux 6.16 every lock would wait for it.
 
 Run it on an empty machine: without a cgroup of its own it counts the whole
 machine's CPU and slows the load for it.
@@ -72,27 +75,66 @@ healthy. It works on a copy of the folder.
 - At each checkpoint everything pauses and every mount shows the server's tree.
 - No error a program may not see (`ARCHITECTURE.md`, "What a program may see of
   a death"), no call over the deadline, no server or client that ends itself.
-- No steady growth of memory, descriptors, threads, disk or server tables. It
-  is judged only at checkpoints, with everything closed, per process, after two
-  samples of warm-up and at least nine more: every sample of the last third
-  above every one of the first by more than a slack, the middle half way. The
-  server keeps a descriptor per name, so its descriptors are judged beyond the
-  most names the tree has had.
+- No steady growth of anonymous memory (`RssAnon`), descriptors, threads or
+  disk. See "Growth".
 
 It stops at the first fault and keeps the run folder: the volume image, logs,
 `stacks.txt` (kernel stacks of server, clients and programs) and
 `failure.txt`. A finished run must have met every kind of operation and fault.
+
+## Lending
+
+With `--lend on` mounts 0, 1, 4 and 5 borrow folders. Mounts 0 to 3 run the
+programs that share and lock; their calls give grants back all the time, so
+little is done in lent folders there, and one minute in three their programs
+rest. Mounts 4 and 5 each have one program alone: a `git` and `make` tree, and
+a `files` program that stays in one folder at a time. Another mount reads their
+work now and then, and every checkpoint compares it. Mounts 1, 3 and 5 are killed and mounted
+again.
+
+A lending run that ran its time fails as never happened under 10 grants or 300
+changes answered from a lent folder for each hour, or with none of them on
+mount 4 or 5. Under 15 minutes it fails only with no grant or no change at all:
+what one mount is lent in so short a run is chance. At `--load small`, seed 103,
+16 minutes: 28 grants, 1213 such changes.
+
+The summary and `status` count grants taken and given back (for a call of the
+mount's own, for another mount, for room, or lost at the server), changes
+answered from a lent folder, and the faults during which a mount had logged a
+change and the server had not yet answered a later one (seen ten times a
+second, so a moment shorter than that is missed). Such a moment is rare:
+5 of 28 `cut` and `slow` faults and none of 22 client kills met one, so dying
+with unsent changes is barely covered.
+
+## Growth
+
+Judged only at checkpoints, with everything closed, per process, after two
+samples of warm-up and at least nine more: every sample of the last third above
+every one of the first by more than a slack, and the middle half way. The slack
+is 8 MiB for the server, 16 MiB for a client, 12 descriptors or threads. The
+server keeps a descriptor per name, so its descriptors are judged beyond the
+most names the tree has had.
+
+A process is judged over one life only. Mounts 0, 2 and 4 live the whole run.
+In cycles 1 to 4 of every 8 the server is neither killed nor upgraded, so it
+lives about three hours, in turn after a kill and after an upgrade.
+
+Smallest steady leak a 24 h `small` run catches, computed from the slack and
+the number of checkpoints, not run for 24 h: about 2 KiB/s in the server and
+1 KiB/s in a client that lives the whole run. A slower one passes. Planted
+leaks of 64 KiB/s in the server and 128 KiB/s in a client failed the run at its
+eleventh checkpoint.
+
+Not judged: growth across lives (a little leaked by each process before it is
+killed). The sizes of the server's tables are not sampled: its counters only
+count up. The kernel's unreclaimable slab and FUSE inodes are written to
+`samples.log` and not judged: they are the whole machine's.
 
 ## Known faults it works around
 
 - `ESTALE`: Linux says it for a folder another mount moved while this mount
   renames between folders. A look from another mount is made again and counted.
   `--estale stop` turns that off. `repro.py ... estale` shows it.
-- Stale read after an append (the client, open as of writing this): a mount
-  that is reading a log while it grows can read zeros or a short file where
-  another mount's closed append is. `repro.py ... appended` shows it. The soak
-  stops on it. `--tolerate stale-append` counts it instead, when the server has
-  the record; drop the option once the client is fixed.
 
 `repro.py ... full` appends to a volume with a few blocks free and compares the
 file's growth with the count the program was told.
@@ -100,7 +142,7 @@ file's growth with the count the program was told.
 Each check has been seen to fail on a planted fault: a flipped byte written by
 the server, a write it dropped and acknowledged, a lock answered and not taken,
 a write it never answered, a descriptor leaked in the server and one in the
-client.
+client, memory leaked in each.
 
 ## What it cannot find
 
@@ -109,4 +151,4 @@ client.
 - A newer program over an older mount or server: an upgrade is to the same one.
 - Lending on a machine with VMClock: the released client on AWS borrows nothing
   there; this one is told to borrow.
-- Growth slower than the slack over the life of one process.
+- Growth slower than above, or only across lives.

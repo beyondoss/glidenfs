@@ -75,6 +75,24 @@ pub(crate) fn command(program: &str, args: &[&str], paths: &[&Path]) -> io::Resu
 pub(crate) struct Said {
     pub(crate) counters: Arc<Mutex<BTreeMap<String, u64>>>,
     pub(crate) alarms: Arc<Mutex<Vec<String>>>,
+    /// Grants the clients said they took and gave back, by why.
+    pub(crate) lent: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+/// What a line of a client says of its grants, if it does.
+fn grant_said(line: &str) -> Option<&'static str> {
+    if line.contains("giveback_total{cause=own_outside_call}") {
+        Some("given back for a call of our own")
+    } else if line.contains("giveback_total{cause=server_recall}") {
+        Some("given back for another mount")
+    } else if line.contains("giveback_total{cause=") {
+        Some("given back for room")
+    } else if line.contains("the server no longer has it") {
+        Some("lost at the server: a restart or the lease")
+    } else {
+        let (_, number) = line.split_once("lent: grant ")?;
+        number.parse::<u64>().ok().map(|_| "taken")
+    }
 }
 
 /// Words that are never right in a run: a panic, or a mount that ended.
@@ -107,6 +125,12 @@ impl Said {
                 let mut all = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
                 all.insert(format!("{who} {counter}_total"), n);
             }
+        }
+        if who.starts_with("client")
+            && let Some(what) = grant_said(line)
+        {
+            let mut all = self.lent.lock().unwrap_or_else(PoisonError::into_inner);
+            *all.entry(format!("lent {what}")).or_default() += 1;
         }
         if NEVER.iter().any(|word| line.contains(word)) {
             let mut all = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
@@ -399,7 +423,9 @@ impl Client {
         lends: bool,
         said: &Said,
     ) -> io::Result<Self> {
-        const NAMES: [&str; MOUNTS] = ["client0", "client1", "client2", "client3"];
+        const NAMES: [&str; MOUNTS] = [
+            "client0", "client1", "client2", "client3", "client4", "client5",
+        ];
         let name = NAMES.get(m).ok_or_else(|| fail("no such mount"))?;
         let to = File::from(OwnedFd::from(said.pipe(run, name)?));
         fs::create_dir_all(run.mount(m))?;
@@ -511,6 +537,10 @@ impl Client {
 }
 
 static APPLIED: AtomicU64 = AtomicU64::new(0);
+/// Changes logged in a lent folder, and whether one was logged since the
+/// server last answered for the log.
+static LOGGED: AtomicU64 = AtomicU64::new(0);
+static UNSENT: AtomicBool = AtomicBool::new(false);
 
 /// The role of a mount's process.
 pub(crate) fn client() -> io::Result<()> {
@@ -521,10 +551,16 @@ pub(crate) fn client() -> io::Result<()> {
     let m: usize = variable(MOUNT)?.parse().map_err(io::Error::other)?;
     let server: SocketAddr = variable(SERVER)?.parse().map_err(io::Error::other)?;
     let lends = variable(LENDS)? == "1";
-    probe::watch(|point, _| {
-        if point == probe::Point::Applied {
+    probe::watch(|point, _| match point {
+        probe::Point::Applied => {
             APPLIED.fetch_add(1, Ordering::Relaxed);
+            UNSENT.store(false, Ordering::Relaxed);
         }
+        probe::Point::Logged => {
+            LOGGED.fetch_add(1, Ordering::Relaxed);
+            UNSENT.store(true, Ordering::Relaxed);
+        }
+        _ => {}
     });
     let mounts = mounts::Mounts::new(Store::from_env())?;
     mounts.adopt()?;
@@ -553,13 +589,25 @@ pub(crate) fn client() -> io::Result<()> {
         std::process::id().to_string().as_bytes(),
     )?;
     let count = run.ctl(&format!("applied.{m}.{}", std::process::id()));
+    let lent = run.ctl(&format!("lent.{m}.{}", std::process::id()));
     thread::spawn(move || {
+        let mut said = (String::new(), String::new());
         loop {
             let applied = APPLIED.load(Ordering::Relaxed).to_string();
-            if put(&count, applied.as_bytes()).is_err() {
-                return;
+            let logged = format!(
+                "{} {}",
+                LOGGED.load(Ordering::Relaxed),
+                u8::from(UNSENT.load(Ordering::Relaxed))
+            );
+            for (file, now, was) in [(&count, applied, &mut said.0), (&lent, logged, &mut said.1)] {
+                if *was != now {
+                    if put(file, now.as_bytes()).is_err() {
+                        return;
+                    }
+                    *was = now;
+                }
             }
-            sleep_ms(500);
+            sleep_ms(100);
         }
     });
     mounts.wait(false)

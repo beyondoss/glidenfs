@@ -2,7 +2,7 @@
 //! call must answer, through any mount and on the server's disk, is known.
 use crate::{
     common::{
-        Class, MOUNTS, Program, Stamp, at, check, close, fail, now_ms, pattern, same, sleep_ms,
+        BUSY, Class, Program, Stamp, at, check, close, fail, now_ms, pattern, same, sleep_ms,
     },
     helper::Helper,
     pace::Load,
@@ -252,7 +252,7 @@ impl Files {
 
     /// The mount of another program's machine.
     fn other(&mut self) -> usize {
-        (self.home + 1 + self.program.rng.index(MOUNTS - 1)) % MOUNTS
+        (self.home + 1 + self.program.rng.index(BUSY - 1)) % BUSY
     }
 
     /// After a call a fault let fail: `names` are all as before it or all as
@@ -1079,8 +1079,21 @@ pub(crate) fn run(program: Program, home: usize, load: Load) -> io::Result<()> {
             phase = files.program.rng.below(6);
             until = now_ms() + 5_000 + files.program.rng.below(25_000);
         }
-        let cross = phase != 5 && files.program.rng.one_in(4);
+        // Alone on a lent mount: everything it does stays in one folder at a
+        // time, and another mount seldom looks, so that the folder stays lent
+        // and is worked in.
+        let alone = home >= BUSY;
+        let cross = phase != 5 && files.program.rng.one_in(if alone { 40 } else { 4 });
         let choice = files.program.rng.below(20);
+        if alone {
+            match choice {
+                0 => files.readdir()?,
+                1..=5 => files.data(cross)?,
+                _ => files.many(cross)?,
+            }
+            files.program.pace(1);
+            continue;
+        }
         match (phase, choice) {
             (_, 0) => files.readdir()?,
             (_, 1) => files.unlinked()?,
