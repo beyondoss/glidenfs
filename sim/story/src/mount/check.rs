@@ -88,6 +88,12 @@ impl Call {
             let lets_go = matches!(self.op, Op::Close { .. } | Op::Flush { .. });
             return with(&|d| !lets_go || d.done(self.machine, self.program, self.id, self.op)).into_iter().collect();
         }
+        // The same section, of an open a copy had not used yet: "A file that is gone or may no longer be opened is lost then. This is what
+        // Linux does after an expired lease." Only another machine's removal: the copy's own mount opens it again first.
+        if (failed || outcome == Outcome::Errno(ESTALE)) && self.op.open().is_some_and(|open| disk.taken(self.program, open)) {
+            let lets_go = matches!(self.op, Op::Close { .. } | Op::Flush { .. });
+            return with(&|d| !lets_go || d.done(self.machine, self.program, self.id, self.op)).into_iter().collect();
+        }
         if let (Op::List { folder }, Outcome::Names(seen)) = (self.op, outcome) {
             return with(&|d| (d.list(folder) ^ seen) & !self.unsure == 0).into_iter().collect();
         }

@@ -2603,8 +2603,7 @@ recovers at once; none waits for another.
 * META lists a lent folder in pages, a folder before what is in it.
 * RELEASE answers the lent folder's change attribute. A folder no longer where
   it was lent has none told and is logged; the grant is given back all the same.
-  RELEASE is never answered STALE for a folder: the holder takes that for a
-  grant already gone, and the server would keep it until the holder is ended.
+  RELEASE of a grant already gone is answered as done, and never STALE.
 * A file removed while open keeps a hidden name. ADOPT makes it an ordinary
   open; the name goes once its owner holds no grant and nobody has the file
   open (looked at once a second after a grant ends, and after a restart;
@@ -3284,7 +3283,8 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   ([`reopen`](crates/kernels/src/reopen.rs), Verus). An open with a locked range
   is marked lost and counted: another may have been given the range. An open
   with none is opened again by its filehandle (CLAIM_FH, a new open, which
-  claims nothing) before its next use, not while the session is made, since the
+  claims nothing) before its next use, and before this mount removes or renames
+  over any name, not while the session is made, since the
   server may first ask back a folder lent to this mount
   (`Counts::reopened`). A file that is gone or may no longer be opened is
   lost then. This is what Linux does after an expired lease. An open the

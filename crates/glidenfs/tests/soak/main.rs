@@ -354,6 +354,8 @@ struct Harness {
     faults: BTreeMap<&'static str, u64>,
     /// Faults during which a mount had changes of a lent folder unsent.
     unsent: BTreeMap<&'static str, u64>,
+    /// Kills made while a SQLite writer had a hot journal.
+    mid_commit: BTreeMap<&'static str, u64>,
     /// Whether to look for that now, and whether it was seen.
     watching: bool,
     struck: bool,
@@ -445,6 +447,7 @@ impl Harness {
             ledger: check::Ledger::default(),
             faults: o.faults.iter().map(|f| (*f, 0)).collect(),
             unsent: BTreeMap::new(),
+            mid_commit: BTreeMap::new(),
             watching: false,
             struck: false,
             checkpoints: 0,
@@ -525,6 +528,10 @@ impl Harness {
             all.add(name, n);
         }
         all.add("lent changes answered from a lent folder", self.logged()?);
+        for kind in ["client-kill", "server-kill"] {
+            let n = self.mid_commit.get(kind).copied().unwrap_or(0);
+            all.add(format!("mid-commit {kind}"), n);
+        }
         if self.o.lends {
             for kind in self.faults.keys() {
                 let n = self.unsent.get(kind).copied().unwrap_or(0);
@@ -1043,6 +1050,10 @@ impl Harness {
                 let windows = self.run.windows();
                 windows.open(Trouble::ClientDeath(m))?;
                 let struck = self.strike(m, rng)?;
+                // Mid-commit, if its mount has a writer and it can commit.
+                if struck.is_none() {
+                    self.meet_commit(kind, Some(m))?;
+                }
                 self.struck = self.unsent(Some(m));
                 if let Some(client) = self.clients.get(m) {
                     client.kill()?;
@@ -1064,6 +1075,7 @@ impl Harness {
                 let windows = self.run.windows();
                 windows.open(Trouble::ServerDeath)?;
                 let struck = self.strike(m, rng)?;
+                self.meet_commit(kind, None)?;
                 self.struck = self.unsent(Some(m));
                 self.changing_server = true;
                 self.server.kill()?;
@@ -1127,6 +1139,34 @@ impl Harness {
                 self.checkpoint()?;
             }
             _ => return Err(fail(format!("no such fault: {kind}"))),
+        }
+        Ok(())
+    }
+
+    /// Wait a while for a SQLite writer, of `mount` or any, to have the write
+    /// lock and a hot journal, for the kill that follows to meet.
+    fn meet_commit(&mut self, kind: &'static str, mount: Option<usize>) -> io::Result<()> {
+        let writers: Vec<usize> = PROGRAMS
+            .iter()
+            .enumerate()
+            .filter(|(_, (of, _, m))| *of == "sqlite" && mount.is_none_or(|one| one == *m))
+            .map(|(id, _)| id)
+            .collect();
+        if writers.is_empty() {
+            return Ok(());
+        }
+        let db = self.run.served().join("shared/db/s.db");
+        let until = now_ms() + 20_000;
+        while now_ms() < until {
+            let holds = writers
+                .iter()
+                .any(|id| self.run.ctl(&format!("holds.{id}")).exists());
+            if holds && outside::hot_journal(&db) {
+                *self.mid_commit.entry(kind).or_default() += 1;
+                return Ok(());
+            }
+            self.tick()?;
+            sleep_ms(2);
         }
         Ok(())
     }
@@ -1507,6 +1547,11 @@ impl Harness {
         }
         said += "\n";
         let never = self.never(&all);
+        said += &format!(
+            "kills that met a SQLite writer mid-commit with a hot journal: client-kill {}, server-kill {}\n",
+            all.get("mid-commit client-kill"),
+            all.get("mid-commit server-kill")
+        );
         let counters = self
             .said
             .counters

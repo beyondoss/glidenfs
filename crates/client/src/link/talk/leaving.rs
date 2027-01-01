@@ -10,7 +10,7 @@
 //! that carries the id living on, and everyone who wants those folders would
 //! wait for good. The holder is already the next owner's, so nothing heard here
 //! is for it.
-use super::{Answer, Asked, Greeting, Purpose, Talk, answer, coded, stale_release, wire};
+use super::{Answer, Asked, Greeting, Purpose, Talk, answer, coded, wire};
 use crate::{
     link::{Ended, Host},
     owner::Owner,
@@ -19,7 +19,7 @@ use glidenfs_kernels::ownership::{GrantId, Millis, holder::Event};
 use glidenfs_wire::{
     codec::Xdr as _,
     owner::{Granted, Hello, Released},
-    status::{ACCESS, BAD_SESSION, DEAD_SESSION, STALE},
+    status::{ACCESS, BAD_SESSION, DEAD_SESSION},
     xdr::Input,
 };
 use std::io;
@@ -133,13 +133,8 @@ impl Talk {
             Asked::Release { number } => {
                 self.on.released_out.remove(&number);
                 match answer::<Released>(results)? {
-                    // A failed owner keeps nothing, and a stale grant is gone.
-                    answered @ (Answer::Done(_)
-                    | Answer::Failed { .. }
-                    | Answer::Refused(STALE)) => {
-                        if matches!(answered, Answer::Refused(_)) {
-                            stale_release(number);
-                        }
+                    // A failed owner keeps nothing.
+                    Answer::Done(_) | Answer::Failed { .. } => {
                         self.releasing.remove(&number);
                     }
                     Answer::Refused(status) => self.refused("RELEASE", status, now),

@@ -41,9 +41,10 @@ enum Fault {
     Planned,
     Sleep,
     Copy,
+    Snapshot,
 }
 
-const TROUBLES: [Fault; 10] = [Fault::AtRelease, Fault::Planned, Fault::Sleep, Fault::Copy, Fault::Reboot, Fault::Client, Fault::Server, Fault::Cut, Fault::Silent, Fault::LoseReplies];
+const TROUBLES: [Fault; 11] = [Fault::AtRelease, Fault::Planned, Fault::Sleep, Fault::Copy, Fault::Snapshot, Fault::Reboot, Fault::Client, Fault::Server, Fault::Cut, Fault::Silent, Fault::LoseReplies];
 
 /// What a program probably has at a descriptor.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -66,6 +67,9 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
         1 | 2 => vec![profile.pick(&TROUBLES)],
         _ => (0..2).map(|_| profile.pick(&TROUBLES)).collect(),
     };
+    // A copy of a running machine loses what it had not sent, which no check here can tell (the product counts it a loss:
+    // `holder/grants.rs`, `refused`). So its story has no other trouble, and the copy is taken when all has long been sent.
+    let troubles = if troubles.contains(&Fault::Snapshot) { vec![Fault::Snapshot] } else { troubles };
     // Each machine in a folder of its own, which it may be lent; or all in one.
     let apart = profile.one_in(2);
     let programs = 1 + profile.below(u32::from(PROGRAMS)) as u8;
@@ -139,6 +143,7 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
                 steps.push(Step { at_ms: start, what: What::Act { program, act } });
             }
         }
+        let mut after = at_ms;
         if let Some(&fault) = (!troubles.is_empty() && !faults.one_in(4)).then(|| faults.pick(&[0, 1])).and_then(|n: usize| troubles.get(n)) {
             let at_ms = at_ms + faults.below(10);
             let machine = faults.below(u32::from(MACHINES)) as u8;
@@ -156,6 +161,16 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
                 Fault::Cut => What::Link { machine, state: LinkState::Cut, ms },
                 Fault::Silent => What::Link { machine, state: LinkState::Silent, ms },
                 Fault::LoseReplies => What::Link { machine, state: LinkState::LoseReplies, ms },
+                Fault::Snapshot => What::Snapshot { machine, told: faults.one_in(2) },
+            };
+            let at_ms = match fault {
+                Fault::Snapshot => {
+                    let quiet = at_ms + 3_000;
+                    // What follows starts after it.
+                    after = quiet;
+                    quiet
+                }
+                _ => at_ms,
             };
             steps.push(Step { at_ms, what });
             if fault == Fault::Reboot {
@@ -166,6 +181,7 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
                 steps.push(Step { at_ms: at_ms + 1_001 + faults.below(10), what });
             }
         }
+        at_ms = after;
     }
     let mut moved = Rng::of(seed, MOVED);
     if moved.one_in(4) {

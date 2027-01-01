@@ -30,7 +30,6 @@ pub const SITUATIONS: [&str; 36] = [
     "a folder was lent",
     "a lent folder was asked back",
     "a lent folder went back for the machine's own call",
-    "a lent folder was gone from the server when it went back",
     "a folder moved while a grant was decided",
     "a lent folder indexed in more than one step",
     "a change sent again to a server that had run it",
@@ -40,6 +39,7 @@ pub const SITUATIONS: [&str; 36] = [
     "the server stopped as planned",
     "a machine slept",
     "a machine went on as a copy",
+    "a machine was copied as it ran",
 ];
 
 /// What the client says of lent folders. No program can tell: a folder answers the same lent or not.
@@ -59,7 +59,6 @@ pub fn heard(line: &str) -> Option<&'static str> {
     match rest {
         "" => Some("a folder was lent"),
         " is asked back" => Some("a lent folder was asked back"),
-        _ if rest.starts_with(" given back:") => Some("a lent folder was gone from the server when it went back"),
         _ => None,
     }
 }
@@ -78,7 +77,8 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
             Event::Looking { .. } => break,
             Event::ServerStopped { .. } => drop(found.insert("the server stopped as planned")),
             Event::Slept { .. } => drop(found.insert("a machine slept")),
-            Event::Copied { .. } => drop(found.insert("a machine went on as a copy")),
+            Event::Copied { slept: true, .. } => drop(found.insert("a machine went on as a copy")),
+            Event::Copied { slept: false, .. } => drop(found.insert("a machine was copied as it ran")),
             Event::Asked { program, op, id, .. } => {
                 for (other, (theirs, _)) in &out {
                     if other % MACHINES != program % MACHINES {

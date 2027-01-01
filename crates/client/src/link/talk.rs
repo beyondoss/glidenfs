@@ -1152,11 +1152,8 @@ impl Talk {
             Asked::Release { number } => {
                 self.on.released_out.remove(&number);
                 match answer::<Released>(results)? {
-                    // Stale: the server no longer has it, which is the same.
-                    answered @ (Answer::Done(_) | Answer::Refused(STALE)) => {
-                        if matches!(answered, Answer::Refused(_)) {
-                            stale_release(number);
-                        }
+                    // Also of a grant already gone.
+                    Answer::Done(_) => {
                         self.releasing.remove(&number);
                         self.given.remove(&number);
                         Ok(())
@@ -1446,13 +1443,4 @@ impl Talk {
         log(format_args!("lent: grant {}", number.0));
         Ok(())
     }
-}
-
-/// A RELEASE answered STALE is taken for a grant already gone, and forgotten:
-/// said, for one the server in fact kept is waited for until its owner ends.
-fn stale_release(number: GrantId) {
-    log(format_args!(
-        "lent: grant {} given back: the server no longer has it",
-        number.0
-    ));
 }
