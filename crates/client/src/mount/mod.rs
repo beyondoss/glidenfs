@@ -365,14 +365,14 @@ impl Mount {
     }
 
     /// Count what a program is told, and how long that took.
-    fn record(&self, request: &Request, reply: &Reply, at: At) {
+    fn record(&self, header: Header, began: Instant, reply: &Reply, at: At) {
         let stats = &self.client.stats;
-        let op = Op(request.header().opcode);
+        let op = Op(header.opcode);
         if matches!(reply, Reply::Nothing) {
             return;
         }
         if let Some(took) = stats.calls.of(op).and_then(|calls| calls.of(at)) {
-            took.observe(request.began().elapsed());
+            took.observe(began.elapsed());
         }
         let (error, from) = match reply {
             Reply::Fail(error) => (*error, Side::Client),
@@ -494,17 +494,19 @@ impl Mount {
             Step::Done(reply) => {
                 let (once, at) = (asked.once, asked.at);
                 probe::at(Point::Replying, unique);
-                self.record(&request, &reply, at);
-                match reply {
+                let began = request.began();
+                match &reply {
                     Reply::Data(data) => {
                         // The slots are held until the program has its answer.
-                        drop(call_and_keep(request, |r| r.reply(&data), once));
+                        drop(call_and_keep(request, |r| r.reply(data), once));
                     }
                     Reply::Fail(error) | Reply::Said(error) => {
-                        drop(call_and_keep(request, |r| r.fail(error), once));
+                        drop(call_and_keep(request, |r| r.fail(*error), once));
                     }
                     Reply::Nothing => request.done(),
                 }
+                // Only now: the program is not kept waiting for the counting.
+                self.record(header, began, &reply, at);
                 probe::at(Point::Replied, unique);
                 self.answered(header);
                 self.clear_if_done();
