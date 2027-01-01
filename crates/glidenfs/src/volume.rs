@@ -202,6 +202,8 @@ pub(crate) struct Volume {
     /// The files kept for plain opens (`volume/entry.rs`), and how many.
     plain_kept: OnceLock<Mutex<HashMap<ObjectId, u64>>>,
     plain_count: AtomicUsize,
+    /// Held while one of their names is made or removed.
+    plain_names: Mutex<()>,
     /// Objects refused because their owners are not the export's.
     outside: crate::report::Counter,
     /// 8-byte handles refused: a file gone, or a guess.
@@ -393,6 +395,7 @@ impl Volume {
             epoch,
             plain_kept: OnceLock::new(),
             plain_count: AtomicUsize::new(0),
+            plain_names: Mutex::default(),
             outside: crate::report::Counter::new(),
             bare_stale: crate::report::Counter::new(),
             errors: errors::Unexpected::default(),

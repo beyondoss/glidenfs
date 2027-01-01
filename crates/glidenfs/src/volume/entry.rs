@@ -617,18 +617,29 @@ impl Volume {
             return Ok(false);
         }
         let hidden = self.kept_folder()?;
-        let mut kept = self.plain_kept();
+        let _one = self.one_plain_name();
         match disk::entry::link(&server, &pin, &hidden, &kept_name(PLAIN, metadata.ino())) {
             // A change refused after this left it.
-            Ok(()) | Err(EXIST) => kept.insert(object, metadata.ino()),
+            Ok(()) | Err(EXIST) => {}
             Err(e) => return Err(e),
-        };
+        }
+        let mut kept = self.plain_kept();
+        kept.insert(object, metadata.ino());
         self.plain_count.store(kept.len(), Ordering::Release);
         Ok(true)
     }
 
+    /// Held while a file's hidden name is made or removed. Not the lock of
+    /// [`Self::plain_kept`], which every GETATTR may take: removing the last
+    /// name of a large file is slow.
+    fn one_plain_name(&self) -> MutexGuard<'_, ()> {
+        self.plain_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The files [`Self::keep_open`] keeps, by object: those an earlier
-    /// instance left are read when first asked for.
+    /// instance left are read when first asked for. Locked for no I/O after.
     fn plain_kept(&self) -> MutexGuard<'_, HashMap<ObjectId, u64>> {
         self.plain_kept
             .get_or_init(|| {
@@ -663,11 +674,11 @@ impl Volume {
             return;
         }
         let forgotten = (|| {
+            let _one = self.one_plain_name();
             if core.is_open(object)? {
                 return Ok(());
             }
-            let mut kept = self.plain_kept();
-            let Some(inode) = kept.get(&object).copied() else {
+            let Some(inode) = self.plain_kept().get(&object).copied() else {
                 return Ok(());
             };
             let name = kept_name(PLAIN, inode);
@@ -679,6 +690,7 @@ impl Volume {
                 Err(e) => return Err(e.into()),
             };
             self.forget_kept(&name)?;
+            let mut kept = self.plain_kept();
             kept.remove(&object);
             self.plain_count.store(kept.len(), Ordering::Release);
             drop(kept);
