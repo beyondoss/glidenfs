@@ -189,5 +189,8 @@ too.
 - The guest kernel knows the moved file from the start, opened or not.
 - `mut_ownership_sleep_outlives_boot` and `own_welcome_compares_nothing` are
   caught by a witness alone: no broken promise yet.
-- Four client fault patches no longer apply.
+- `own_refused_slot_counted` is not caught: the lent phase `answerable` passes
+  with it. A slot that counted a refused request is answered MISORDERED and
+  stepped back (`nfs::decide`), so the fault now costs a round trip and hangs
+  nothing.
 - The 124 faults above.
