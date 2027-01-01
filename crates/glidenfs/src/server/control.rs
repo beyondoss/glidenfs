@@ -166,6 +166,15 @@ impl Control {
         self.clients.retain(|_, client| kept(client.owe(said)));
     }
 
+    /// Say `said` to `client` alone.
+    pub(super) fn tell(&mut self, client: ClientId, said: &Said) {
+        if let Some(held) = self.clients.get_mut(&client)
+            && !kept(held.owe(said))
+        {
+            self.clients.remove(&client);
+        }
+    }
+
     /// Hand each client what it now has room for.
     pub(super) fn flush(&mut self) {
         self.clients.retain(|_, client| kept(client.flush()));

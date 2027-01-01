@@ -154,6 +154,7 @@ impl Volume {
                     volume: Arc::clone(self),
                     kind,
                     id,
+                    at: now,
                 };
                 (verdict, Some(ticket))
             }
@@ -291,6 +292,7 @@ pub(super) struct Ticket {
     volume: Arc<Volume>,
     kind: Kind,
     id: u64,
+    at: Instant,
 }
 
 thread_local! {
@@ -299,6 +301,11 @@ thread_local! {
 }
 
 impl Ticket {
+    /// When the slot was taken.
+    pub(super) fn began(&self) -> Instant {
+        self.at
+    }
+
     /// This thread runs the ticket's request until the guard drops.
     pub(super) fn enter(&self) -> Entered {
         let mine = (self.kind == Kind::Request).then(|| (Arc::clone(&self.volume), self.id));

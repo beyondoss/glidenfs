@@ -231,13 +231,36 @@ impl Volumes {
         }
     }
 
-    /// One command of a client, with the descriptors sent with it.
-    pub(super) fn command(&mut self, line: Line, fds: Vec<OwnedFd>) {
+    /// One command of a client, with the descriptors sent with it; what is
+    /// returned is for that client alone.
+    pub(super) fn command(&mut self, line: Line, fds: Vec<OwnedFd>) -> Option<Said> {
         match line {
             Line::Stop(name) => self.stop(name),
             Line::Listen(name) => self.listen(name, fds),
             Line::Add(add) => self.add(*add, fds),
+            Line::Metrics => return Some(Said::Metrics(self.metrics(fds))),
         }
+        None
+    }
+
+    /// Write the metrics into the one file sent.
+    fn metrics(&self, fds: Vec<OwnedFd>) -> bool {
+        let named: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(&(address, port), entry)| {
+                let label = format!("volume=\"{address}:{port}\"");
+                (label, &entry.account.stats)
+            })
+            .collect();
+        let named: Vec<_> = named.iter().map(|(l, s)| (l.as_str(), *s)).collect();
+        let text = crate::metrics::text(&named);
+        let Ok([page]) = <[OwnedFd; 1]>::try_from(fds) else {
+            return false;
+        };
+        crate::handover::put(page, text.as_str())
+            .map_err(|e| report(format_args!("metrics not written: {e}")))
+            .is_ok()
     }
 
     fn stop(&mut self, name: Name) {

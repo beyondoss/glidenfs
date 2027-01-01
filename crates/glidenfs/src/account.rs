@@ -133,6 +133,8 @@ impl Holding {
 
 /// One volume's holdings, from `ADD` to its end, over all its instances.
 pub(crate) struct Account {
+    /// What an operator graphs of the volume.
+    pub(crate) stats: crate::metrics::Stats,
     machine: Arc<Machine>,
     /// Its listener, mounts and directories.
     standing: Holding,
@@ -164,6 +166,7 @@ impl Account {
         let memory = FORGOTTEN + MEMORY_FLOOR + MEMORY_STEP;
         let table = table.max(HANDLE_FLOOR + HANDLE_STEP);
         let account = Self {
+            stats: Default::default(),
             machine: Arc::clone(machine),
             standing: Holding::new(
                 Of::Descriptors,

@@ -54,7 +54,7 @@ pub(crate) fn run(args: &[OsString]) -> io::Result<()> {
     let line = format!("ADD {}", words.join(" "));
     let add = match Line::parse(line.as_bytes())? {
         Line::Add(add) => *add,
-        Line::Stop(_) | Line::Listen(_) => return Err(usage()),
+        Line::Stop(_) | Line::Listen(_) | Line::Metrics => return Err(usage()),
     };
     if !rustix::process::geteuid().is_root() {
         return Err(io::Error::other("glidenfs add must run as root"));

@@ -13,6 +13,7 @@
 pub mod attr;
 pub mod codec;
 pub mod errno;
+pub mod metrics;
 pub mod owner;
 pub mod status;
 pub mod unix;

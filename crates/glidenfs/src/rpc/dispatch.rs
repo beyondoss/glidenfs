@@ -83,7 +83,15 @@ pub(super) fn dispatch<T: Transport>(
     let mut out = serving.frame();
     let step = {
         let _during = ticket.as_ref().map(|ticket| ticket.enter());
-        call_record(&mut record, xid, &mut out, serving.export, role, busy)?
+        let began = ticket.as_ref().map(|ticket| ticket.began());
+        call_record(
+            &mut record,
+            xid,
+            &mut out,
+            serving.export,
+            role,
+            (busy, began),
+        )?
     };
     let admitted = match step {
         Step::Reply => return serving.send(out).map(|()| Dispatched::Done),
@@ -195,7 +203,7 @@ fn call_record(
     out: &mut ReplyFrame,
     export: &Export,
     role: &mut Role,
-    busy: bool,
+    (busy, began): (bool, Option<std::time::Instant>),
 ) -> io::Result<Step> {
     out.begin(xid);
     role.bindings.principal.clone_from(&role.principal);
@@ -207,6 +215,7 @@ fn call_record(
     let mut call = crate::nfs::Call::unauthenticated(record.0.len(), &mut role.bindings);
     call.defer = true;
     call.busy = busy;
+    call.began = began;
     let checked = plain(&record.0, out, &mut call);
     Ok(match checked {
         Checked::Answered => Step::Reply,
