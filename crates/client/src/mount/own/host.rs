@@ -510,6 +510,13 @@ impl Mount {
     /// once no file it took is open, or with nothing lost a new one at once.
     /// `None`: not yet.
     fn next_owner(&self, spent: ownership::OwnerId) -> io::Result<Option<ownership::OwnerId>> {
+        // Copied again meanwhile: every call waits until that is settled.
+        let link = lock(&self.link).clone();
+        if let Some(link) = link
+            && link.unworded()?
+        {
+            return Ok(None);
+        }
         // Its link ended: the server has nothing of it left.
         self.owner.returned(spent)?;
         self.clear_if_done();

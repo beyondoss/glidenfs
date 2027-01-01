@@ -2700,7 +2700,8 @@ sleeps (a futex), one for up to 127 mounts. A word a dead process had not finish
 successor's, and a sleep stands, in every process and link, until `woke`. The
 server lends a sleeper nothing until WOKE, or a HELLO from a later boot number
 than the one it slept in: a sandbox booted or mounted again says no WOKE. A
-changed counter with no word for 5 s is a copy. The guest kernel is told to
+changed counter with no word for 5 s is a copy, also while the mount waits for
+its next owner id and has no link. The guest kernel is told to
 forget every node when the link first sees the counter moved, and again when
 the holder is told, so what it cached before the stop goes. The one who mounts says which machine this is
 (`mount::Snapshots`): `Told(/dev/vmclock0)`, or `Never` for one that is never
