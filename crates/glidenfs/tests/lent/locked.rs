@@ -290,6 +290,31 @@ fn kept_out(theirs: &File) -> io::Result<bool> {
     }
 }
 
+/// A program that makes a file in a folder just made, and locks it at once,
+/// has the folder lent from its first lock on.
+fn fresh(folder: &Path, unlent: &Path) -> io::Result<()> {
+    match fs::remove_file(unlent) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // Nothing is asked for just after a folder given back for our own call.
+    thread::sleep(Duration::from_secs(6));
+    for round in 0..10 {
+        let folder = made(folder, &format!("{round}"))?;
+        let open = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(folder.join("first"))?;
+        let logged = locked_writes(&folder, &open, 20)?;
+        check(
+            || format!("folder {round}: {logged} of 20 writes logged"),
+            logged >= 20,
+        )?;
+    }
+    Ok(())
+}
+
 /// The other mount wants `held`, which `open` has locked: it is kept out, and
 /// reads all that was written; let go, it has the lock.
 fn wanted_while_locked(open: &File, held: &Path) -> io::Result<()> {
@@ -311,8 +336,8 @@ fn wanted_while_locked(open: &File, held: &Path) -> io::Result<()> {
 
 /// A file a program holds open and locks keeps its folder lent, though it was
 /// opened at the server. Its locks are the holder's: they outlast its worker
-/// and go to the server with the folder. One the server had when the folder
-/// was lent is let go there.
+/// and go to the server with the folder. While the server holds one, the
+/// folder is left plain.
 fn kept_open(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
     let dir = PathBuf::from(variable(DIR)?);
     let mount = mount_of(&dir, folder)?;
@@ -340,19 +365,17 @@ fn kept_open(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
     open.sync_all()?;
     wanted_while_locked(&open, &held)?;
 
-    // Taken at the server, and the folder lent over it.
+    // Taken at the server: the folder is not asked for while it is held, and is
+    // once it is let go.
     taken_and_kept(other, unlent)?;
     fcntl_lock(&open, FlockOperation::LockExclusive)?;
     fs::remove_file(unlent)?;
-    borrow(folder)?;
     check(
         || "a lock at the server is not in the way".into(),
         kept_out(&File::options().read(true).write(true).open(&held)?)?,
     )?;
-    taken_and_kept(other, unlent)?;
-    fs::remove_file(unlent)?;
-    borrow(folder)?;
     fcntl_lock(&open, FlockOperation::Unlock)?;
+    borrow(folder)?;
     let logged = locked_writes(folder, &open, 20)?;
     check(
         || format!("not lent after a lock at the server was let go: {logged} logged"),
@@ -398,7 +421,7 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 20] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 21] = [
         ("mapped", &|| {
             let folder = made(a, "mapped")?;
             let at = (&*folder, &*b.join("mapped"), unlent);
@@ -474,6 +497,7 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
         ("kept-open", &|| {
             kept_open(&made(a, "kept")?, &b.join("kept"), unlent)
         }),
+        ("fresh", &|| fresh(&made(a, "fresh")?, unlent)),
         ("sqlite", &|| {
             database((&made(a, "plain")?, b, unlent), "0", false)
         }),

@@ -64,6 +64,7 @@ impl Mount {
         let Some(about) = route::about(asked.node, call) else {
             return Ok(None);
         };
+        self.await_lending(asked, call)?;
         let owned = match self.ruled_about(asked.unique, &about)? {
             Ruling::Owned => self.local(asked, call, &about)?,
             Ruling::Server => {

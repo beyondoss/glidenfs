@@ -9,7 +9,7 @@ use super::{
 use crate::{
     log,
     mount::{Served, rule},
-    nfs,
+    nfs::{self, OpenId},
     owner::State,
     sync::lock,
     tree::{Find, Mark, Refreshed},
@@ -32,17 +32,21 @@ pub(in crate::mount) type Asks = asks::Asks<Instant>;
 
 /// Whether the folder of chain `folder` is not to be asked for: below it is a
 /// file, by the names `names` says it has now, that is open at the server by an
-/// open which had a grant given back. Lent, it would be given back at that
-/// open's next call, and every other call in it would wait each time. This
-/// only ever has less lent, so it is not the kernel's to prove.
+/// open which had a grant given back, or under which the server holds a lock
+/// (`locked`). Lent, it would be given back at that open's next call, or at
+/// the next lock of the file, and every other call in it would wait each time.
+/// This only ever has less lent, so it is not the kernel's to prove.
 fn left_plain(
     folder: &[NodeId],
     opens: &HashMap<u64, Served>,
     names: impl Fn(NodeId) -> Vec<Node>,
+    locked: impl Fn(u64) -> bool,
 ) -> bool {
     let below = |file: &Node| file.len() > folder.len() && file.starts_with(folder);
-    let mut forced = opens.values().filter(|open| open.gave_back);
-    forced.any(|open| names(open.node).iter().any(below))
+    let mut under = opens
+        .iter()
+        .filter(|(_, open)| names(open.node).iter().any(below));
+    under.any(|(id, open)| open.gave_back || locked(*id))
 }
 
 impl Mount {
@@ -353,8 +357,9 @@ impl Mount {
             let holder = state.owned.holder();
             let chain = rule::chain(&state, folder);
             let names = |file| state.tree.named_chains(file);
+            let locked = |id| self.client.locked_at_server(OpenId(id));
             if !may_ask(holder, &chain)
-                || left_plain(&chain, &crate::sync::lock(&self.opens), names)
+                || left_plain(&chain, &crate::sync::lock(&self.opens), names, locked)
             {
                 return false;
             }
@@ -437,34 +442,52 @@ mod tests {
     #[test]
     fn a_folder_and_those_above_are_left_plain_while_the_open_lives() {
         let mut opens = open(true);
-        assert!(left_plain(&[ROOT, FOLDER], &opens, under(FOLDER)));
-        assert!(left_plain(&[ROOT], &opens, under(FOLDER)));
+        assert!(left_plain(&[ROOT, FOLDER], &opens, under(FOLDER), |_| {
+            false
+        }));
+        assert!(left_plain(&[ROOT], &opens, under(FOLDER), |_| false));
         opens.remove(&7);
-        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(FOLDER)));
-        assert!(!left_plain(&[ROOT], &opens, under(FOLDER)));
+        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(FOLDER), |_| {
+            false
+        }));
+        assert!(!left_plain(&[ROOT], &opens, under(FOLDER), |_| false));
     }
 
     #[test]
     fn a_sibling_of_the_folder_may_be_asked_for() {
-        assert!(!left_plain(&[ROOT, SIBLING], &open(true), under(FOLDER)));
+        assert!(!left_plain(
+            &[ROOT, SIBLING],
+            &open(true),
+            under(FOLDER),
+            |_| false
+        ));
     }
 
     #[test]
     fn an_open_that_made_nothing_be_given_back_leaves_nothing_plain() {
-        assert!(!left_plain(&[ROOT, FOLDER], &open(false), under(FOLDER)));
+        assert!(!left_plain(
+            &[ROOT, FOLDER],
+            &open(false),
+            under(FOLDER),
+            |_| false
+        ));
     }
 
     #[test]
     fn a_file_renamed_out_frees_the_folder_and_takes_the_new_one() {
         let opens = open(true);
-        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(SIBLING)));
-        assert!(left_plain(&[ROOT, SIBLING], &opens, under(SIBLING)));
+        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(SIBLING), |_| {
+            false
+        }));
+        assert!(left_plain(&[ROOT, SIBLING], &opens, under(SIBLING), |_| {
+            false
+        }));
     }
 
     #[test]
     fn any_name_of_the_file_counts() {
         let both = |file| vec![vec![ROOT, FOLDER, file], vec![ROOT, SIBLING, file]];
-        assert!(left_plain(&[ROOT, FOLDER], &open(true), both));
-        assert!(left_plain(&[ROOT, SIBLING], &open(true), both));
+        assert!(left_plain(&[ROOT, FOLDER], &open(true), both, |_| false));
+        assert!(left_plain(&[ROOT, SIBLING], &open(true), both, |_| false));
     }
 }

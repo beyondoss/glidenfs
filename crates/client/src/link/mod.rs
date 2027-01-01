@@ -238,6 +238,11 @@ impl Link {
         self.owner.poke();
     }
 
+    /// Whether the folder of `folder` is asked for and not yet answered.
+    pub fn asking(&self, folder: Handle) -> bool {
+        lock(&self.talk).asking(folder)
+    }
+
     /// Tell the server the sandbox is about to sleep or be copied, and wait
     /// until nothing is unsent and no grant is held. False: `patience` ran
     /// out first.

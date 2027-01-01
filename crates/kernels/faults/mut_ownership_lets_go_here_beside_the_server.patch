@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::opened_at_the_server
+--- a/crates/kernels/src/ownership/mod.rs
++++ b/crates/kernels/src/ownership/mod.rs
+@@ -218,7 +218,7 @@
+ {
+     if !usable {
+         Through::GiveBack
+-    } else if !locked_there {
++    } else if !locked_there || lets_go {
+         Through::Here
+     } else if lets_go {
+         Through::AtServer

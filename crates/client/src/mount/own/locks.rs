@@ -10,7 +10,7 @@ use crate::mount::{
     waits::Want,
 };
 use crate::{
-    fuse::{Lock, LockKind, reply},
+    fuse::{self, Lock, LockKind, reply},
     nfs::{ALL, HolderLocks, LockOwner, LockState, OpenId, Range},
     owner::State,
 };
@@ -22,6 +22,10 @@ use glidenfs_kernels::{
     },
     range::{overlaps, subtract},
 };
+use std::time::Duration;
+
+/// The longest a program's first lock waits for the answer to a GRANT.
+const ASKING: Duration = Duration::from_secs(1);
 
 /// The server's handle of `node`'s file, empty if it has none.
 fn handle_in(state: &State, node: NodeId) -> Vec<u8> {
@@ -123,6 +127,51 @@ impl Mount {
         Ok(None)
     }
 
+    /// Whether the server holds a lock of `node`'s file for this mount.
+    fn locked_there(&self, node: NodeId) -> bool {
+        let handle = handle_in(&self.owner.state(), node);
+        self.client
+            .locks_of(node.0, &handle)
+            .iter()
+            .any(|locks| matches!(locks.state, LockState::Server(_)) && !locks.held.is_empty())
+    }
+
+    /// A program's first lock of a file, through an open the server has, waits
+    /// for its folder if that is being asked for: taken at the server it would
+    /// keep every later lock from being taken here. It is asked for now if it
+    /// is due. Nothing is held while waiting, neither a lock nor a request at
+    /// the server, so nothing the grant waits for waits for this.
+    pub(super) fn await_lending(
+        &self,
+        asked: &Asked<'_, '_>,
+        call: &fuse::Call<'_>,
+    ) -> Result<(), Step> {
+        let fuse::Call::Setlk { handle, lock, .. } = *call else {
+            return Ok(());
+        };
+        let Some(link) = crate::sync::lock(&self.link).clone() else {
+            return Ok(());
+        };
+        let node = asked.node;
+        if lock.kind == LockKind::Unlock
+            || !crate::sync::lock(&self.opens).contains_key(&handle)
+            || self.holding(node).is_some()
+            || self.locked_there(node)
+        {
+            return Ok(());
+        }
+        let folder = self.owner.state().tree.parent(node);
+        let Some(folder) = folder else { return Ok(()) };
+        self.ask_for(folder);
+        let folder = self.owner.state().named(folder);
+        let since = self.note(asked.unique).put_off;
+        let patient = since.is_none_or(|since| since.elapsed() < ASKING);
+        if patient && folder.is_some_and(|folder| link.asking(folder)) {
+            return Err(Step::Again);
+        }
+        Ok(())
+    }
+
     /// Where a lock call through the server's open `id` is answered. `None`:
     /// at the server as a call outside what is lent, the grant given back.
     fn through_server(
@@ -141,12 +190,7 @@ impl Mount {
         let of = self.client.usable_at_server(id);
         let served = crate::sync::lock(&self.opens).contains_key(&id.0);
         let usable = served && !handle.is_empty() && of.is_some_and(|of| of == handle);
-        let locked_there = self
-            .client
-            .locks_of(node.0, &handle)
-            .iter()
-            .any(|locks| matches!(locks.state, LockState::Server(_)) && !locks.held.is_empty());
-        Ok(lock_through(usable, locked_there, lets_go))
+        Ok(lock_through(usable, self.locked_there(node), lets_go))
     }
 
     /// Give the server a lock call that may not be answered here. The folder
@@ -154,12 +198,7 @@ impl Mount {
     /// holds, which the program lets go.
     fn lock_at_server(&self, asked: &Asked<'_, '_>) -> Owned {
         let node = asked.node;
-        let handle = handle_in(&self.owner.state(), node);
-        let locks = self.client.locks_of(node.0, &handle);
-        let locked_there = locks
-            .iter()
-            .any(|locks| matches!(locks.state, LockState::Server(_)) && !locks.held.is_empty());
-        if !locked_there {
+        if !self.locked_there(node) {
             return self.to_server_after_all(asked, Subject::Object(node));
         }
         self.rule_outside(asked.unique, |s| {

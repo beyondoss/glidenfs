@@ -184,6 +184,16 @@ impl Client {
         found.filter(|_| !self.lost(id))
     }
 
+    /// Whether the server holds a lock under the open `id`.
+    pub(crate) fn locked_at_server(&self, id: OpenId) -> bool {
+        let mut locked = false;
+        self.store.with_open(id, &mut |open| {
+            let held = |l: &Locks| matches!(l.state, LockState::Server(_)) && !l.held.is_empty();
+            locked = open.locks.iter().any(held);
+        });
+        locked
+    }
+
     /// The holder's locks under the open `id`, whoever has the open.
     pub(crate) fn taken_under(&self, id: OpenId) -> Vec<HolderLocks> {
         let mut found = Vec::new();

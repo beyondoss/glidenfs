@@ -201,6 +201,9 @@ pub struct Scenario {
     pub eager: bool,
     /// How often each holder's program may lock `f`.
     pub locks: [u8; 2],
+    /// Each holder's program opened `f` at the server, and locks it through
+    /// that open.
+    pub served_open: bool,
     /// Holders also rename or link across their edge.
     pub borders: bool,
     /// The server takes its time: running a change and making the volume
@@ -328,6 +331,7 @@ pub const NOTHING: Scenario = Scenario {
     copies: 0,
     no_word: false,
     locks: [0, 0],
+    served_open: false,
     borders: false,
     eager: false,
     reboots: 0,
@@ -866,6 +870,8 @@ pub struct World {
     pub left: Left,
     /// A delete went to the server because the holder had no room for it.
     pub past: bool,
+    /// A lock at the server was let go there with its folder lent.
+    pub let_go_lent: bool,
     /// A write back was logged under a grant going back.
     pub backed: bool,
     /// Deleted files the server has open for their holder: ADOPT handed
@@ -1253,6 +1259,7 @@ impl World {
                 untold: s.untold,
             },
             past: false,
+            let_go_lent: false,
             backed: false,
             handed: BTreeSet::new(),
             shut: BTreeSet::new(),
