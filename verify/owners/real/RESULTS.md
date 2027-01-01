@@ -21,9 +21,32 @@ against Linux's own NFS server on the same machine and disk. AWS, December 2026.
 | Two users sharing a setgid, sticky directory | permissions as on a local disk |
 | vim | save with swap and backup files |
 
+## SQLite shared between machines
+
+Machines that all run the **GlideNFS client** can share a database in SQLite's
+default rollback journal mode. The runs above this section used the plain
+Linux NFS client; this one did not.
+
+Tested in the [soak](../../soak/README.md): three mounts of the GlideNFS
+client, one writer on each, `synchronous=FULL`. Writers were killed with
+`SIGKILL` in the middle of large transactions, and the journal they left was
+rolled back, mostly by another mount. Every confirmed commit was there, every other transaction was
+there whole or not at all, and `integrity_check` passed. A mount changed to
+hide another's journal made the same test fail.
+
+Not tested: a writer's whole machine lost, mounts on separate machines (the
+three were separate client processes on one), SQLite versions other than
+3.46.1, and `synchronous` below `FULL`.
+
+Writers are slow and do not take turns. On one `m8i.xlarge` with the server on
+the same machine, one writer alone made 7.4 commits per second and three
+together 8.3 (medians of 10 runs of 30 s). In 9 of the 10 runs with three, one
+writer got a single commit. Set a busy timeout and expect `SQLITE_BUSY`. Use a
+database server (Postgres) when several machines write often.
+
 ## Do not do these
 
-**Do not share a SQLite database between machines.** With default mount
+**Do not share a SQLite database between plain NFS clients.** With default mount
 options it corrupts, on Linux's server too. One machine dies in the middle of
 a write; another, which looked before and saw no journal file, goes on not
 seeing it and reads the half-written rows (97 of 100 in this test). With both
@@ -32,8 +55,7 @@ machines writing, the index was left inconsistent.
 Mounting with `lookupcache=none` fixes that case. It is not proof of safety:
 with two machines writing and the server restarted, GlideNFS was clean in 3 of
 3 runs, but Linux's server showed `database disk image is malformed` in 3 of 4
-runs and lost a commit in one. Use a database server (Postgres) when more than
-one machine writes.
+runs and lost a commit in one.
 
 **SQLite's WAL mode never works across machines.** It needs shared memory.
 

@@ -70,6 +70,9 @@ healthy. It works on a copy of the folder.
   server's disk.
 - What was closed or fsynced is there, from another mount too.
 - A queue, shared append logs, SQLite with several writers, git and make.
+- A SQLite writer killed in the middle of a large transaction: the others roll
+  its journal back. The summary counts the kills that left a hot journal, and
+  the client and server kills that met one.
 - `flock` and record locks exclude: a counter under each lock, held on the
   local disk as well.
 - At each checkpoint everything pauses and every mount shows the server's tree.
