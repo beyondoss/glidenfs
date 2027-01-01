@@ -360,10 +360,6 @@ impl<'a> Files<'a> {
             if !names.is_empty() {
                 crate::seam::before_claim();
             }
-            // Before it runs: a chain read meanwhile is not kept past `seen`.
-            for (id, changed) in &renamed {
-                owners.parents.forget(*id, *changed);
-            }
             let reach = Reach {
                 touched,
                 moved,
@@ -374,6 +370,12 @@ impl<'a> Files<'a> {
             };
             // The claim made stays while the names are read again.
             if owners.access(self.core, running, client, reach)? && self.claim_stands(&names)? {
+                // Before it runs: a chain read meanwhile is not kept past
+                // `seen`. Only once admitted: a stamp of its own made before
+                // would have it read everything again, every time.
+                for (id, changed) in &renamed {
+                    owners.parents.forget(*id, *changed);
+                }
                 return Ok((stamp, renamed));
             }
         }

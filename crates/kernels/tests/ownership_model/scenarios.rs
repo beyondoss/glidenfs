@@ -1,15 +1,15 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Third, Use};
 use crate::{
-    ACROSS, ADOPT_IN_GRACE, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CIRCLE,
-    CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DIED_BETWEEN, DISK_FILLED, DURABLE, ENDED,
-    FORGOTTEN, FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT, KEPT_RECLAIMED, LAPSED,
-    LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LINKED_BACK, LOCAL, LOST,
-    MADE_UNDER, MOVED_AWAY, MOVED_BETWEEN_LISTINGS, OPEN, PAST, PLAIN_RAN_OUT, RACED, RAN_OUT,
-    RAN_OUT_AND_LOST, REBOOTED, RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED,
-    REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED,
-    RUNS_SWAPPED, SERVED, SPOILED, STOPPED_LENDING, STREAMED, TABLE_GONE, TAKEN_HALF, TWO, UNTOLD,
-    VANISHED, WALKED, check,
+    ACROSS, ADOPT_IN_GRACE, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CARRIED,
+    CIRCLE, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DIED_BETWEEN, DISK_FILLED,
+    DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT,
+    KEPT_RECLAIMED, LAPSED, LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE,
+    LINKED_BACK, LOCAL, LOST, MADE_UNDER, MOVED_AWAY, MOVED_BETWEEN_LISTINGS, OPEN, PAST,
+    PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED, RECLAIMED_LENT, RECOVERED,
+    REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS,
+    RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED, STOPPED_LENDING, STREAMED,
+    TABLE_GONE, TAKEN_HALF, TWO, UNTOLD, VANISHED, WALKED, check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -941,6 +941,25 @@ fn a_name_that_changes_under_a_move() {
         ..NOTHING
     };
     check(scenario, &[RACED, RUNS_SWAPPED]);
+}
+
+/// A plain change reads where its file is; before it asks, another client
+/// moves the folder over it under one that is then lent. It runs only where
+/// nothing is lent now.
+#[test]
+fn a_folder_carried_under_a_lent_one() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::Link)],
+        carried: true,
+        asked: 2,
+        writes: 1,
+        ticks: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SERVED, CARRIED]);
 }
 
 /// A plain move reads that its name shows no folder. Before it claims, one is

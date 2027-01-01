@@ -1,6 +1,8 @@
 A move read before a name was taken is answered from what was read.
 verus: refused
-tests: a_move_read_before_a_name_was_taken_is_read_again scenarios::a_name_that_changes_under_a_move
+tests: a_move_read_before_a_name_was_taken_is_read_again
+binary: ownership_model scenarios::a_folder_carried_under_a_lent_one scenarios::a_name_that_changes_under_a_move
+red: nothing forbidden happened
 --- a/crates/kernels/src/ownership/server/access.rs
 +++ b/crates/kernels/src/ownership/server/access.rs
 @@ -438,7 +438,7 @@

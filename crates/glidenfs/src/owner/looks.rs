@@ -12,6 +12,7 @@ use super::{Running, Table, parents::Parents};
 use crate::sync::{Held, Rank, Ranked, RankedRw};
 use glidenfs_kernels::ownership::{
     Node, OwnerId,
+    parents::read_again,
     server::{Grant, Look, Waiter, clear},
 };
 use glidenfs_state::ClientId;
@@ -108,7 +109,12 @@ impl Looks {
         let who = view
             .owner_of(client)
             .unwrap_or(OwnerId(u128::from(client.0)));
-        if view.grace || !clear(&view.grants, &view.waiters, who, touched) {
+        // Looked at under the copy: a grant made after a move is seen with it.
+        let moved = pass.owners.parents.folders_moved();
+        if view.grace
+            || read_again(false, false, moved, pass.read_at)
+            || !clear(&view.grants, &view.waiters, who, touched)
+        {
             return Ok(false);
         }
         for node in touched {

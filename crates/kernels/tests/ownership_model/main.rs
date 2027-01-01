@@ -473,7 +473,7 @@ impl Owned {
         go(w, Action::Try(0));
         // A move that reads its name in a step of its own asks in the next.
         // And looks at the name again in a third.
-        if s.raced {
+        if s.raced || s.carried {
             go(w, Action::Try(0));
             go(w, Action::Try(0));
         }
@@ -1035,6 +1035,9 @@ impl Model for Owned {
                 out.push(Action::Renamed);
             }
         }
+        if self.0.carried && !w.carried {
+            out.push(Action::Carry);
+        }
         if self.0.raced && !w.swapped {
             out.push(Action::Swap);
         }
@@ -1236,6 +1239,9 @@ impl Model for Owned {
             }),
             Property::sometimes(MOVED_BETWEEN_LISTINGS, |_, w: &World| {
                 w.between & MOVED_BETWEEN != 0
+            }),
+            Property::sometimes(CARRIED, |_, w: &World| {
+                w.carried && w.again && !w.server.grants.is_empty()
             }),
             Property::sometimes(RUNS_SWAPPED, |_, w: &World| {
                 w.swapped && w.moving.is_some() && w.claim.is_none()
@@ -1468,6 +1474,7 @@ const VANISHED: &str = "a folder with no name is asked for";
 const RUNS_SWAPPED: &str = "a move runs on a name that shows another folder";
 const DIED_BETWEEN: &str = "a worker dies between two listings";
 const MOVED_BETWEEN_LISTINGS: &str = "another client moves between two listings";
+const CARRIED: &str = "a plain change is placed again once its folder is under a lent one";
 const MADE_UNDER: &str = "a claimed move finds a folder lent under its name";
 const ASIDE: &str = "the folder beside the touched file is lent again";
 const ACROSS: &str = "a file not under it is renamed while its owner holds a folder";

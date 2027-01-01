@@ -235,6 +235,9 @@ pub struct Scenario {
     /// away (a mkdir, an owner's log): no move ends, and `E` is lent only
     /// once it is there.
     pub makes: bool,
+    /// A plain change of `link` is read and asked about in two steps, and
+    /// meanwhile another client may move `X`, the folder over it, into `D`.
+    pub carried: bool,
     /// The plain client makes its requests again and again.
     pub again: bool,
     /// A folder that is removed, once, while nothing is lent over it. A
@@ -349,6 +352,7 @@ pub const NOTHING: Scenario = Scenario {
     long_moves: false,
     raced: false,
     makes: false,
+    carried: false,
     again: false,
     vanishes: None,
     moves_away: None,
@@ -774,8 +778,11 @@ pub struct World {
     pub moving: Option<At>,
     /// The running move, of a folder, has changed the name and not landed.
     pub renamed: bool,
+    /// [`Scenario::carried`]: `X` is in `D`.
+    pub carried: bool,
     /// The plain client's move has read its name: whether it showed `E` then,
-    /// and how many moves had ended.
+    /// and how many moves had ended. For [`Scenario::carried`], whether `X` was
+    /// in `D` then.
     pub placed: Option<(bool, u8)>,
     /// The plain client's move has claimed and not yet looked again.
     pub claim: Option<Claim>,
@@ -911,6 +918,8 @@ pub enum Action {
     Ask(usize, At),
     /// [`Scenario::vanishes`] is removed.
     Vanish,
+    /// [`Scenario::carried`]: another client moves `X` into `D`.
+    Carry,
     /// [`Scenario::moves_away`] moves; by the other holder's client, or by a
     /// plain one.
     MoveAway(bool),
@@ -1182,6 +1191,7 @@ impl World {
             away: false,
             between: 0,
             asked_vanished: false,
+            carried: false,
             swapped: false,
             again: false,
             plain_locked: false,
