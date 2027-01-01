@@ -56,14 +56,12 @@ impl Mount {
             now.unsent_entries.set(holder.entries.len());
             now.unsent_bytes.set(holder.bytes);
             now.lost.set(holder.losses);
-            let entries = u64::try_from(holder.entries.len()).unwrap_or(u64::MAX);
-            for (what, used, limit) in [
-                (What::Entries, entries, holder.cap_entries),
-                (What::Bytes, holder.bytes, holder.cap_bytes),
+            for (what, limit) in [
+                (What::Entries, holder.cap_entries),
+                (What::Bytes, holder.cap_bytes),
             ] {
-                if let (Some(a), Some(b)) = (now.used.of(what), now.limit.of(what)) {
-                    a.set(used);
-                    b.set(limit);
+                if let Some(of) = now.limit.of(what) {
+                    of.set(limit);
                 }
             }
             if holder.entries.is_empty() {

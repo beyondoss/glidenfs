@@ -4,6 +4,7 @@
 //! locked changes only when the holder's kernel says so, under the state's
 //! lock, which the take back reads them under too.
 use super::{Asked, Mount, Owned, Reply, Step, route::Subject};
+use crate::fuse::On;
 use crate::mount::{
     files::{answered, range},
     rule::Forgotten,
@@ -92,7 +93,10 @@ impl Mount {
         let call = unlock(LockId(locks.name), keeps);
         let seen = state.ends();
         if self.owner.call(state, call, None, self.owner.clock())? == Answer::Wait {
-            return Err(Step::Park { seen });
+            return Err(Step::Park {
+                seen,
+                on: On::LentFolder,
+            });
         }
         self.client.local_unlock(id, owner, cut)?;
         Ok(())

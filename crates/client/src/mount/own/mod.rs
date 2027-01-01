@@ -15,6 +15,7 @@ mod route;
 mod side;
 
 use super::{Asked, Mount, Reply, Step, held, rule::Ruling};
+use crate::fuse::On;
 use crate::{
     fuse::Call,
     nfs::{self, OpenId},
@@ -326,6 +327,9 @@ impl Mount {
         if behind && !drained {
             self.owner.behind(&[number])?;
         }
-        Err(Step::Park { seen })
+        Err(Step::Park {
+            seen,
+            on: On::LentFolder,
+        })
     }
 }

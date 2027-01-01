@@ -159,7 +159,7 @@ pub(super) struct Volumes {
     said: Vec<Said>,
     stopping: bool,
     /// ADDs that started nothing, by why.
-    not_added: [u64; 5],
+    not_added: [u64; NotAdded::ALL.len()],
     /// A volume did not end clean while the server was stopping.
     unclean: bool,
     /// Why the last volume that could not be opened was not.
@@ -198,7 +198,7 @@ impl Volumes {
             started: Instant::now(),
             said: Vec::new(),
             stopping: false,
-            not_added: [0; 5],
+            not_added: [0; NotAdded::ALL.len()],
             unclean: false,
             failure: None,
         }

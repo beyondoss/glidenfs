@@ -6,6 +6,7 @@ use super::{
     names::certain,
     route::{Named, Subject},
 };
+use crate::fuse::On;
 use crate::{
     log,
     mount::{Served, rule},
@@ -94,7 +95,10 @@ impl Mount {
                     self.owner
                         .event(Event::Wanted { upto }, self.owner.clock())?;
                 }
-                Err(Step::Park { seen })
+                Err(Step::Park {
+                    seen,
+                    on: On::LogUnsent,
+                })
             }
         }
     }

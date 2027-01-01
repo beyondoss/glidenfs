@@ -29,21 +29,26 @@ pub enum On {
     /// Nothing set aside: a thread has it, here or asking the server.
     #[default]
     Running,
-    /// A folder lent to this mount, or an event of the server.
+    /// The rules of a lent folder, or an event of the server: a grant going
+    /// back, a log with no room, a server not yet heard from.
     LentFolder,
     /// The server said not now.
     ServerLater,
     /// The guest kernel, to write or drop pages.
     KernelPages,
+    /// Changes made here, to reach the server: an `fsync`, or a call that
+    /// goes after them.
+    LogUnsent,
 }
 
 impl On {
     /// Each, in order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Running,
         Self::LentFolder,
         Self::ServerLater,
         Self::KernelPages,
+        Self::LogUnsent,
     ];
 }
 
@@ -55,22 +60,20 @@ pub(super) enum Live {
     Waiting(Slot),
 }
 
+/// A request not yet answered.
+pub(super) struct Noted {
+    live: Live,
+    /// When it was read, or taken over, and what it waits on: for an operator.
+    began: Instant,
+    on: On,
+}
+
 #[derive(Default)]
 pub(super) struct Room {
     /// By `unique`.
-    pub(super) live: HashMap<u64, Live>,
-    /// When each was read, and what it waits on: for an operator.
-    since: HashMap<u64, (Instant, On)>,
+    pub(super) live: HashMap<u64, Noted>,
     /// A thread is looking after signalled calls that wait.
     watching: bool,
-}
-
-impl Room {
-    /// `unique` is answered.
-    fn gone(&mut self, unique: u64) {
-        self.live.remove(&unique);
-        self.since.remove(&unique);
-    }
 }
 
 /// The calls not yet answered, to be counted. It keeps nothing alive.
@@ -83,13 +86,13 @@ impl Calls {
 
     /// How many wait on each of [`On::ALL`], and when the oldest of them was
     /// read. `None`: busy, which is not waited for.
-    pub fn count(&self) -> Option<[(u64, Option<Instant>); 4]> {
-        let mut counted = <[(u64, Option<Instant>); 4]>::default();
+    pub fn count(&self) -> Option<[(u64, Option<Instant>); On::ALL.len()]> {
+        let mut counted = [(0, None); On::ALL.len()];
         let Some(shared) = self.0.upgrade() else {
             return Some(counted);
         };
         let room = shared.room.try_lock().ok()?;
-        for (began, on) in room.since.values() {
+        for Noted { began, on, .. } in room.live.values() {
             if let Some((count, oldest)) = counted.get_mut(*on as usize) {
                 *count = count.saturating_add(1);
                 *oldest = Some(oldest.map_or(*began, |other| other.min(*began)));
@@ -171,7 +174,7 @@ impl Shared {
         let Some(header) = slot.header() else {
             return slot.free();
         };
-        self.room().gone(header.unique);
+        self.room().live.remove(&header.unique);
         self.send(&mut slot, header.unique, error, data);
         slot.free();
     }
@@ -186,7 +189,7 @@ impl Shared {
     pub(super) fn interrupt(self: &Arc<Self>, unique: u64) -> bool {
         let slot = {
             let mut room = self.room();
-            match room.live.get(&unique) {
+            match room.live.get(&unique).map(|noted| &noted.live) {
                 None => return false,
                 Some(Live::Running(notes)) => {
                     notes.interrupted.store(1, Ordering::Relaxed);
@@ -233,7 +236,7 @@ impl Shared {
             let signalled: Vec<(u64, bool)> = room
                 .live
                 .iter()
-                .filter_map(|(unique, live)| match live {
+                .filter_map(|(unique, noted)| match &noted.live {
                     Live::Waiting(slot) => {
                         let flag = slot.notes().interrupted.load(Ordering::Relaxed);
                         (flag != 0).then(|| (*unique, ends(slot)))
@@ -258,10 +261,12 @@ impl Shared {
 
     /// Take a waiting request out of the room.
     fn unpark(&self, room: &mut Room, unique: u64) -> Option<Slot> {
-        match room.live.remove(&unique)? {
+        let noted = room.live.remove(&unique)?;
+        match noted.live {
             Live::Waiting(slot) => Some(slot),
-            running @ Live::Running(_) => {
-                room.live.insert(unique, running);
+            Live::Running(notes) => {
+                let live = Live::Running(notes);
+                room.live.insert(unique, Noted { live, ..noted });
                 None
             }
         }
@@ -269,7 +274,12 @@ impl Shared {
 
     /// Put the request in `slot` to wait: in a parked entry if it is small and
     /// one is free, else where it is. `Err`: its caller has given up.
-    fn park(self: &Arc<Self>, slot: Slot, unique: u64) -> Result<(), Slot> {
+    fn park(
+        self: &Arc<Self>,
+        slot: Slot,
+        unique: u64,
+        (began, on): (Instant, On),
+    ) -> Result<(), Slot> {
         let mut room = self.room();
         let signalled = slot.notes().interrupted.load(Ordering::Relaxed);
         let bound = slot.notes().bound.load(Ordering::Relaxed);
@@ -299,7 +309,8 @@ impl Shared {
         kept.notes().interrupted.store(signalled, Ordering::Relaxed);
         kept.notes().bound.store(bound, Ordering::Relaxed);
         kept.notes().in_flight.store(in_flight, Ordering::Release);
-        room.live.insert(unique, Live::Waiting(kept));
+        let live = Live::Waiting(kept);
+        room.live.insert(unique, Noted { live, began, on });
         if signalled != 0 {
             self.watch(&mut room);
         }
@@ -350,11 +361,12 @@ pub struct Request {
 impl Request {
     pub(super) fn new(slot: Slot, shared: Arc<Shared>, header: Header, recovered: bool) -> Self {
         let began = Instant::now();
-        {
-            let mut room = shared.room();
-            room.live.insert(header.unique, Live::Running(slot.notes()));
-            room.since.insert(header.unique, (began, On::Running));
-        }
+        let noted = Noted {
+            live: Live::Running(slot.notes()),
+            began,
+            on: On::Running,
+        };
+        shared.room().live.insert(header.unique, noted);
         Self {
             slot: Some(slot),
             shared,
@@ -447,7 +459,7 @@ impl Request {
     /// The kernel expects no answer (FORGET).
     pub fn done(mut self) {
         if let Some(slot) = self.slot.take() {
-            self.shared.room().gone(self.header.unique);
+            self.shared.room().live.remove(&self.header.unique);
             slot.free();
         }
     }
@@ -461,12 +473,9 @@ impl Request {
     pub fn wait(mut self) -> Option<Waiting> {
         let slot = self.slot.take()?;
         let unique = self.header.unique;
-        if let Err(slot) = self.shared.park(slot, unique) {
+        if let Err(slot) = self.shared.park(slot, unique, (self.began, self.on)) {
             self.shared.refuse(slot, Errno::INTR);
             return None;
-        }
-        if let Some(since) = self.shared.room().since.get_mut(&unique) {
-            since.1 = self.on;
         }
         Some(Waiting {
             shared: Arc::clone(&self.shared),
@@ -521,11 +530,12 @@ impl Waiting {
         let slot = self.shared.unpark(&mut room, self.header.unique)?;
         // What waits next waits on its own terms.
         slot.notes().bound.store(0, Ordering::Relaxed);
-        room.live
-            .insert(self.header.unique, Live::Running(slot.notes()));
-        if let Some(since) = room.since.get_mut(&self.header.unique) {
-            since.1 = On::Running;
-        }
+        let noted = Noted {
+            live: Live::Running(slot.notes()),
+            began: self.began,
+            on: On::Running,
+        };
+        room.live.insert(self.header.unique, noted);
         Some(slot)
     }
 

@@ -73,8 +73,8 @@ enum Step {
     /// The process is to end: the call waits for the next one.
     Leave,
     /// It waits for an event of the server; `seen` is [`Owner`]'s count of them
-    /// when it was told to.
-    Park { seen: u64 },
+    /// when it was told to, and `on` what it waits for, for an operator.
+    Park { seen: u64, on: On },
     /// The server says not now: make it again after a pause.
     Again,
     /// The writes of `node` have to be answered, or the kernel to forget its
@@ -509,9 +509,9 @@ impl Mount {
                 self.answered(header);
                 self.clear_if_done();
             }
-            Step::Park { seen } => {
+            Step::Park { seen, on } => {
                 drop(asked);
-                request.waits_on(On::LentFolder);
+                request.waits_on(on);
                 self.park(request, seen);
             }
             Step::Pages {

@@ -120,48 +120,47 @@ pub(super) fn report_failed(
     ));
 }
 
-/// How many reasons a GRANT is refused for: each has a count of its own.
-pub(super) const REASONS: usize = Reason::Cooled as usize + 1;
+/// Each reason a GRANT is refused for, named once: its word, and the words in
+/// the order of [`Reason`], which counts are kept in. One not named here does
+/// not compile.
+macro_rules! reasons {
+    ($($reason:ident => $word:literal,)*) => {
+        /// How many reasons there are: each has a count of its own.
+        pub(super) const REASONS: usize = [$($word),*].len();
 
-/// The words of [`word`], in the order of [`Reason`].
-pub(crate) const REFUSALS: [&str; REASONS] = [
-    "log",
-    "moved_since_chain_read",
-    "grace",
-    "client_share",
-    "max_grants",
-    "revoked",
-    "sleeping",
-    "no_room",
-    "overlap_own",
-    "overlap_other",
-    "busy_unplaced",
-    "busy_running",
-    "busy_held",
-    "moving",
-    "waiter",
-    "cooled",
-];
+        /// The words, by `reason as usize`.
+        #[allow(clippy::indexing_slicing, reason = "the compiler evaluates it")]
+        pub(crate) const REFUSALS: [&str; REASONS] = {
+            let mut words = [""; REASONS];
+            $(words[Reason::$reason as usize] = $word;)*
+            words
+        };
 
-fn word(reason: Reason) -> &'static str {
-    match reason {
-        Reason::Log => "log",
-        Reason::Moved => "moved_since_chain_read",
-        Reason::Grace => "grace",
-        Reason::Share => "client_share",
-        Reason::MaxGrants => "max_grants",
-        Reason::Revoked => "revoked",
-        Reason::Sleeping => "sleeping",
-        Reason::NoRoom => "no_room",
-        Reason::OverlapOwn => "overlap_own",
-        Reason::OverlapOther => "overlap_other",
-        Reason::BusyUnplaced => "busy_unplaced",
-        Reason::BusyRunning => "busy_running",
-        Reason::BusyHeld => "busy_held",
-        Reason::Moving => "moving",
-        Reason::Waiter => "waiter",
-        Reason::Cooled => "cooled",
-    }
+        fn word(reason: Reason) -> &'static str {
+            match reason {
+                $(Reason::$reason => $word,)*
+            }
+        }
+    };
+}
+
+reasons! {
+    Log => "log",
+    Moved => "moved_since_chain_read",
+    Grace => "grace",
+    Share => "client_share",
+    MaxGrants => "max_grants",
+    Revoked => "revoked",
+    Sleeping => "sleeping",
+    NoRoom => "no_room",
+    OverlapOwn => "overlap_own",
+    OverlapOther => "overlap_other",
+    BusyUnplaced => "busy_unplaced",
+    BusyRunning => "busy_running",
+    BusyHeld => "busy_held",
+    Moving => "moving",
+    Waiter => "waiter",
+    Cooled => "cooled",
 }
 
 impl Table {

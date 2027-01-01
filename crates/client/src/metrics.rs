@@ -92,9 +92,15 @@ impl Label for On {
     }
 
     fn value(at: usize) -> Option<String> {
-        ["running", "lent_folder", "server_later", "kernel_pages"]
-            .get(at)
-            .map(|&on| on.to_owned())
+        [
+            "running",
+            "lent_folder",
+            "server_later",
+            "kernel_pages",
+            "log_unsent",
+        ]
+        .get(at)
+        .map(|&on| on.to_owned())
     }
 }
 
@@ -193,10 +199,9 @@ glidenfs_wire::metrics! {
         pub(crate) lost: Count =
             "glidenfs_client_lost_total",
             "Times the server refused changes made here: programs were told EIO and the changes are gone.";
-        pub(crate) used: By<What, Gauge> =
-            "glidenfs_client_used", "Of each bounded log budget, how much is held.";
         pub(crate) limit: By<What, Gauge> =
-            "glidenfs_client_limit", "Its most. At it, writers wait.";
+            "glidenfs_client_limit",
+            "The most of glidenfs_client_unsent_entries and glidenfs_client_unsent_bytes, by what. At it, writers wait.";
         pub(crate) unread: By<Part, Gauge> =
             "glidenfs_client_unread",
             "1: this part was busy and its numbers are missing, not 0. Still there when asked again: it is stuck.";

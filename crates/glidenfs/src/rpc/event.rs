@@ -729,11 +729,12 @@ impl Served {
         self.0.export.fence.run(name, work);
     }
 
-    /// Connections added and not yet ended.
+    /// For an operator: what runs and waits. `false`: busy, and not read.
     pub(crate) fn measure(&self, now: &crate::metrics::Now) -> bool {
         self.0.measure(now)
     }
 
+    /// Connections added and not yet ended.
     pub(crate) fn connections(&self) -> usize {
         self.0.connections()
     }

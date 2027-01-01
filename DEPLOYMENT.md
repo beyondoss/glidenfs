@@ -131,7 +131,7 @@ never printed as 0.
 | `operations_total`, `request_seconds`, `requests_in_flight`, `oldest_request_seconds` | `call_seconds{op,at}`, `wait_seconds{on}`, `calls_in_flight{on}`, `oldest_call_seconds{on}` | Where is the time? |
 | `grants`, `grants_asked_back`, `oldest_ask_back_seconds`, `give_back_seconds`, `grants_refused_total` | `grants`, `grants_asked_back`, `givebacks_total` | Is a folder stuck? |
 | | `unsent_entries`, `unsent_bytes`, `oldest_unsent_seconds`, `lost_total` | Is data at risk? |
-| `used`, `limit`, `refused_total`, `volumes_refused_total` | `used`, `limit` | Is something running out? |
+| `used`, `limit`, `refused_total`, `volumes_refused_total` | `limit{what}`, against `unsent_entries` and `unsent_bytes` | Is something running out? |
 | `build_info`, `start_time_seconds`, `volume_instance` | `build_info`, `start_time_seconds`, `recoveries_total` | What changed? |
 
 Both also have `unread`.
@@ -148,9 +148,13 @@ Both also have `unread`.
    `oldest_request_seconds`. Growing, with `fsync_seconds` in seconds: the
    server's disk. Check the kernel log there. Near zero on the server: the
    network, and `rpc_seconds` shows it.
-4. `on="lent_folder"` or `on="server_later"`: see
+4. `on="log_unsent"`: the call waits for changes made here to reach the
+   server, as `fsync` does. Check that `unsent_entries` falls, and `connected`.
+5. `on="lent_folder"` or `on="server_later"`: a lent folder holds it. If
+   `unsent_entries` or `unsent_bytes` is at its `limit`, treat it as
+   `log_unsent`. Otherwise see
    [a folder does not come back](#a-folder-does-not-come-back).
-5. `on="kernel_pages"`: the guest kernel is writing pages out. Check
+6. `on="kernel_pages"`: the guest kernel is writing pages out. Check
    `unsent_entries` against its limit and `connected`.
 
 ### A program got an error

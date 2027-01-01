@@ -818,7 +818,6 @@ impl Core {
         self.state(Vec::new(), |state| state.unflushed())
     }
 
-    /// Whether a client holds the export ([`State::busy`]).
     /// For an operator: how full State's tables are, and what they refused.
     pub(crate) fn measure(&self, now: &Now) {
         for (what, count) in [
@@ -848,6 +847,7 @@ impl Core {
         }
     }
 
+    /// Whether a client holds the export ([`State::busy`]).
     pub(crate) fn busy(&self) -> bool {
         self.state(true, |state| state.busy())
     }

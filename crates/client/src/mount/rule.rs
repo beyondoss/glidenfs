@@ -1,6 +1,7 @@
 //! Each call is put to the holder's kernel before it goes anywhere: it may go
 //! to the server, must wait, or is refused.
 use super::{Mount, Step, own::Named};
+use crate::fuse::On;
 use crate::owner::State;
 use glidenfs_kernels::ownership::{
     CrossId, Node, NodeId, Position,
@@ -83,7 +84,10 @@ pub(super) struct LetGo(());
 pub(super) fn go_after(saved: Saved, seen: u64) -> Result<(), Step> {
     match saved {
         Saved::Yes => Ok(()),
-        Saved::NotYet => Err(Step::Park { seen }),
+        Saved::NotYet => Err(Step::Park {
+            seen,
+            on: On::LogUnsent,
+        }),
         // It was lost: the server never gets it, and waiting would not end.
         Saved::Lost => Err(Step::fail(Errno::IO)),
     }
@@ -158,7 +162,10 @@ impl Mount {
                 go_after(state.owned.saved(upto), seen)?;
                 Ok(Ruling::Server)
             }
-            Answer::Wait => Err(Step::Park { seen }),
+            Answer::Wait => Err(Step::Park {
+                seen,
+                on: On::LentFolder,
+            }),
             Answer::Local => Ok(Ruling::Owned),
         }
     }
@@ -171,7 +178,10 @@ impl Mount {
         match self.owner.call(state, call, None, self.owner.clock())? {
             Answer::Local => Ok(true),
             Answer::Server => Ok(false),
-            Answer::Wait => Err(Step::Park { seen }),
+            Answer::Wait => Err(Step::Park {
+                seen,
+                on: On::LentFolder,
+            }),
             Answer::After { upto, .. } => {
                 go_after(state.owned.saved(upto), seen)?;
                 Ok(false)
@@ -241,7 +251,10 @@ mod tests {
     fn a_request_whose_log_was_lost_fails() {
         assert!(go_after(Saved::Yes, 1).is_ok());
         let waits = go_after(Saved::NotYet, 1);
-        assert!(matches!(waits, Err(Step::Park { seen: 1 })), "{waits:?}");
+        assert!(
+            matches!(waits, Err(Step::Park { seen: 1, .. })),
+            "{waits:?}"
+        );
         let lost = go_after(Saved::Lost, 1);
         let failed = matches!(lost, Err(Step::Done(Reply::Fail(Errno::IO))));
         assert!(failed, "{lost:?}");

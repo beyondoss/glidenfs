@@ -208,7 +208,6 @@ pub struct Counts {
     pub uncut: AtomicU64,
 }
 
-/// One more of `count`: its new total, for the line that says so.
 impl Client {
     /// For an operator: the line to the server.
     pub(crate) fn measure(&self, now: &crate::metrics::Now) {
@@ -223,6 +222,7 @@ impl Client {
     }
 }
 
+/// One more of `count`: its new total, for the line that says so.
 pub(crate) fn counted(count: &AtomicU64) -> u64 {
     count.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
