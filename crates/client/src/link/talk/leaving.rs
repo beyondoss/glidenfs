@@ -34,20 +34,26 @@ impl Talk {
 
     /// Nothing is held, unsent, or still on its way to or from the server.
     pub(in crate::link) fn gone(&self, owner: &Owner) -> bool {
-        // Only the answer to HELLO says what the server holds: an earlier
-        // boot's grants are not known here before it. A link that has ended
-        // hears nothing more.
+        // A link that has ended hears nothing more.
         (self.on.greeting.greeted()
             || matches!(self.on.greeting, Greeting::Dropped)
             || self.ended.is_some())
-            && self.releasing.is_empty()
+            && self.nothing_lent()
+            && owner.holder(|h| h.grants.is_empty() && h.entries.is_empty())
+    }
+
+    /// The server counts no grant as this owner's, and none is on its way: what
+    /// an unmount and a sleep both wait for. True only once HELLO is answered:
+    /// an earlier boot's grants, and one whose answer was lost with its
+    /// connection, are not known here before it.
+    pub(super) fn nothing_lent(&self) -> bool {
+        self.releasing.is_empty()
             // Also what an earlier boot was lent and the server still counts.
             && self.given.is_empty()
             && !self
                 .asked
                 .values()
                 .any(|call| matches!(call.asked, Asked::Grant { .. }))
-            && owner.holder(|h| h.grants.is_empty() && h.entries.is_empty())
     }
 
     /// While leaving, every grant held is one asked back, also one whose

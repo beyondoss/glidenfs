@@ -399,9 +399,10 @@ impl Talk {
         self.sleep = Sleep::Due;
     }
 
-    /// The server has heard of the sleep and of every grant given back.
+    /// The server has heard of the sleep and has every grant back, also one it
+    /// gave while the word was on its way.
     pub(super) fn slept(&self) -> bool {
-        self.sleep == Sleep::Heard && self.releasing.is_empty()
+        self.sleep == Sleep::Heard && self.on.greeting.greeted() && self.nothing_lent()
     }
 
     pub(super) fn woke(&mut self, owner: &Owner, host: &dyn Host, copy: bool) -> io::Result<()> {

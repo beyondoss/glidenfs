@@ -2736,7 +2736,9 @@ through [`Platform`](crates/client/src/platform.rs), which the process holding
 the mount takes before it supervises: `prepare_sleep(patience)` and
 `woke(copy)` write a word into a page of the memory file, on which a thread
 sleeps (a futex), one for up to 127 mounts. A word a dead process had not finished is its
-successor's, and a sleep stands, in every process and link, until `woke`. The
+successor's, and a sleep stands, in every process and link, until `woke`. A
+mount says it may sleep only when the server counts nothing as lent to it and no
+GRANT of its own is out: one answered beside the SLEEP is given back first. The
 server lends a sleeper nothing until WOKE, or a HELLO from a later boot number
 than the one it slept in: a sandbox booted or mounted again says no WOKE. A
 changed counter with no word for 5 s is a copy, also while the mount waits for
