@@ -113,6 +113,8 @@ type Taken<'n> = (ObjectId, &'n [u8], Option<u64>);
 /// remembered folder it makes wrong.
 struct Placed<'n> {
     touched: Vec<Node>,
+    /// The folder an object comes into.
+    into: Vec<Node>,
     /// Folders whose name goes, with all below them.
     moved: Vec<Node>,
     /// Anything else whose name goes.
@@ -159,6 +161,7 @@ impl<'a> Files<'a> {
     /// Where what `touched_by` reaches lies, as grants are placed.
     fn placed<'n>(&self, owners: &Ownership, touched_by: Touch<'n>) -> Result<Placed<'n>> {
         let mut touched = Vec::new();
+        let mut into = Vec::new();
         let mut moved = Vec::new();
         let mut unnamed = Vec::new();
         let mut taking = Vec::new();
@@ -203,9 +206,12 @@ impl<'a> Files<'a> {
                 }
             }
             Touch::Renames(old, new) => {
-                for (dir, name) in [(saved, old), (current, new)] {
+                for (dir, name, target) in [(saved, old, false), (current, new, true)] {
                     let Some(dir) = dir else { continue };
                     let chain = place(dir)?;
+                    if target {
+                        into.push(chain.clone());
+                    }
                     taking.push(chain.clone());
                     touched.push(chain);
                     if let Some((id, chain, folder)) = self.takes_name(dir, name, &mut names)? {
@@ -217,7 +223,9 @@ impl<'a> Files<'a> {
             }
             Touch::Links => {
                 if let Some(dir) = current {
-                    touched.push(place(dir)?);
+                    let chain = place(dir)?;
+                    into.push(chain.clone());
+                    touched.push(chain);
                 }
                 if let Some(id) = saved {
                     let chain = place(id)?;
@@ -229,6 +237,7 @@ impl<'a> Files<'a> {
         }
         Ok(Placed {
             touched,
+            into,
             moved,
             unnamed,
             taking,
@@ -349,6 +358,7 @@ impl<'a> Files<'a> {
             let stamp = owners.parents.stamp();
             let Placed {
                 touched,
+                into,
                 moved,
                 unnamed,
                 taking,
@@ -362,6 +372,7 @@ impl<'a> Files<'a> {
             }
             let reach = Reach {
                 touched,
+                into,
                 moved,
                 unnamed,
                 taking,

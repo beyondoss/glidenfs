@@ -225,7 +225,7 @@ pub proof fn waits_for_what_may_hold_it(
         0 <= g < grants.len(),
         0 <= t < asked.len(),
         !all_need(index) ==> needed_at(grants, index, asked[t]@),
-        in_the_way(grants[g], who, asked[t]@, false),
+        in_the_way(grants[g], who, asked[t]@, false, false),
     ensures
         needs(index[g]),
 {
@@ -268,16 +268,17 @@ pub proof fn no_owner_left(
                 who,
                 (#[trigger] asked[t])@,
                 false,
+                false,
             ),
     ensures
         grants[i].owner == who,
 {
     let g = choose|g: int| 0 <= g < after.len() && after[g] == grants[i];
     if all_need(index) {
-        assert(!in_the_way(after[g], who, asked[0]@, false));
+        assert(!in_the_way(after[g], who, asked[0]@, false, false));
     } else {
         let t = choose|t: int| 0 <= t < asked.len() && (#[trigger] asked[t])@ == grants[i].node@;
-        assert(!in_the_way(after[g], who, asked[t]@, false));
+        assert(!in_the_way(after[g], who, asked[t]@, false, false));
         assert(covers(grants[i].node@, grants[i].node@));
     }
 }

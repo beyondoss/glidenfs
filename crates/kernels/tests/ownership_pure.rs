@@ -293,6 +293,7 @@ fn a_file_of_unknown_folder_meets_every_other_grant() {
             who: OwnerId(who),
             touched: vec![Node::new()],
             moves: false,
+            arrives: false,
             stale: false,
         };
         let (_, out) = server::step(s.clone(), event, Millis(0));
@@ -884,6 +885,7 @@ fn access(s: Server, at: u64) -> (Server, Reply) {
         who: OwnerId(2),
         touched: vec![chain(&[1, 2])],
         moves: false,
+        arrives: false,
         stale: false,
     };
     let (s, out) = server::step(s, event, Millis(at));
@@ -993,6 +995,7 @@ fn own(s: Server, at: u64) -> (Server, Reply) {
         who: OwnerId(1),
         touched: vec![chain(&[1])],
         moves: true,
+        arrives: false,
         stale: false,
     };
     let (s, out) = server::step(s, event, Millis(at));

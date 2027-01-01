@@ -278,6 +278,7 @@ impl Ownership {
         self.index_wanted.store(true, Ordering::Relaxed);
         let reach = Reach {
             touched: vec![Vec::new()],
+            into: Vec::new(),
             moved: Vec::new(),
             unnamed: Vec::new(),
             taking: Vec::new(),

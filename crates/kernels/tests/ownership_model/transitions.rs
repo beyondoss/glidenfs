@@ -355,14 +355,31 @@ impl World {
         } else {
             names.clone()
         };
-        let access = server::Event::Access {
-            who: oid(self.owner(h)),
-            touched,
-            moves: server::moves_below(at.folder()),
-            stale: false,
-        };
+        // As `Table::ask` takes a RENAME or LINK: what it touches, the folder
+        // it brings something into, and what moves; each only once the one
+        // before is admitted.
+        let (source, into) = touched.split_at(1);
+        let (source, into) = (source.to_vec(), into.to_vec());
+        let parts = [
+            (into.clone(), false, false),
+            (into, false, true),
+            (source, at.folder(), false),
+        ];
         let recalled = self.server.recalled.len();
-        let reply = self.serve(access);
+        let mut reply = Reply::Admit;
+        for (touched, folders, arrives) in parts {
+            if touched.is_empty() || reply != Reply::Admit {
+                continue;
+            }
+            reply = self.serve(server::Event::Access {
+                who: oid(self.owner(h)),
+                touched,
+                moves: server::moves_below(folders),
+                arrives,
+                stale: false,
+            });
+            self.arrival_waited |= arrives && reply != Reply::Admit;
+        }
         if s.alone && self.server.recalled.len() > recalled {
             self.broken = Some("a client's own request took back its own folder");
         }
@@ -389,11 +406,55 @@ impl World {
         }
         self.left.writes = self.left.writes.saturating_sub(1);
         self.changed(h as u64, at);
+        if let Some(into) = s.into(h)
+            && self.used_by_others(s, h).contains(&at)
+        {
+            self.landed = Some((at, into));
+        }
         if s.unanswered {
             self.holders[h].flight = Flight::Ran;
         } else {
             self.drop_crossing(h);
         }
+    }
+
+    /// What lies at the server's end in the hands of others than holder `h`:
+    /// open, locked or delegated there, and not a reclaim still owed. A
+    /// deleted file lies nowhere.
+    pub fn used_by_others(&self, s: &Scenario, h: usize) -> Vec<At> {
+        let has = |item| !self.plain_owed.contains(&item);
+        let delegated = self.delegated.filter(|_| has(Item::Delegation));
+        let held = self.plain_open.filter(|_| has(Item::Open));
+        let mut used: Vec<At> = delegated.into_iter().chain(held).collect();
+        let others_lock = self
+            .lock
+            .is_some_and(|by| by != h && !self.holders[by].half.contains(&Item::Lock));
+        if self.plain_locked && has(Item::Lock) || others_lock {
+            used.push(At::F);
+        }
+        for other in (0..s.holders()).filter(|&other| other != h) {
+            let at = s.opened_by(other);
+            if self.opened[other]
+                && !self.holders[other].half.contains(&Item::Open)
+                && !self.deleted_open(other).any(|c| c.at == at)
+            {
+                used.push(at);
+            }
+        }
+        used
+    }
+
+    /// Where `at` lies, as a chain.
+    pub fn lies(&self, at: At) -> Node {
+        let mut chain = at.node();
+        if let Some((moved, into)) = self.landed
+            && chain.starts_with(&moved.node())
+        {
+            let below = chain.split_off(moved.node().len() - 1);
+            chain = into.node();
+            chain.extend(below);
+        }
+        chain
     }
 
     /// The answer of a request that ran: its program is told, and it is over.
@@ -1467,6 +1528,7 @@ impl World {
                     who: oid(self.owner(h)),
                     touched: vec![at.node()],
                     moves: false,
+                    arrives: false,
                     stale: false,
                 });
             }
@@ -1533,6 +1595,7 @@ impl World {
                     who: oid(self.owner(h)),
                     touched: vec![at.node()],
                     moves: false,
+                    arrives: false,
                     stale: false,
                 });
             }
@@ -1594,7 +1657,7 @@ impl World {
     /// but the hidden one, and nothing remembers that.
     fn chain_of(&self, s: &Scenario, at: At, keeper: Option<usize>) -> Node {
         let known = !self.unplaced(s) || self.shown.contains(&self.file(at));
-        let remembered = (known && keeper.is_none()).then(|| at.node());
+        let remembered = (known && keeper.is_none()).then(|| self.lies(at));
         parents::touched(self.links(at), remembered)
     }
 
@@ -1668,6 +1731,7 @@ impl World {
                 who: oid(who),
                 touched,
                 moves: false,
+                arrives: false,
                 stale: false,
             }) == Reply::Admit
     }
@@ -1702,6 +1766,7 @@ impl World {
                 who: oid(who),
                 touched: vec![folder],
                 moves: false,
+                arrives: false,
                 stale: false,
             });
             if looked != Reply::Admit {
@@ -1886,6 +1951,7 @@ impl World {
             who: oid(who),
             touched: vec![from, to],
             moves: true,
+            arrives: false,
             stale: false,
         });
         if reply == Reply::Admit {
@@ -2000,8 +2066,9 @@ impl World {
         }
         let access = server::Event::Access {
             who: oid(self.owner(h)),
-            touched: vec![At::F.node()],
+            touched: vec![self.lies(At::F)],
             moves: false,
+            arrives: false,
             stale: false,
         };
         let taken = self.serve(access) == Reply::Admit
@@ -2121,7 +2188,7 @@ impl World {
 
     /// The chain the server has for the plain client's file.
     fn chain(&self, s: &Scenario, at: At) -> Node {
-        parents::touched(self.links(at), (!s.unplaced).then(|| at.node()))
+        parents::touched(self.links(at), (!s.unplaced).then(|| self.lies(at)))
     }
 
     /// Another client's rename, run and ended; or the folder made there
@@ -2139,6 +2206,7 @@ impl World {
             who: oid(PLAIN),
             touched: vec![At::E.node(), At::D.node()],
             moves: true,
+            arrives: false,
             stale: false,
         }) == Reply::Admit;
         if admitted {
@@ -2166,6 +2234,7 @@ impl World {
                 who: oid(PLAIN),
                 touched: vec![at.node()],
                 moves,
+                arrives: false,
                 stale: false,
             }) == Reply::Admit
         });
@@ -2270,6 +2339,7 @@ impl World {
             who: oid(PLAIN),
             touched,
             moves,
+            arrives: false,
             stale,
         });
         self.again |= reply == Reply::Again;

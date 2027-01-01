@@ -52,6 +52,7 @@ fn access(server: Server, who: u64, node: &[u64], now: Millis) -> (Server, Reply
         who: owner(who),
         touched: vec![chain(node)],
         moves: false,
+        arrives: false,
         stale: false,
     };
     run(server, event, now)
@@ -630,6 +631,7 @@ fn a_name_that_is_not_a_folders_takes_nothing_of_its_senders() {
             who: owner(1),
             touched: vec![Vec::new()],
             moves: moves_below(folder),
+            arrives: false,
             stale: false,
         };
         let (next, reply) = run(server.clone(), event, Millis(0));
@@ -688,6 +690,7 @@ fn a_move_read_before_a_name_was_taken_is_read_again() {
             who: owner(2),
             touched: vec![chain(&[1, 2])],
             moves,
+            arrives: false,
             stale: true,
         };
         let (next, reply) = run(server.clone(), event, Millis(0));

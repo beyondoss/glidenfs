@@ -305,6 +305,9 @@ pub enum Event {
         touched: Vec<Node>,
         /// The request moves or removes what it touches.
         moves: bool,
+        /// `touched` are folders an object comes into, by RENAME or LINK:
+        /// what lands there comes under every grant over them.
+        arrives: bool,
         /// A name was taken away since `touched` was read: what is moved or
         /// removed may be something else by now.
         stale: bool,
@@ -528,10 +531,18 @@ pub open spec fn live(s: Server, owner: OwnerId, number: GrantId) -> bool {
 }
 
 /// Whether `grant` stands in the way of `who` reading, changing or moving
-/// `node`.
-pub open spec fn in_the_way(grant: Grant, who: OwnerId, node: Seq<super::NodeId>, moves: bool) -> bool {
-    (grant.owner != who && (node.len() == 0 || super::covers(grant.node@, node))) || (moves
-        && super::covers(node, grant.node@))
+/// `node`, or bringing an object into it (`arrives`). Its own owner's grant
+/// does too, for what a holder moves in by a plain request may be open or
+/// locked by another, and the holder would answer for it alone.
+pub open spec fn in_the_way(
+    grant: Grant,
+    who: OwnerId,
+    node: Seq<super::NodeId>,
+    moves: bool,
+    arrives: bool,
+) -> bool {
+    ((grant.owner != who || arrives) && (node.len() == 0 || super::covers(grant.node@, node))) || (
+    moves && super::covers(node, grant.node@))
 }
 
 /// The log of `owner` was read from disk when the server started.
@@ -700,7 +711,13 @@ pub fn reload(s: Server, lends: bool) -> (result: Server)
     }
     // A request of no owner's, of a file that may be anywhere.
     let touched: Vec<Node> = vec![Vec::new()];
-    let everything = Event::Access { who: OwnerId(0), touched, moves: false, stale: false };
+    let everything = Event::Access {
+        who: OwnerId(0),
+        touched,
+        moves: false,
+        arrives: false,
+        stale: false,
+    };
     let (s, _) = step(s, everything, Millis(0));
     s
 }
@@ -799,13 +816,19 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
                 chain@.subrange(0, depth as int),
             )) && forall|k: int| 0 <= k < busy@.len() ==> (#[trigger] busy@[k])@.len() > 0),
         // An access runs only with no grant in its way.
-        result.1.reply is Admit ==> (event matches Event::Access { who, touched, moves, stale }
-            && !stale && forall|i: int, t: int|
+        result.1.reply is Admit ==> (event matches Event::Access {
+            who,
+            touched,
+            moves,
+            arrives,
+            stale,
+        } && !stale && forall|i: int, t: int|
             0 <= i < result.0.grants@.len() && 0 <= t < touched@.len() ==> !in_the_way(
                 #[trigger] result.0.grants@[i],
                 who,
                 (#[trigger] touched@[t])@,
                 moves,
+                arrives,
             )),
 {
     assert forall|owner: OwnerId| running(s.logs@, owner) implies #[trigger] has_owner(s.grants@, owner) by {
@@ -846,7 +869,15 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
             }
             out(made)
         },
-        Event::Access { who, touched, moves, stale } => access(s, who, touched, moves, stale, now),
+        Event::Access { who, touched, moves, arrives, stale } => access(
+            s,
+            who,
+            touched,
+            moves,
+            arrives,
+            stale,
+            now,
+        ),
         Event::Change { owner, boot, number, seq, took } => out(
             change(s, owner, boot, number, seq, took),
         ),

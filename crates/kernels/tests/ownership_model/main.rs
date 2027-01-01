@@ -591,6 +591,17 @@ fn exclusive(m: &Owned, w: &World) -> bool {
     })
 }
 
+/// What a GRANT promised stays so: no folder lent has under it what another
+/// client has open, locked or delegated at the server.
+fn lent_apart(m: &Owned, w: &World) -> bool {
+    w.server.grants.iter().all(|g| {
+        let h = World::holder_of(id_of(g.owner));
+        let used = w.used_by_others(&m.0, h).into_iter();
+        let used: Vec<_> = used.map(|at| w.lies(at)).collect();
+        !rules::used_under(&g.node, &used)
+    })
+}
+
 /// Owners whose lease has run out and who still hold something.
 fn silent(w: &World) -> BTreeSet<u64> {
     w.server
@@ -1135,6 +1146,8 @@ impl Model for Owned {
                 w.broken.is_none()
             }),
             Property::always("one owner, and it has seen everything", exclusive),
+            Property::always("what is lent is in no other's use", lent_apart),
+            Property::sometimes(ARRIVAL_WAITED, |_, w: &World| w.arrival_waited),
             Property::always("saved is durable and in order", saved_and_ordered),
             Property::always("a running change is its owner's", running_owned),
             Property::always("lost work is never silent", never_silent),
@@ -1484,6 +1497,7 @@ const CARRIED: &str = "a plain change is placed again once its folder is under a
 const MADE_UNDER: &str = "a claimed move finds a folder lent under its name";
 const ASIDE: &str = "the folder beside the touched file is lent again";
 const ACROSS: &str = "a file not under it is renamed while its owner holds a folder";
+const ARRIVAL_WAITED: &str = "a holder's own rename waits for the folder it goes into";
 const FULL: &str = "the log reaches its cap";
 const LAPSED: &str = "a lapsed owner keeps what nobody wants";
 const ENDED: &str = "an owner silent for a day is ended";

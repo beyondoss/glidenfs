@@ -924,6 +924,7 @@ fn taken_back(far: &Far, folder: u64) -> io::Result<()> {
         who: KernelOwner(99),
         touched: vec![vec![ROOT, NodeId(folder)]],
         moves: false,
+        arrives: false,
         stale: false,
     };
     until("the access", || far.step(access()) == Reply::Admit)
@@ -1094,6 +1095,7 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
                 who: KernelOwner(sandbox.number),
                 touched: vec![vec![ROOT, NodeId(from)], vec![ROOT, NodeId(to)]],
                 moves: true,
+                arrives: false,
                 stale: false,
             };
             if durable.is_ok()

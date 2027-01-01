@@ -353,6 +353,7 @@ fn take_back_with_a_full_log() -> io::Result<()> {
         who: OwnerId(99),
         touched,
         moves: false,
+        arrives: false,
         stale: false,
     };
     assert_eq!(server.step(access, 2), Reply::Wait);
@@ -487,6 +488,7 @@ fn two_holders_cross_into_each_other() -> io::Result<()> {
                         who: sandbox.owner,
                         touched: vec![from.clone(), to.clone()],
                         moves: true,
+                        arrives: false,
                         stale: false,
                     };
                     let ready = sandbox.owned.saved(upto) == Saved::Yes;

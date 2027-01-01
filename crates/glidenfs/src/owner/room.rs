@@ -93,6 +93,7 @@ impl Ownership {
                     who,
                     touched: vec![node],
                     moves: server::moves_below(true),
+                    arrives: false,
                     stale: false,
                 };
                 proceed.extend(table.step(event, now).proceed);

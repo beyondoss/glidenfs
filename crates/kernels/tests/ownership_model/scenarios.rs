@@ -1,7 +1,7 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Third, Use};
 use crate::{
-    ACROSS, ADOPT_IN_GRACE, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CARRIED,
+    ACROSS, ADOPT_IN_GRACE, ARRIVAL_WAITED, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CARRIED,
     CIRCLE, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DIED_BETWEEN, DISK_FILLED,
     DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT,
     KEPT_RECLAIMED, LAPSED, LAPSED_AFTER_CRASH, LATE, LEFT_BEFORE_MOUNT, LENT_AGAIN, LENT_ANEW,
@@ -882,6 +882,25 @@ fn own_rename_of_an_unplaced_file() {
         ..NOTHING
     };
     check(scenario, &[ACROSS]);
+}
+
+/// A holder renames a file another client has locked into a folder it asked
+/// for just before: the grant, given in between, comes back first, and the
+/// folder is not lent over the locked file again. A link is asked the same.
+#[test]
+fn own_rename_into_a_folder_asked_for() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Lock],
+        borders: true,
+        into: [Some(At::E), None],
+        asked: 2,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[ARRIVAL_WAITED]);
 }
 
 /// The worker dies between logging a change and answering it, with the server

@@ -798,6 +798,12 @@ pub struct World {
     pub vanished: bool,
     /// [`Scenario::moves_away`] has moved.
     pub away: bool,
+    /// A holder's rename or link brought the first into the second while
+    /// another had it in use: it lies there now.
+    pub landed: Option<(At, At)>,
+    /// A holder's own rename or link was told to wait for the folder it goes
+    /// into.
+    pub arrival_waited: bool,
     /// What came between two listings of a walk: [`CRASHED_BETWEEN`],
     /// [`MOVED_BETWEEN`]; and [`MOUNTED_BETWEEN`].
     pub between: u8,
@@ -1197,6 +1203,8 @@ impl World {
             names_ended: 0,
             vanished: false,
             away: false,
+            landed: None,
+            arrival_waited: false,
             between: 0,
             asked_vanished: false,
             carried: false,

@@ -33,15 +33,17 @@ impl Table {
         let narrow = unknown > 0 && reach.lost.len() >= unknown;
         let (mut admitted, mut again, mut proceed) = (true, false, Vec::new());
         let parts = [
-            (&reach.touched, false),
-            (&reach.unnamed, false),
-            (&reach.moved, true),
+            (&reach.touched, false, false),
+            (&reach.into, false, true),
+            (&reach.unnamed, false, false),
+            (&reach.moved, true, false),
         ];
-        for (nodes, folders) in parts {
+        for (nodes, folders, arrives) in parts {
             if nodes.is_empty() || !admitted {
                 continue;
             }
-            let asked = if narrow && !stale {
+            // Which file lies where says nothing of a folder one comes into.
+            let asked = if narrow && !stale && !arrives {
                 self.asked_at(who, nodes, &reach.lost, giving)
             } else {
                 nodes.clone()
@@ -53,6 +55,7 @@ impl Table {
                 who,
                 touched: asked,
                 moves: server::moves_below(folders),
+                arrives,
                 stale,
             };
             let out = self.step(event, now);
@@ -97,6 +100,9 @@ impl Table {
 pub(crate) struct Reach {
     /// Names and objects it reads or changes.
     pub(crate) touched: Vec<Node>,
+    /// The folder RENAME or LINK brings an object into, which `touched` has
+    /// too: every grant over it is in the way, the asker's own included.
+    pub(crate) into: Vec<Node>,
     /// Folders it moves or removes, and all below them.
     pub(crate) moved: Vec<Node>,
     /// Anything else it moves or removes, of which only the name goes.
@@ -214,7 +220,11 @@ impl Ownership {
         if unknown > 0 {
             self.index_wanted.store(true, Ordering::Relaxed);
         }
-        if reach.taking.is_empty() && self.looks.admit(pass, client, &reach.touched)? {
+        // The copy passes a holder's own grants: it answers for no arrival.
+        if reach.taking.is_empty()
+            && reach.into.is_empty()
+            && self.looks.admit(pass, client, &reach.touched)?
+        {
             return Ok(true);
         }
         self.end_grace(core)?;

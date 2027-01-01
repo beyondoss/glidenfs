@@ -80,6 +80,14 @@ pub fn brought_back(
     grants.find(|(owner, number)| gone(*owner, *number))
 }
 
+/// What a grant promises for as long as it is held: nothing that `used` says
+/// another client has open, locked or delegated lies at or under `lent`. One
+/// whose folder is not known (the empty chain) is not judged.
+pub fn used_under(lent: &Node, used: &[Node]) -> bool {
+    used.iter()
+        .any(|node| !node.is_empty() && node.starts_with(lent))
+}
+
 /// Whether an ADOPT would say nothing: the link sends none, and takes the
 /// grant as adopted.
 pub fn nothing_to_adopt(opens: usize, locks: usize) -> bool {
