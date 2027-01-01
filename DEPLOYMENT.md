@@ -22,9 +22,9 @@ removes the temporary 2 GiB sparse disk image on exit.
 
 ## Install
 
-Linux only. Starting the server needs util-linux 2.39 or later. The client needs a
-kernel before 6.18.8 and refuses to mount on a later one (ARCHITECTURE.md says
-why).
+Linux only. Starting the server needs util-linux 2.39 or later. The client
+refuses to mount on Linux 6.18.21 and later 6.18 releases, 6.19.11 and later, and
+7.x (ARCHITECTURE.md says why).
 
 ```sh
 cargo build --locked --release -p glidenfs -p glidenfs-client
