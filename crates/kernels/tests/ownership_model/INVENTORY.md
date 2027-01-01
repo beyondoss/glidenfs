@@ -46,6 +46,7 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Index walk | owner/index.rs | `Walk`, `Spoil` | same: `index::walk`, `wants_step` |
 | What a complete index lists | owner/index.rs, volume/entry.rs `link_name`, `move_name` | `listed`; `index_model.rs` for a change beside a walk | every name under the folder: a walk does not end beside a change (`index::walk`) |
 | Whether a holder may claim a change by the names it has | client/src/tree `is_fresh`, mount/own `vouched`, `vouch` | `made`, `MoveAway` | same: `may_claim`; the listing of each folder down to the file is one step |
+| Which folder of a node's record still counts once it is listed | client/src/tree `vouch` | `made`, `Crash` | same: `parents::vouched`; the tree itself is other, see Not covered |
 | Whether an owner's change may run where the file is now | volume/entry.rs `placed` | `change` | same: `reach`; its `Look` answer and the holder's lookup after it are not modelled, only that nothing is refused |
 | A log for a new owner is paid for | calls.rs `grant` `owner_logs` | nothing | no: a resource limit, the answer is no grant |
 
@@ -83,3 +84,83 @@ the replay asks is true of the model by how its world is built.
 `Copy`, `Die`, `Crash`, `Reboot`, `Forget`, `Drift`, `NoWord`, `ADay`, `Vanish`,
 `Swap`, `Look`, `Deliver`, `Dup`, `Drop`: what the world does (platform,
 network, programs), not the code.
+
+## Teeth
+
+Each fault that names a scenario of these models, applied alone, and that
+scenario run. 49 of 49 are caught (50 runs), 0 green. Time is the run without
+the build. The other ownership faults (124) name kernel, client or mount tests
+only and have not been tried against the model.
+
+`mut_ownership_wait_spends_room` was first green (1182 s): the model reached
+the waiting write and had no property for what it took. It has one now (`made`:
+a call told to wait leaves the room of its grants as it was).
+
+| Fault | Scenario | Red by | Seconds |
+|---|---|---|---|
+| `mut_ownership_adopt_asks_in_grace` | `two_reclaim_with_indexes_late_or_given_up_in_time` | every waiter is served | 1 |
+| `mut_ownership_adopt_ungranted` | `kept_files_forgotten` | nothing forbidden happened | 1 |
+| `mut_ownership_adopt_waits_in_grace` | `two_reclaim_with_indexes_late_or_given_up_in_time` | every waiter is served | 1 |
+| `mut_ownership_applied_on_start` | `slow_server` | a running change is its owner's | 2 |
+| `mut_ownership_awaited_leaves` | `answered_again` | nothing forbidden happened | 0 |
+| `mut_ownership_border_local` | `borders` | nothing forbidden happened | 1 |
+| `mut_ownership_crossing_unheld` | `borders` | nothing forbidden happened | 1 |
+| `mut_ownership_earlier_name_claims` | `a_file_moved_while_its_folder_is_not_lent` | nothing forbidden happened | 4 |
+| `mut_ownership_ends_running` | `slow_server` | a running change is its owner's | 2 |
+| `mut_ownership_forgets_open` | `kept_files_forgotten` | a file open and deleted keeps its name | 1 |
+| `mut_ownership_generation_ignored` | `copies` | one owner, and it has seen everything | 0 |
+| `mut_ownership_give_back_early` | `lent_names` | nothing forbidden happened | 1 |
+| `mut_ownership_grace_grants` | `server_restart` | nothing forbidden happened | 0 |
+| `mut_ownership_grant_cooled` | `company` | nothing forbidden happened | 0 |
+| `mut_ownership_grant_keeps_lapsed` | `locks` | one owner, and it has seen everything | 14 |
+| `mut_ownership_index_ends_beside_a_change` | `a_complete_index_misses_no_name` | a complete index lists the file | 0 |
+| `mut_ownership_keeps_unspent` | `kept_files` | nothing forbidden happened | 1 |
+| `mut_ownership_lapsed_taken` | `cut_nobody_minds` | nothing is lost without a cause | 1 |
+| `mut_ownership_lease_unchecked` | `pauses` | nothing forbidden happened | 1 |
+| `mut_ownership_lends_in_state_grace` | `a_server_without_its_table` | nothing forbidden happened | 0 |
+| `mut_ownership_lend_unrecorded` | `lent_names` | nothing forbidden happened | 1 |
+| `mut_ownership_listing_forgets_unsaved` | `restart_with_room` | nothing forbidden happened | 1 |
+| `mut_ownership_lock_silent` | `locks` | a lock is never silently gone | 3 |
+| `mut_ownership_loss_silent` | `lossy` | every waiter is served | 2 |
+| `mut_ownership_moving_above_lent` | `running_move` | one owner, and it has seen everything | 0 |
+| `mut_ownership_numbers_restart` | `server_restart` | nothing forbidden happened | 1 |
+| `mut_ownership_outlives_lease` | `drift` | nothing forbidden happened | 1 |
+| `mut_ownership_plain_passes` | `sharing` | one owner, and it has seen everything | 0 |
+| `mut_ownership_postponed_takes_position` | `postponed` | saved is durable and in order | 0 |
+| `mut_ownership_ran_forgotten` | `a_crash_with_a_request_at_the_server` | nothing forbidden happened | 0 |
+| `mut_ownership_recall_unknown_kept` | `pauses` | an announced pause completes | 0 |
+| `mut_ownership_record_alone_claims` | `a_file_moved_and_the_worker_restarted` | nothing forbidden happened | 1 |
+| `mut_ownership_release_undrained` | `mapped_writes` | nothing forbidden happened | 0 |
+| `mut_ownership_reload_ends_grants` | `a_restart_that_lends_no_more` | nothing forbidden happened | 1 |
+| `mut_ownership_reload_keeps_table_room` | `restart_with_room` | nothing forbidden happened | 2 |
+| `mut_ownership_set_aside_awaited` | `answered_again` | nothing forbidden happened | 1 |
+| `mut_ownership_sleep_outlives_boot` | `slept_then_booted` | never reaches "a mount booted over its sleep is lent a folder under its id" (no property breaks) | 6 |
+| `mut_ownership_sleep_outlives_boot` | `slept_then_mounted_again` | never reaches "a mount booted over its sleep is lent a folder under its id" (no property breaks) | 4 |
+| `mut_ownership_stale_move_answered` | `a_name_that_changes_under_a_move` | never reaches "a move reads its name again" (no property breaks) | 0 |
+| `mut_ownership_synced_before_room` | `short_room` | nothing forbidden happened | 0 |
+| `mut_ownership_taken_name_lent` | `a_name_that_changes_under_a_move` | nothing forbidden happened | 0 |
+| `mut_ownership_unplaced_admitted` | `unplaced` | nothing forbidden happened | 0 |
+| `mut_ownership_unplaced_busy_lent` | `unplaced` | nothing forbidden happened | 0 |
+| `mut_ownership_wait_spends_room` | `limits` | nothing forbidden happened | 4 |
+| `mut_ownership_worker_loses_answered` | `holder_crash` | saved is durable and in order | 1 |
+| `owner_removed_folder_placed` | `a_removed_folder_is_not_lent` | nothing forbidden happened | 0 |
+| `owner_taken_name_not_looked_again` | `a_folder_made_and_lent_under_a_move` | nothing forbidden happened | 0 |
+| `own_remount_keeps_number` | `remount_and_server` | saved is durable and in order | 2 |
+| `own_renewed_before_gone` | `renewal_of_a_grant_gone` | nothing forbidden happened | 0 |
+| `own_welcome_compares_nothing` | `crash_and_a_lost_message` | never reaches "a HELLO's answer names a grant whose reply was lost" (no property breaks) | 23 |
+
+Caught only because a witness is never reached: `mut_ownership_sleep_outlives_boot`
+(the folder is never lent to the booted mount) and
+`mut_ownership_stale_move_answered` (the move never reads its name again). The
+model has no property for what a stale answer to a move would do.
+
+## Not covered
+
+- The client's tree is two facts about one file: whether it has the name, and
+  whether the record still gives the folder. No second parent or second name in
+  the record, and no rename of a folder in the tree itself.
+- The listings of every folder down to the file are one step: no crash or move
+  between two of them.
+- The guest kernel knows the moved file from the start, opened or not.
+- No remount or reboot beside a move by another client.
+- The 124 faults above.

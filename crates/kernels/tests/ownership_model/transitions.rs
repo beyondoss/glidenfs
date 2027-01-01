@@ -1365,6 +1365,11 @@ impl World {
             kind,
         };
         let (next, answer) = self.asked_of(h, call);
+        // What waits is asked again: what it took, it would take again.
+        let room = |h: &holder::Holder| h.grants.iter().map(|g| g.room).collect::<Vec<_>>();
+        if answer == Answer::Wait && room(&next) != room(&self.holders[h].h) {
+            self.broken = Some("a call told to wait took room from its grant");
+        }
         let lost = next.lost;
         // Such a delete gives the grant back, to be made at the server.
         self.past |= full && !matches!(answer, Answer::Local) && !lent(&next);
