@@ -41,6 +41,8 @@ It needs Linux and root, and makes its volumes on the machine's own disk.
 * What those classes do not say: lines, not expressions, are counted, so a changed closure or guard's body may not have run where its line
   did. **changed** includes other legal answers from another schedule: a bug that only makes calls slow or adds one shows there.
 * `stories/`: stories of bugs that were fixed, each written from its fix. Those of mounts are in `stories/mount/` (`sim/go.sh mount script FILE...`).
+  Two there are open faults of the client, and still break: `reboot-kill-unsent.json` (a client killed while it takes up the log of the boot before
+  never starts again) and `reboot-reads-unsent.json` (after a reboot a program is answered by the server before the log has reached it).
 
 Not simulated: the disk is a real file system, so a rare failure does not play again from its seed (failed stories are kept in
 `sim/failures/`), and there is no loss of power. Tables are never full.
