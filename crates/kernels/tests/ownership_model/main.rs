@@ -1189,6 +1189,7 @@ impl Model for Owned {
             Property::sometimes(LOST, |_, w: &World| w.holders.iter().any(|s| s.h.lost)),
             Property::sometimes(REVOKED, |_, w: &World| w.holders[0].no_session),
             Property::sometimes(ALONE, |_, w: &World| !w.holders[0].h.locks.is_empty()),
+            Property::sometimes(LET_GO, |_, w: &World| w.let_go_lent),
             Property::sometimes(HANDED, |_, w: &World| {
                 w.holders[0].locked && w.lock == Some(0) && w.server.recalled.len() == 1
             }),
@@ -1472,6 +1473,7 @@ const LOST: &str = "a holder reports loss";
 const REVOKED: &str = "a lock is revoked";
 const ALONE: &str = "a lock is held without the server";
 const HANDED: &str = "a local lock is taken at the server on recall";
+const LET_GO: &str = "a lock at the server is let go with its folder lent";
 const RACED: &str = "a move reads its name again";
 const VANISHED: &str = "a folder with no name is asked for";
 const RUNS_SWAPPED: &str = "a move runs on a name that shows another folder";

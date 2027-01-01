@@ -49,6 +49,8 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Which folder of a node's record still counts once it is listed | client/src/tree `vouch` | `walked`, `Crash` | same: `parents::vouched`; the tree itself is other, see The walk down to an open file |
 | Whether an owner's change may run where the file is now | volume/entry.rs `placed` | `change` | same: `reach`; its `Look` answer and the holder's lookup after it are not modelled, only that nothing is refused |
 | Whether a plain request is read again before it is asked | owner/plain.rs `ask_table`, looks.rs `admit` | `plain`, `Carry` | same: `parents::read_again`; when a request stamps its own folder move (gate.rs, once admitted) is not modelled, the mount stories hold it; no real run holds a request in the gap |
+| Where a lock call through an open the server has is answered | client/src/mount/own/locks.rs `through_server` | `lock`, `unlock` with `served_open` | same: `lock_through`, whose `usable` the model always says yes to: a lost open is not modelled |
+| Whether such a program's first lock waits for its folder | locks.rs `await_lending`, ownership/asks.rs `lately` | the model asks and locks in any order | no: waiting only has less happen |
 | A log for a new owner is paid for | calls.rs `grant` `owner_logs` | nothing | no: a resource limit, the answer is no grant |
 
 ## Client
@@ -89,7 +91,7 @@ network, programs), not the code.
 ## Teeth
 
 Each fault that names a scenario of these models, applied alone, and that
-scenario run. 49 of 49 are caught (50 runs), 0 green. Time is the run without
+scenario run. 50 of 50 are caught (51 runs), 0 green. Time is the run without
 the build. The other ownership faults (124) name kernel, client or mount tests
 only and have not been tried against the model.
 
@@ -122,6 +124,7 @@ a call told to wait leaves the room of its grants as it was).
 | `mut_ownership_lend_unrecorded` | `lent_names` | nothing forbidden happened | 1 |
 | `mut_ownership_listing_forgets_unsaved` | `restart_with_room` | nothing forbidden happened | 1 |
 | `mut_ownership_lock_silent` | `locks` | a lock is never silently gone | 3 |
+| `mut_ownership_lets_go_here_beside_the_server` | `opened_at_the_server` | nothing forbidden happened | 0 |
 | `mut_ownership_loss_silent` | `lossy` | every waiter is served | 2 |
 | `mut_ownership_moving_above_lent` | `running_move` | one owner, and it has seen everything | 0 |
 | `mut_ownership_numbers_restart` | `server_restart` | nothing forbidden happened | 1 |
@@ -193,4 +196,6 @@ too.
   with it. A slot that counted a refused request is answered MISORDERED and
   stepped back (`nfs::decide`), so the fault now costs a round trip and hangs
   nothing.
+- A file the holder opened at the server is modelled by its locks alone
+  (`opened_at_the_server`): not its open at a server restart or a copy.
 - The 124 faults above.

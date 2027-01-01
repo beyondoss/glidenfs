@@ -32,7 +32,7 @@ use crate::{
     sync::lock,
     tree::{self, Handle, ROOT},
 };
-use glidenfs_kernels::ownership::{NodeId, holder::WriteBack};
+use glidenfs_kernels::ownership::{GrantId, NodeId, holder::WriteBack};
 use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
 use std::{
@@ -163,6 +163,9 @@ struct Served {
     /// A call through it made a grant be given back: no folder above its file
     /// is asked for while it is open. Memory only: a successor finds out again.
     gave_back: bool,
+    /// The grant under which the guest kernel last dropped the file's pages
+    /// for a lock taken here. Memory only: a successor drops them again.
+    dropped_under: Option<GrantId>,
 }
 
 impl Served {
@@ -170,6 +173,7 @@ impl Served {
         Self {
             node,
             gave_back: false,
+            dropped_under: None,
         }
     }
 }

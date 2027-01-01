@@ -2247,10 +2247,32 @@ until whoever waits has sat out a lease.
 
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. Adoption hands the
-opens and locks to the server before the grant goes. A lock through an open the
-server has is the server's, so it gives the grant back; after that no folder
-above that file is asked for while the open lives, so that a program that keeps
-such an open (a log daemon) has plain NFS speed there and no hand-over per call.
+opens and locks to the server before the grant goes.
+
+**A file opened at the server and locked while it is lent.** Its lock is the
+holder's too ([`lock_through`](crates/kernels/src/ownership/mod.rs)). The holder
+lists it under the open the server has; the open stays where it is, and the lock
+goes to the server with its grant. The guest kernel drops the file's pages once
+a grant, before the first such lock. While the server holds a lock of the file
+for this mount (taken before the grant), a lock that only lets go goes to the
+server and the grant stays; any other gives the grant back. So does a lock call
+through an open the server does not have, if the server holds a lock of the
+same program's: no program's locks of one file are both the holder's and the
+server's. A call about such an open that the
+server is to answer has the grant given back first, and so does a rename, unlink
+or link of its file. A restarted server is given the open back without the
+holder's locks. A copy of the machine takes the open as lost, as it does any
+open with a lock the server does not have.
+
+So that a grant does not meet a lock already at the server, a program's first
+lock of a file opened at the server waits while its folder is asked for,
+holding nothing, and no longer than 1 s after the asking. A grant that is
+answered later, or asked while the program holds a lock, is given back at the
+program's next lock that takes one, and the folder may be asked for again.
+
+A call through an open of the server's that reaches outside the grant (a change
+of a file the holder cannot vouch for) gives the grant back; no folder above
+that file is then asked for while the open lives.
 When a folder that may be asked for is due is
 [`asks`](crates/kernels/src/ownership/asks.rs): once in five seconds unless a
 grant has been given back since, and none for five seconds after one given back

@@ -388,6 +388,13 @@ impl Talk {
         }
     }
 
+    /// Whether a GRANT of `folder` is to be sent or is out.
+    pub(super) fn asking(&self, folder: Handle) -> bool {
+        let out =
+            |call: &Call| matches!(call.asked, Asked::Grant { folder: of, .. } if of == folder);
+        self.wanted.contains(&folder) || self.asked.values().any(out)
+    }
+
     pub(super) fn sleep(&mut self) {
         self.sleep = Sleep::Due;
     }

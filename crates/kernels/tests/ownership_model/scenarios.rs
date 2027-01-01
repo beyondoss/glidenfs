@@ -5,11 +5,11 @@ use crate::{
     CIRCLE, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DIED_BETWEEN, DISK_FILLED,
     DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT,
     KEPT_RECLAIMED, LAPSED, LAPSED_AFTER_CRASH, LATE, LEFT_BEFORE_MOUNT, LENT_AGAIN, LENT_ANEW,
-    LENT_AWAKE, LINKED_BACK, LOCAL, LOST, MADE_UNDER, MOVED_AWAY, MOVED_BETWEEN_LISTINGS, OPEN,
-    PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED, RECLAIMED_LENT, RECOVERED,
-    REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS,
-    RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED, STOPPED_LENDING, STREAMED,
-    TABLE_GONE, TAKEN_HALF, TWO, UNTOLD, VANISHED, WALKED, check,
+    LENT_AWAKE, LET_GO, LINKED_BACK, LOCAL, LOST, MADE_UNDER, MOVED_AWAY, MOVED_BETWEEN_LISTINGS,
+    OPEN, PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED, RECLAIMED_LENT,
+    RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST, RESTARTED,
+    RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED,
+    STOPPED_LENDING, STREAMED, TABLE_GONE, TAKEN_HALF, TWO, UNTOLD, VANISHED, WALKED, check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -383,6 +383,25 @@ fn locks() {
         ..NOTHING
     };
     check(scenario, &[SERVED, REVOKED, ALONE, HANDED]);
+}
+
+/// A holder whose program opened `f` at the server and locks it: its locks are
+/// the holder's once the folder is lent, and one taken at the server before is
+/// let go there.
+#[test]
+fn opened_at_the_server() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Lock],
+        asked: 2,
+        ticks: 2,
+        locks: [2, 0],
+        served_open: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SERVED, ALONE, HANDED, LET_GO]);
 }
 
 /// Two programs that lock: one owns the folder, the other asks the server.

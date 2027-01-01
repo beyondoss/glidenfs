@@ -64,6 +64,7 @@ impl Mount {
         let Some(about) = route::about(asked.node, call) else {
             return Ok(None);
         };
+        self.await_lending(asked, call)?;
         let owned = match self.ruled_about(asked.unique, &about)? {
             Ruling::Owned => self.local(asked, call, &about)?,
             Ruling::Server => {
@@ -181,9 +182,17 @@ impl Mount {
     /// with its grant, or forgotten if this closes it.
     fn at_server(&self, asked: &mut Asked<'_, '_>, call: &Call<'_>) -> Owned {
         let moved = self.taken(asked.node, call);
+        // Nor may a lock taken here stay behind: none is listed with lending
+        // off, and nothing is then looked for.
+        let listed = !self.owner.holder(|h| h.locks.is_empty());
         let of_moved = |node| moved.contains(&Some(NodeId(node)));
         // A write back, or a call that holds them, cannot wait for them.
         let behind = self.write_back_of(asked.unique) != WriteBack::Apart;
+        if listed {
+            for node in moved.into_iter().flatten() {
+                self.give_lent_locks(node, behind)?;
+            }
+        }
         if moved.iter().any(Option::is_some) {
             for open in self.client.locals_of(of_moved) {
                 self.give_back(open.grant, behind)?;
@@ -199,6 +208,9 @@ impl Mount {
             return Ok(None);
         };
         let Some(open) = self.client.local(id) else {
+            if listed {
+                self.through_lent(asked, call, id, behind)?;
+            }
             return Ok(None);
         };
         match call {
@@ -215,6 +227,51 @@ impl Mount {
         Ok(None)
     }
 
+    /// Before a call goes to the server through an open it has, with locks
+    /// taken here: what it lets go is let go here, and what it asks of the
+    /// server's locks waits until the server has ours.
+    fn through_lent(
+        &self,
+        asked: &Asked<'_, '_>,
+        call: &Call<'_>,
+        id: OpenId,
+        behind: bool,
+    ) -> Result<(), Step> {
+        match *call {
+            Call::Release { .. } => {
+                for locks in self.client.taken_under(id) {
+                    self.forget_locks(id, locks.owner)?;
+                }
+                Ok(())
+            }
+            Call::Flush { owner, .. } => {
+                self.release_of(asked.node, nfs::LockOwner(owner), nfs::ALL)
+            }
+            Call::Setlk { .. } | Call::Getlk { .. } => self.give_lent_locks(asked.node, behind),
+            _ => Ok(()),
+        }
+    }
+
+    /// Have every grant under which a lock of `node` was taken through an open
+    /// of the server's given to it.
+    fn give_lent_locks(&self, node: NodeId, behind: bool) -> Result<(), Step> {
+        let handle = self.owner.state().named(node);
+        let Some(handle) = handle else { return Ok(()) };
+        for open in self.client.lent_opens(Some(&handle.0)) {
+            for locks in open.locks {
+                let under = self.owner.holder(|h| {
+                    let mut listed = h.locks.iter();
+                    let lock = listed.find(|l| l.id.0 == locks.name);
+                    lock.map(|l| l.number)
+                });
+                if let Some(number) = under {
+                    self.give_back(number, behind)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Give the server the open it does not have, of the file `node`.
     fn give_open(
         &self,
@@ -225,12 +282,10 @@ impl Mount {
         let handle = held(&self.owner.state(), node)?;
         let ran = || self.ran(asked.unique);
         let once = nfs::Unique(asked.unique);
-        let (given, _) = self
-            .client
+        self.client
             .request(once, &ran)
             .for_program(super::waiter(asked.request))
-            .open_handle(&open.cred, &handle.0, open.access)?;
-        self.client.adopt_as(open.id, given)?;
+            .give(open.id, &open.cred, &handle.0, open.access)?;
         Ok(())
     }
 

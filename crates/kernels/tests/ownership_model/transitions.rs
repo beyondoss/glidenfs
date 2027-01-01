@@ -3,7 +3,7 @@ use glidenfs_kernels::ownership::parents::{Reach, may_claim, reach, vouched};
 use glidenfs_kernels::ownership::room::{
     Disk, Promise, SHARE, Takes, left_of, listing, low, raised, rooms_reloaded, takes,
 };
-use glidenfs_kernels::ownership::{Adopts, adopts, grace_over};
+use glidenfs_kernels::ownership::{Adopts, Through, adopts, grace_over, lock_through};
 use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
@@ -75,7 +75,7 @@ impl World {
             Action::Sweep(owner) => w.sweep(owner),
             Action::Border(h, at) => w.border(s, h, at),
             Action::Lock(h) => w.lock(s, h),
-            Action::Unlock(h) => w.unlock(h),
+            Action::Unlock(h) => w.unlock(s, h),
             Action::Relock(h) => {
                 let id = LockId(u64::from(w.holders[h].taken));
                 w.relock(s, h, Kind::Lock { id });
@@ -1951,8 +1951,23 @@ impl World {
         };
     }
 
+    /// Where a lock call of `h`'s program on `f` is answered, made through an
+    /// open the server has, and the grant over `f`: `None` where there is no
+    /// such open or `f` is not lent.
+    fn through(&self, s: &Scenario, h: usize, lets_go: bool) -> Option<(Through, GrantId)> {
+        let mut grants = self.holders[h].h.grants.iter();
+        let grant = grants.find(|g| g.recalled.is_none() && is_covered(&g.node, &At::F.node()))?;
+        let locked_there = self.lock == Some(h);
+        s.served_open
+            .then(|| (lock_through(true, locked_there, lets_go), grant.number))
+    }
+
     /// An owned file is locked by its holder alone; any other at the server.
     fn lock(&mut self, s: &Scenario, h: usize) {
+        if let Some((Through::GiveBack, number)) = self.through(s, h, false) {
+            self.tell(h, holder::Event::Yield { number });
+            return;
+        }
         let id = u64::from(self.holders[h].taken) + 1;
         let (next, answer) = self.answer(s, h, At::F, Kind::Lock { id: LockId(id) });
         self.holders[h].h = next;
@@ -1968,6 +1983,11 @@ impl World {
                     self.holders[h].locked = true;
                 }
                 self.tell(h, holder::Event::Crossed { id });
+            }
+            // The open is there: the lock alone is asked for.
+            Answer::Server if s.served_open && self.server_lock(h) => {
+                self.holders[h].taken += 1;
+                self.holders[h].locked = true;
             }
             _ => {}
         }
@@ -2019,8 +2039,25 @@ impl World {
         }
     }
 
-    fn unlock(&mut self, h: usize) {
+    fn unlock(&mut self, s: &Scenario, h: usize) {
         let id = LockId(u64::from(self.holders[h].taken));
+        match self.through(s, h, true) {
+            // Here, what is not listed is let go nowhere else.
+            Some((Through::Here, _)) if !self.holders[h].h.locks.iter().any(|l| l.id == id) => {
+                self.holders[h].stolen = false;
+                self.holders[h].locked = false;
+                if self.lock == Some(h) {
+                    self.broken = Some("a lock let go was left at the server");
+                }
+                return;
+            }
+            Some((Through::AtServer, _)) => self.let_go_lent = true,
+            Some((Through::GiveBack, number)) => {
+                self.tell(h, holder::Event::Yield { number });
+                return;
+            }
+            Some((Through::Here, _)) | None => {}
+        }
         let call = Call {
             id: OTHER,
             names: Vec::new(),

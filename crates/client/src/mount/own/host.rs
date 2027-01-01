@@ -390,6 +390,32 @@ impl Side {
                     }));
             }
         }
+        // Locks of an open the server has: those listed under this grant, which
+        // the holder unlists when it is told they are adopted.
+        let listed: HashSet<u64> = {
+            let holder = state.owned.holder();
+            let under = holder.locks.iter();
+            let under = under.filter(|l| l.number == number || l.linked);
+            under.map(|l| l.id.0).collect()
+        };
+        if listed.is_empty() {
+            return adoption;
+        }
+        for open in self.client().lent_opens(None) {
+            if self.client().lost(open.id) {
+                continue;
+            }
+            for locks in open.locks.iter().filter(|l| listed.contains(&l.name)) {
+                let ranges = locks.held.iter();
+                adoption.locks.extend(ranges.map(|range| AdoptLock {
+                    open: open.id.0,
+                    owner: locks.owner.0,
+                    offset: range.lo,
+                    length: (range.hi - range.lo).saturating_add(1),
+                    write: range.write,
+                }));
+            }
+        }
         adoption
     }
 
