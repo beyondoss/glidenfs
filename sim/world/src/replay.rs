@@ -319,6 +319,12 @@ impl Check {
     }
 
     fn stepped(&mut self, table: &Server, reply: &Reply) {
+        if let (Reply::Granted { number, .. }, Some((_, owner))) = (reply, &self.host.event) {
+            let owner = *owner;
+            if self.machines.iter().any(|m| m.asleep && m.owner == Some(owner)) {
+                self.broke("lent-to-a-sleeper", || format!("owner {owner:x} grant {}", number.0));
+            }
+        }
         let again = matches!(*reply, Reply::Position { .. } | Reply::Failed { .. });
         if again && self.host.event.as_ref().is_some_and(|(kind, _)| kind == "Change") {
             self.reached.insert("a change sent again to a server that had run it");
@@ -326,12 +332,7 @@ impl Check {
         let host = &mut self.host;
         if let Some((kind, owner)) = host.event.take() {
             match *reply {
-                Reply::Granted { number, .. } => {
-                    host.unsaved_grants.insert((owner, number.0));
-                    if self.machines.iter().any(|m| m.asleep && m.owner == Some(owner)) {
-                        self.broke("lent-to-a-sleeper", || format!("owner {owner:x} grant {}", number.0));
-                    }
-                }
+                Reply::Granted { number, .. } => drop(host.unsaved_grants.insert((owner, number.0))),
                 Reply::Adopted { number } => drop(host.adopted.insert((owner, number.0))),
                 Reply::Renewed { number } => drop(host.renewed.insert((owner, number.0))),
                 Reply::Apply { seq } => drop(host.applying.insert(owner, (seq.0, false))),
