@@ -57,3 +57,13 @@ pub unsafe extern "C" fn sim_client_run(fuse: i32, memory: i32, port: u16, machi
         }
     }
 }
+
+/// Have `watch` hear what this copy's holder and owner link do.
+///
+/// # Safety
+/// `watch` is of the same build as this library.
+#[unsafe(no_mangle)]
+#[allow(improper_ctypes_definitions, reason = "both ends are one build")]
+pub unsafe extern "C" fn sim_client_watch(watch: glidenfs_client::probe::Lending) {
+    glidenfs_client::probe::lending(watch);
+}

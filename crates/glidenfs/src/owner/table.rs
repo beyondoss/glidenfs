@@ -1,5 +1,6 @@
 //! The table's own steps, and what it says of its owners.
 use super::*;
+use crate::watch::Fact;
 
 impl Table {
     /// The owners that hold a grant, each with its client. Not `peers`: an
@@ -67,8 +68,16 @@ impl Table {
         let (held, cause) = (refusal::held(&self.server), refusal::cause(&event));
         let logs: Vec<OwnerId> = self.server.logs.iter().map(|log| log.owner).collect();
         let fenced: Vec<OwnerId> = self.fenced().collect();
+        crate::watch::tell(&Fact::Step {
+            table: &self.server,
+            event: &event,
+        });
         let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
         self.server = server;
+        crate::watch::tell(&Fact::Stepped {
+            table: &self.server,
+            reply: &out.reply,
+        });
         self.report_overdue(&fenced, now);
         let left = &self.server.logs;
         self.gone.extend(

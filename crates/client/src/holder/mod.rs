@@ -11,7 +11,7 @@
 //! server has the log and then goes to it.
 use crate::{
     kept::{Held, Kept, Records, Slot},
-    probe::{self, Point},
+    probe::{self, Lent, Point},
     ring::{self, Entry, Leaving, Located, Plan, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
@@ -108,6 +108,10 @@ impl Owned {
         };
         if resumed {
             owned.rebuild()?;
+            probe::lent(&Lent::Opened {
+                holder: &owned.holder,
+                resumed,
+            });
             owned.event(Event::WorkerRestarted, clock)?;
         } else {
             owned.after_guest(clock)?;
@@ -121,11 +125,19 @@ impl Owned {
     fn after_guest(&mut self, clock: Clock) -> io::Result<()> {
         let oldest = self.ring.stamps().next().map(|s| s.position);
         let (Some(first), Some(kept)) = (oldest, self.ring.last()) else {
+            probe::lent(&Lent::Opened {
+                holder: &self.holder,
+                resumed: false,
+            });
             return Ok(());
         };
         let base = Position(first.0.saturating_sub(1));
         (self.holder.base, self.holder.applied, self.holder.written) = (base, base, base);
         self.rebuild()?;
+        probe::lent(&Lent::Opened {
+            holder: &self.holder,
+            resumed: false,
+        });
         crate::log(format_args!(
             "sending again what the last mount logged, positions {} to {}",
             first.0, kept.0
@@ -212,9 +224,16 @@ impl Owned {
         let write_back = asked.write_back;
         let drained = |h: &Holder| h.grants.iter().filter(|g| g.drained).count();
         let (given, waited) = (self.holder.given, drained(&self.holder));
+        probe::lent(&Lent::Call {
+            holder: &self.holder,
+        });
         let holder = std::mem::replace(&mut self.holder, placeholder());
         let (holder, answer) = holder::call(holder, asked, clock);
         self.holder = holder;
+        probe::lent(&Lent::Stepped {
+            holder: &self.holder,
+            tell: None,
+        });
         say_given(given, self.holder.given);
         if drained(&self.holder) > waited {
             self.say_behind();
@@ -319,9 +338,17 @@ impl Owned {
     /// Take a message, and keep what it changed.
     pub fn event(&mut self, event: Event, clock: Clock) -> io::Result<Tell> {
         let given = self.holder.given;
+        probe::lent(&Lent::Event {
+            holder: &self.holder,
+            event: &event,
+        });
         let holder = std::mem::replace(&mut self.holder, placeholder());
         let (holder, tell) = holder::step(holder, event, clock);
         self.holder = holder;
+        probe::lent(&Lent::Stepped {
+            holder: &self.holder,
+            tell: Some(tell),
+        });
         say_given(given, self.holder.given);
         self.keep()?;
         Ok(tell)
@@ -331,10 +358,17 @@ impl Owned {
     /// ([`holder::lend`]). Nothing is kept for it: a successor takes every
     /// name as lent when it starts.
     pub fn lend(&mut self, names: &[Node], opened: Option<GrantId>, clock: Clock) -> bool {
+        probe::lent(&Lent::Lend {
+            holder: &self.holder,
+        });
         let holder = std::mem::replace(&mut self.holder, placeholder());
         let names = names.to_vec();
         let (holder, lent) = holder::lend(holder, &names, opened, clock);
         self.holder = holder;
+        probe::lent(&Lent::Stepped {
+            holder: &self.holder,
+            tell: None,
+        });
         lent
     }
 

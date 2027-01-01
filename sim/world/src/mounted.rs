@@ -21,12 +21,21 @@ const LINKS: u16 = 3000;
 /// The most blocks a looker reads of a file: more than a story appends.
 const MOST: u64 = 200;
 
-struct Image(LayOut, Run);
+/// `sim_client_watch` of `client-node`.
+type Watch = unsafe extern "C" fn(glidenfs_client::probe::Lending);
+
+struct Image(LayOut, Run, Watch);
 
 fn load(lib: &Path, n: usize) -> Result<Image, String> {
-    let found = server::own_copy(lib, &format!("client-{n}"), &[c"sim_client_lay_out", c"sim_client_run"])?;
+    let found = server::own_copy(lib, &format!("client-{n}"), &[c"sim_client_lay_out", c"sim_client_run", c"sim_client_watch"])?;
     // SAFETY: those symbols have these signatures.
-    Ok(unsafe { Image(std::mem::transmute::<*mut c_void, LayOut>(found[0]), std::mem::transmute::<*mut c_void, Run>(found[1])) })
+    Ok(unsafe {
+        Image(
+            std::mem::transmute::<*mut c_void, LayOut>(found[0]),
+            std::mem::transmute::<*mut c_void, Run>(found[1]),
+            std::mem::transmute::<*mut c_void, Watch>(found[2]),
+        )
+    })
 }
 
 /// One machine: its kernel, and the client's side of the mount, which outlives the client's processes.
@@ -103,6 +112,8 @@ impl Machine {
         self.starts += 1;
         self.runs = true;
         let (run, device, memory, number) = (image.1, self.device.as_raw_fd(), self.memory, self.number);
+        // SAFETY: the watcher's types are of one build.
+        unsafe { (image.2)(crate::replay::MACHINES[usize::from(number)]) };
         simos::spawn_in(self.proc(), move || {
             // SAFETY: the mount outlives the story.
             let ended = unsafe { run(device, memory, LINKS + u16::from(number), number) };

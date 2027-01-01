@@ -54,6 +54,12 @@ mod sync;
 #[cfg(test)]
 mod testing;
 mod wake;
+/// What the lending table does, for the simulator.
+#[cfg(feature = "fixture")]
+pub mod watch;
+#[cfg(not(feature = "fixture"))]
+#[path = "watch_off.rs"]
+mod watch;
 
 mod rpc;
 mod server;
