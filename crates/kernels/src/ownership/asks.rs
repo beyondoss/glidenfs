@@ -41,6 +41,12 @@ impl<T: Copy + Sub<Output = Duration>> Asks<T> {
         self.own.1.is_some_and(|at| now - at < ASKED)
     }
 
+    /// Whether `folder` was last asked for less than `within` ago.
+    pub fn lately(&self, folder: NodeId, within: Duration, now: T) -> bool {
+        let before = self.folders.get(&folder);
+        before.is_some_and(|&(at, _)| now - at < within)
+    }
+
     /// Whether `folder` is to be asked for now, `given` grants having been
     /// given back, `own` of them for calls of our own. It is noted if so.
     ///

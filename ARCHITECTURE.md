@@ -2262,10 +2262,11 @@ or link of its file. A restarted server is given the open back without the
 holder's locks. A copy of the machine takes the open as lost, as it does any
 open with a lock the server does not have.
 
-So that a grant does not meet a lock already at the server, no folder is asked
-for above a file the server holds a lock of, and a program's first lock of a file
-opened at the server waits while its folder is asked for, at most 1 s, holding
-nothing. A grant asked before a lock and answered after it is still given back.
+So that a grant does not meet a lock already at the server, a program's first
+lock of a file opened at the server waits while its folder is asked for,
+holding nothing, and no longer than 1 s after the asking. A grant that is
+answered later, or asked while the program holds a lock, is given back at the
+program's next lock that takes one, and the folder may be asked for again.
 
 A call through an open of the server's that reaches outside the grant (a change
 of a file the holder cannot vouch for) gives the grant back; no folder above

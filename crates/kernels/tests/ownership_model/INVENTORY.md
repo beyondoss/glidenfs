@@ -50,7 +50,7 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Whether an owner's change may run where the file is now | volume/entry.rs `placed` | `change` | same: `reach`; its `Look` answer and the holder's lookup after it are not modelled, only that nothing is refused |
 | Whether a plain request is read again before it is asked | owner/plain.rs `ask_table`, looks.rs `admit` | `plain`, `Carry` | same: `parents::read_again`; when a request stamps its own folder move (gate.rs, once admitted) is not modelled, the mount stories hold it; no real run holds a request in the gap |
 | Where a lock call through an open the server has is answered | client/src/mount/own/locks.rs `through_server` | `lock`, `unlock` with `served_open` | same: `lock_through`, whose `usable` the model always says yes to: a lost open is not modelled |
-| Whether such a program's first lock waits for its folder, and whether a folder with a lock at the server is asked for | locks.rs `await_lending`, fill.rs `left_plain` | the model asks and locks in any order | no: they only have less lent |
+| Whether such a program's first lock waits for its folder | locks.rs `await_lending`, ownership/asks.rs `lately` | the model asks and locks in any order | no: waiting only has less happen |
 | A log for a new owner is paid for | calls.rs `grant` `owner_logs` | nothing | no: a resource limit, the answer is no grant |
 
 ## Client

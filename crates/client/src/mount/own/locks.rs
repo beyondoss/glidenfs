@@ -22,9 +22,10 @@ use glidenfs_kernels::{
     },
     range::{overlaps, subtract},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// The longest a program's first lock waits for the answer to a GRANT.
+/// How long after a folder is asked for a program's first lock waits for the
+/// answer. One not answered by then holds no later lock either.
 const ASKING: Duration = Duration::from_secs(1);
 
 /// The server's handle of `node`'s file, empty if it has none.
@@ -163,10 +164,9 @@ impl Mount {
         let folder = self.owner.state().tree.parent(node);
         let Some(folder) = folder else { return Ok(()) };
         self.ask_for(folder);
-        let folder = self.owner.state().named(folder);
-        let since = self.note(asked.unique).put_off;
-        let patient = since.is_none_or(|since| since.elapsed() < ASKING);
-        if patient && folder.is_some_and(|folder| link.asking(folder)) {
+        let lately = crate::sync::lock(&self.asked).lately(folder, ASKING, Instant::now());
+        let handle = self.owner.state().named(folder);
+        if lately && handle.is_some_and(|handle| link.asking(handle)) {
             return Err(Step::Again);
         }
         Ok(())

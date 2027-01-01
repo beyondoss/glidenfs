@@ -336,8 +336,8 @@ fn wanted_while_locked(open: &File, held: &Path) -> io::Result<()> {
 
 /// A file a program holds open and locks keeps its folder lent, though it was
 /// opened at the server. Its locks are the holder's: they outlast its worker
-/// and go to the server with the folder. While the server holds one, the
-/// folder is left plain.
+/// and go to the server with the folder. One the server had when the folder
+/// was lent is let go there.
 fn kept_open(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
     let dir = PathBuf::from(variable(DIR)?);
     let mount = mount_of(&dir, folder)?;
@@ -365,17 +365,12 @@ fn kept_open(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
     open.sync_all()?;
     wanted_while_locked(&open, &held)?;
 
-    // Taken at the server: the folder is not asked for while it is held, and is
-    // once it is let go.
+    // Taken at the server, and the folder lent over it: let go there.
     taken_and_kept(other, unlent)?;
     fcntl_lock(&open, FlockOperation::LockExclusive)?;
     fs::remove_file(unlent)?;
-    check(
-        || "a lock at the server is not in the way".into(),
-        kept_out(&File::options().read(true).write(true).open(&held)?)?,
-    )?;
-    fcntl_lock(&open, FlockOperation::Unlock)?;
     borrow(folder)?;
+    fcntl_lock(&open, FlockOperation::Unlock)?;
     let logged = locked_writes(folder, &open, 20)?;
     check(
         || format!("not lent after a lock at the server was let go: {logged} logged"),
