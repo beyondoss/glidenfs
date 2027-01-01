@@ -7,6 +7,15 @@ use crate::status::{BADTYPE, INVAL, ISDIR, NO_FH, NOTDIR, ROFS, SERVERFAULT, XDE
 use attributes::Attributes;
 use execute::{Args, Make, New};
 
+/// `done`, where the name that went was the object's last for every client,
+/// though a hidden one keeps its file.
+fn gone(kept: bool, done: execute::Outcome) -> execute::Outcome {
+    done.map(|done| match done {
+        Done::Gone { .. } if kept => Done::Gone { last: true },
+        other => other,
+    })
+}
+
 impl Files<'_> {
     pub(super) fn create(
         &mut self,
@@ -76,10 +85,9 @@ impl Files<'_> {
             folder_moved: false,
         };
         let Res::Changed { dir, .. } = self.run(op, |work| {
-            if let Work::Remove { at, .. } = &work {
-                self.volume.keep_open(self.core, &at.pin, &at.name);
-            }
-            self.volume.execute(&who, work, &mut request)
+            let kept = matches!(&work, Work::Remove { at, .. }
+                if self.volume.keep_open(self.core, &at.pin, &at.name));
+            gone(kept, self.volume.execute(&who, work, &mut request))
         })?
         else {
             return Err(SERVERFAULT);
@@ -113,10 +121,9 @@ impl Files<'_> {
         };
         let done = self.run(op, |work| {
             // What the new name showed goes as by REMOVE.
-            if let Work::Rename { to, .. } = &work {
-                self.volume.keep_open(self.core, &to.pin, &to.name);
-            }
-            self.volume.execute(&who, work, &mut request)
+            let kept = matches!(&work, Work::Rename { to, .. }
+                if self.volume.keep_open(self.core, &to.pin, &to.name));
+            gone(kept, self.volume.execute(&who, work, &mut request))
         });
         // Also when the rename failed after it had moved.
         self.moved_folder = matches!(

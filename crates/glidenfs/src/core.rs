@@ -604,6 +604,11 @@ impl Core {
         });
     }
 
+    /// [`State::name_gone`], told once the disk has changed.
+    pub(crate) fn name_gone(&self, object: ObjectId) {
+        self.drive(None, None, |state, now| state.name_gone(now, object));
+    }
+
     /// [`State::made_outside`], told once the disk has changed.
     pub(crate) fn made_outside(&self, moved: &[state::Moved<ObjectId>]) {
         self.drive(None, None, |state, now| state.made_outside(now, moved));

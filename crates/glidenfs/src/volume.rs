@@ -33,8 +33,8 @@ use std::{
     },
     path::Path,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -199,8 +199,9 @@ pub(crate) struct Volume {
     change_seed: u64,
     /// Marks the stateids of this instance (`volume/stateid.rs`).
     boot: [u8; 4],
-    /// A file kept for opens may have a hidden name (`volume/entry.rs`).
-    plain_kept: AtomicBool,
+    /// The files kept for plain opens (`volume/entry.rs`), and how many.
+    plain_kept: OnceLock<Mutex<HashMap<ObjectId, u64>>>,
+    plain_count: AtomicUsize,
     /// Objects refused because their owners are not the export's.
     outside: crate::report::Counter,
     /// 8-byte handles refused: a file gone, or a guess.
@@ -390,7 +391,8 @@ impl Volume {
             pseudo,
             boot,
             epoch,
-            plain_kept: AtomicBool::new(true),
+            plain_kept: OnceLock::new(),
+            plain_count: AtomicUsize::new(0),
             outside: crate::report::Counter::new(),
             bare_stale: crate::report::Counter::new(),
             errors: errors::Unexpected::default(),
