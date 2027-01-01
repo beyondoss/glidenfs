@@ -7,6 +7,7 @@ use crate::{
     sync::lock,
     xdr::Status,
 };
+use glidenfs_kernels::opcode::OpCode;
 use glidenfs_kernels::ownership::{
     GrantId, Node, NodeId, OwnerId,
     server::{Event, Reason, Server},
@@ -87,6 +88,20 @@ fn kind(change: &wire::Change<'_>) -> &'static str {
     }
 }
 
+/// The operation a change is, for an operator: what a program is not told now
+/// and finds later.
+pub(super) fn op(change: &wire::Change<'_>) -> OpCode {
+    match change {
+        wire::Change::Write { .. } => OpCode::Write,
+        wire::Change::Setattr { .. } => OpCode::Setattr,
+        wire::Change::Rename { .. } => OpCode::Rename,
+        wire::Change::Link { .. } => OpCode::Link,
+        wire::Change::Remove { .. } | wire::Change::Drop { .. } => OpCode::Remove,
+        wire::Change::Create { .. } => OpCode::Create,
+        wire::Change::Skipped {} => OpCode::Illegal,
+    }
+}
+
 /// A change that ran and could not. Once a log: nothing after it runs.
 pub(super) fn report_failed(
     owner: OwnerId,
@@ -105,28 +120,47 @@ pub(super) fn report_failed(
     ));
 }
 
-/// How many reasons a GRANT is refused for: each has a count of its own.
-pub(super) const REASONS: usize = Reason::Cooled as usize + 1;
+/// Each reason a GRANT is refused for, named once: its word, and the words in
+/// the order of [`Reason`], which counts are kept in. One not named here does
+/// not compile.
+macro_rules! reasons {
+    ($($reason:ident => $word:literal,)*) => {
+        /// How many reasons there are: each has a count of its own.
+        pub(super) const REASONS: usize = [$($word),*].len();
 
-fn word(reason: Reason) -> &'static str {
-    match reason {
-        Reason::Log => "log",
-        Reason::Moved => "moved_since_chain_read",
-        Reason::Grace => "grace",
-        Reason::Share => "client_share",
-        Reason::MaxGrants => "max_grants",
-        Reason::Revoked => "revoked",
-        Reason::Sleeping => "sleeping",
-        Reason::NoRoom => "no_room",
-        Reason::OverlapOwn => "overlap_own",
-        Reason::OverlapOther => "overlap_other",
-        Reason::BusyUnplaced => "busy_unplaced",
-        Reason::BusyRunning => "busy_running",
-        Reason::BusyHeld => "busy_held",
-        Reason::Moving => "moving",
-        Reason::Waiter => "waiter",
-        Reason::Cooled => "cooled",
-    }
+        /// The words, by `reason as usize`.
+        #[allow(clippy::indexing_slicing, reason = "the compiler evaluates it")]
+        pub(crate) const REFUSALS: [&str; REASONS] = {
+            let mut words = [""; REASONS];
+            $(words[Reason::$reason as usize] = $word;)*
+            words
+        };
+
+        fn word(reason: Reason) -> &'static str {
+            match reason {
+                $(Reason::$reason => $word,)*
+            }
+        }
+    };
+}
+
+reasons! {
+    Log => "log",
+    Moved => "moved_since_chain_read",
+    Grace => "grace",
+    Share => "client_share",
+    MaxGrants => "max_grants",
+    Revoked => "revoked",
+    Sleeping => "sleeping",
+    NoRoom => "no_room",
+    OverlapOwn => "overlap_own",
+    OverlapOther => "overlap_other",
+    BusyUnplaced => "busy_unplaced",
+    BusyRunning => "busy_running",
+    BusyHeld => "busy_held",
+    Moving => "moving",
+    Waiter => "waiter",
+    Cooled => "cooled",
 }
 
 impl Table {

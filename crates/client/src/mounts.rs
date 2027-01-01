@@ -5,6 +5,7 @@
 //! folder ([`Store`]). A process started with them serves the mounts on from
 //! where the last one stopped, whether it was killed, or replaced by a newer
 //! binary. Without a store a process that ends takes its mounts with it.
+use crate::metrics::{Build, Now, Part};
 use crate::{
     fuse::{self, Device},
     log, mount,
@@ -14,6 +15,7 @@ use crate::{
     service::{self, Store},
     sync::lock,
 };
+use glidenfs_wire::metrics::Text;
 use glidenfs_wire::{
     codec::Xdr,
     xdr::{Coded, Input, Malformed, Output},
@@ -32,7 +34,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, atomic::AtomicBool, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// How long a mount taken up again, with no server to be had, answers what is
@@ -223,6 +225,8 @@ pub struct Mounts {
     adding: Mutex<HashSet<PathBuf>>,
     /// A byte for each mount thread that ends.
     ended: (UnixStream, UnixStream),
+    /// When the process started.
+    started: Instant,
 }
 
 /// Have a mount served. `over` hears when it is not. `first` hears whether it
@@ -278,6 +282,7 @@ impl Mounts {
             live: Mutex::default(),
             adding: Mutex::default(),
             ended,
+            started: Instant::now(),
         })
     }
 
@@ -338,6 +343,43 @@ impl Mounts {
             let (fuse, memory) = live.device.descriptors();
             each(&live.name, [fuse, memory, folder.as_fd()])
         })
+    }
+
+    /// The text of every mount's metrics, and the process's.
+    pub(crate) fn metrics(&self) -> Text {
+        let process = Now::default();
+        if let Some(build) = process.build.of(Build::This) {
+            build.set(1_u64);
+        }
+        let started = SystemTime::now()
+            .checked_sub(self.started.elapsed())
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok());
+        if let Some(started) = started {
+            process.started.set(started.as_secs());
+        }
+        // A mount being added or removed may hold the list for as long as a
+        // server takes to answer it.
+        let served: Vec<_> = match self.live.try_lock() {
+            Ok(live) => live
+                .values()
+                .filter_map(|live| Some((live.id.clone(), Arc::clone(live.mount.get()?))))
+                .collect(),
+            Err(_) => {
+                process.unread(Part::Mounts);
+                Vec::new()
+            }
+        };
+        let measured: Vec<_> = served
+            .iter()
+            // By the device number, which `/proc/self/mountinfo` puts beside
+            // the path: no path is a label.
+            .map(|(device, mount)| {
+                let now = Now::default();
+                mount.measure(&now);
+                (format!("mount=\"{device}\""), Some(mount.stats()), now)
+            })
+            .collect();
+        crate::metrics::text(&measured, &process)
     }
 
     /// Mount `spec`, and return once programs are answered on it. A target

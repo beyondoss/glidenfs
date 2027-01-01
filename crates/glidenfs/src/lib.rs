@@ -42,6 +42,7 @@ mod fence;
 mod ids;
 mod lease;
 mod limits;
+mod metrics;
 mod random;
 mod report;
 /// Test hooks. Outside tests every call is empty.
@@ -80,6 +81,7 @@ pub fn run(
 ) -> std::io::Result<()> {
     match args.split_first() {
         Some((first, rest)) if first == "add" => add::run(rest),
+        Some((first, rest)) if first == "metrics" => metrics::run(rest),
         Some((first, rest)) if first == "upgrade" => server::upgrade(rest),
         // A fixture's server also takes its volumes on the command line.
         #[cfg(feature = "fixture")]

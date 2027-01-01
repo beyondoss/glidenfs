@@ -52,6 +52,8 @@ mod word {
     /// The old process serves no more.
     pub(super) const COMMIT: u32 = 9;
     pub(super) const UNMOUNT: u32 = 10;
+    /// With a memory file, which the text is written to.
+    pub(super) const METRICS: u32 = 11;
 }
 
 fn message(of: u32, body: &[u8]) -> Vec<u8> {
@@ -123,6 +125,23 @@ pub fn ask(socket: &Path, command: &Command) -> io::Result<()> {
     unix::send(&line, &command.encode()?, &[])?;
     match read(&line)? {
         (word::DONE, ..) => Ok(()),
+        (_, why, _) => Err(io::Error::other(String::from_utf8_lossy(&why).into_owned())),
+    }
+}
+
+/// The metrics of the client serving at `socket`.
+pub fn metrics(socket: &Path) -> io::Result<String> {
+    let line = connect(socket)?;
+    sockopt::set_socket_timeout(&line, sockopt::Timeout::Recv, Some(ANSWER))?;
+    sockopt::set_socket_timeout(&line, sockopt::Timeout::Send, Some(ANSWER))?;
+    let page = unix::page()?;
+    unix::send(&line, &message(word::METRICS, &[]), &[page.as_fd()])?;
+    match read(&line)? {
+        (word::DONE, ..) => {
+            let mut text = Vec::new();
+            unix::print(page, &mut text)?;
+            String::from_utf8(text).map_err(io::Error::other)
+        }
         (_, why, _) => Err(io::Error::other(String::from_utf8_lossy(&why).into_owned())),
     }
 }
@@ -206,7 +225,7 @@ fn serve_one(mounts: &Mounts, gate: &RwLock<()>, line: &OwnedFd) -> io::Result<(
     if asked.uid.as_raw() != 0 && asked.uid != rustix::process::geteuid() {
         return Err(io::Error::other("asked by another user"));
     }
-    let (of, body, _) = read(line)?;
+    let (of, body, fds) = read(line)?;
     // A handover waits for every change to the mounts, and holds off more.
     let changing = || {
         gate.read()
@@ -230,6 +249,13 @@ fn serve_one(mounts: &Mounts, gate: &RwLock<()>, line: &OwnedFd) -> io::Result<(
         word::UNMOUNT => {
             let _changing = changing();
             mounts.unmount()?;
+        }
+        // Waits for nothing: not for a change to the mounts either.
+        word::METRICS => {
+            let Ok([page]) = <[OwnedFd; 1]>::try_from(fds) else {
+                return Err(io::Error::other("METRICS takes one file"));
+            };
+            unix::put(page, mounts.metrics().as_str())?;
         }
         word::TAKE_OVER => {
             let _alone = gate

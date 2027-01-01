@@ -99,7 +99,7 @@ impl Ownership {
                 proceed.extend(table.step(event, now).proceed);
             }
             let holders = table.holders();
-            (Self::effects(&mut table, &proceed, true), holders)
+            (self.effects(&mut table, &proceed, true), holders)
         };
         self.apply(core, effects)?;
         let lapsed = self.over_among(core, holders);

@@ -296,7 +296,7 @@ impl Ownership {
             if !admitted {
                 table.waiting.insert(number);
             }
-            (admitted, Self::effects(&mut table, &proceed, true))
+            (admitted, self.effects(&mut table, &proceed, true))
         };
         self.apply(&export.core, effects)?;
         if admitted { Ok(()) } else { Err(DELAY) }

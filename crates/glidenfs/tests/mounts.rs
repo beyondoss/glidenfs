@@ -21,6 +21,7 @@ use glidenfs_client::{
 use rustix::{
     fs::{FlockOperation, fcntl_lock},
     mount::{UnmountFlags, unmount},
+    net::{AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType},
     process::{Pid, Signal, kill_process},
 };
 use server::{FILE_LIMIT, Server, ShortLease};
@@ -28,7 +29,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     net::SocketAddr,
-    os::unix::fs::{FileExt, MetadataExt},
+    os::{
+        fd::OwnedFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -51,6 +55,9 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// the product), with the 20 s a connection may be silent on either side of it,
 /// and room.
 const GIVEN_UP: Duration = Duration::from_secs(120);
+/// The longest a folder may take to be lent: more than the server waits after
+/// taking one back.
+const LENDS: Duration = Duration::from_secs(150);
 
 fn check(what: impl FnOnce() -> String, held: bool) -> io::Result<()> {
     held.then_some(()).ok_or_else(|| io::Error::other(what()))
@@ -362,7 +369,22 @@ fn frozen(dir: &Path, stuck: &Server, other: &Server) -> io::Result<()> {
     });
     let done = told.recv_timeout(PROMPT);
     let waiting = calls.iter().filter(|call| !call.is_finished()).count();
+    // The output alone says which mount hangs, and that it is no folder lent:
+    // its calls run, at a server that does not answer.
+    let text = control::metrics(&socket);
     stuck.freeze(false)?;
+    let text = text?;
+    let (hung, well) = (label(&target(dir, 0))?, label(&target(dir, 1))?);
+    let running = |mount: &str| {
+        let with = [mount, "on=\"running\""];
+        let calls = sample(&text, "glidenfs_client_calls_in_flight", &with);
+        let oldest = sample(&text, "glidenfs_client_oldest_call_seconds", &with);
+        (calls.unwrap_or(-1.0), oldest.unwrap_or(-1.0))
+    };
+    check(
+        || format!("the hang is not told:\n{text}"),
+        running(&hung).0 >= 1.0 && running(&hung).1 >= 1.5 && running(&well).1 < 1.0,
+    )?;
     check(|| "the other mount was starved".into(), done.is_ok())?;
     done.map_err(io::Error::other)??;
     check(
@@ -379,6 +401,201 @@ fn frozen(dir: &Path, stuck: &Server, other: &Server) -> io::Result<()> {
     }
     process.kill()?;
     process.wait()?;
+    Ok(())
+}
+
+/// The sum of the samples of `name` whose labels have every one of `with`;
+/// none is `None`, not zero.
+fn sample(text: &str, name: &str, with: &[&str]) -> Option<f64> {
+    let values = text.lines().filter_map(|line| {
+        let (series, value) = line.rsplit_once(' ')?;
+        let (of, labels) = series.split_once('{').unwrap_or((series, ""));
+        (of == name && with.iter().all(|label| labels.contains(label)))
+            .then(|| value.parse::<f64>().ok())?
+    });
+    values.reduce(|a, b| a + b)
+}
+
+/// The label that names the mount at `target`.
+fn label(target: &Path) -> io::Result<String> {
+    let device = fs::metadata(target)?.dev();
+    let (major, minor) = (rustix::fs::major(device), rustix::fs::minor(device));
+    Ok(format!("mount=\"{major}:{minor}\""))
+}
+
+/// A server that lends folders and has a control socket, which the one-export
+/// [`Server`] has not.
+struct Controlled {
+    child: Child,
+    socket: PathBuf,
+    address: SocketAddr,
+    /// The launcher's line to it, which it is served over.
+    _line: OwnedFd,
+}
+
+impl Controlled {
+    fn start(dir: &Path) -> io::Result<Self> {
+        let root = server::fresh_root("mounts-measured")?;
+        server::provision(&root)?;
+        let (socket, port) = (dir.join("server"), port::free_port()?);
+        let child = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
+            .arg("--control")
+            .arg(&socket)
+            .args(["--recovery", "--attested", "--owners"])
+            .env("GLIDENFS_FIXTURE_AS_CLAIMED", "1")
+            .env("GLIDENFS_FIXTURE_IDS", server::IDS.to_string())
+            .spawn()?;
+        until("the server listens", || socket.exists())?;
+        let line = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        rustix::net::connect(&line, &SocketAddrUnix::new(&socket)?)?;
+        let add = format!("ADD 127.0.0.1 {port} {} 127.0.0.1 direct", root.display());
+        rustix::net::send(&line, add.as_bytes(), SendFlags::empty())?;
+        let mut said = [0; 512];
+        loop {
+            let (len, _) = rustix::net::recv(&line, &mut said[..], RecvFlags::empty())?;
+            let said = String::from_utf8_lossy(said.get(..len).unwrap_or_default());
+            check(
+                || format!("the volume is not served: {said}"),
+                len > 0 && !said.starts_with("REFUSED") && !said.starts_with("DOWN"),
+            )?;
+            if said.starts_with("READY ") {
+                break;
+            }
+        }
+        Ok(Self {
+            child,
+            socket,
+            address: SocketAddr::from(([127, 0, 0, 1], port)),
+            _line: line,
+        })
+    }
+
+    fn metrics(&self) -> io::Result<String> {
+        let out = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
+            .args(["metrics", "--control"])
+            .arg(&self.socket)
+            .output()?;
+        check(
+            || String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.success(),
+        )?;
+        String::from_utf8(out.stdout).map_err(io::Error::other)
+    }
+}
+
+impl Drop for Controlled {
+    fn drop(&mut self) {
+        // Only the process this test started.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What a client's metrics alone say: errors and who decided them, then a
+/// folder that one mount does not give back, which hangs another's listing.
+/// The server's say the same from its side.
+fn measured(dir: &Path) -> io::Result<()> {
+    let server = Controlled::start(dir)?;
+    let mut processes = Vec::new();
+    for name in ["holder", "other"] {
+        let dir = dir.join(name);
+        folders(&dir, 1)?;
+        let process = again("controlled", &dir)?.spawn()?;
+        let socket = dir.join("control");
+        until("listening", || socket.exists())?;
+        control::ask(&socket, &Ask::Add(Box::new(spec(&dir, server.address, 0))))?;
+        processes.push((dir, socket, process));
+    }
+    let [(holder, holding, stopped), (other, asking, waiting)] =
+        <[_; 2]>::try_from(processes).map_err(|_| io::ErrorKind::InvalidData)?;
+    let (held, theirs) = (target(&holder, 0).join("m"), target(&other, 0).join("m"));
+    fs::create_dir_all(&held)?;
+    let mount = label(&target(&other, 0))?;
+
+    let lookups = [
+        &mount[..],
+        "op=\"lookup\"",
+        "errno=\"noent\"",
+        "from=\"server\"",
+    ];
+    let told = |text: &str| sample(text, "glidenfs_client_errors_total", &lookups).unwrap_or(0.0);
+    let before = told(&control::metrics(&asking)?);
+    for name in ["no-1", "no-2", "no-3"] {
+        let missing = fs::metadata(target(&other, 0).join(name));
+        check(|| "a name nobody made was found".into(), missing.is_err())?;
+    }
+    let after = control::metrics(&asking)?;
+    check(
+        || format!("3 missing names, not 3 errors of the server's:\n{after}"),
+        told(&after) - before == 3.0,
+    )?;
+
+    // Work in the folder until it is lent, which the metrics say.
+    let mut file = 0_u32;
+    let began = Instant::now();
+    let grants = |text: &str| sample(text, "glidenfs_client_grants", &[]).unwrap_or(0.0);
+    while grants(&control::metrics(&holding)?) == 0.0 {
+        check(|| "never lent".into(), began.elapsed() < LENDS)?;
+        fs::write(held.join(format!("f{file}")), b"held")?;
+        file += 1;
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let pid = Pid::from_child(&stopped);
+    kill_process(pid, Signal::STOP)?;
+    let listing = thread::spawn(move || fs::read_dir(theirs).map(Iterator::count));
+    thread::sleep(Duration::from_secs(3));
+    let hung = control::metrics(&asking)?;
+    let served = server.metrics()?;
+    let still = !listing.is_finished();
+    kill_process(pid, Signal::CONT)?;
+    check(|| "the listing did not wait".into(), still)?;
+    let oldest = |on: &str| {
+        let with = [&mount[..], on];
+        sample(&hung, "glidenfs_client_oldest_call_seconds", &with).unwrap_or(0.0)
+    };
+    let waited = oldest("on=\"server_later\"").max(oldest("on=\"running\""));
+    check(
+        || format!("a call hung 3 s is not said to:\n{hung}"),
+        waited >= 2.0 && oldest("on=\"lent_folder\"") == 0.0,
+    )?;
+    let asked_back = sample(&served, "glidenfs_grants_asked_back", &[]);
+    let asked_for = sample(&served, "glidenfs_oldest_ask_back_seconds", &[]);
+    check(
+        || format!("the server does not say a folder is not given back:\n{served}"),
+        asked_back.is_some_and(|n| n >= 1.0) && asked_for.is_some_and(|s| s >= 1.5),
+    )?;
+    let listed = listing
+        .join()
+        .map_err(|_| io::Error::other("the listing panicked"))??;
+    check(
+        || "the folder is listed short".into(),
+        listed >= file as usize,
+    )?;
+    let back = control::metrics(&holding)?;
+    let recalled = sample(
+        &back,
+        "glidenfs_client_givebacks_total",
+        &["cause=\"server_recall\""],
+    );
+    check(
+        || format!("the give-back is not counted:\n{back}"),
+        recalled.is_some_and(|n| n >= 1.0),
+    )?;
+    println!("MOUNTS measured: a call waited {waited:.1} s for a folder not given back");
+    for (socket, dir, process) in [(holding, holder, stopped), (asking, other, waiting)]
+        .map(|(socket, dir, process)| (socket, dir, process))
+    {
+        let mut process = process;
+        control::ask(&socket, &Ask::Remove(target(&dir, 0)))?;
+        process.kill()?;
+        process.wait()?;
+    }
     Ok(())
 }
 
@@ -709,6 +926,7 @@ fn parent() -> io::Result<()> {
     upgraded(&each("upgrade")?, &server)?;
     let stuck = Server::lending("mounts-stuck")?;
     frozen(&each("frozen")?, &stuck, &server)?;
+    measured(&each("measured")?)?;
     let cross = std::env::var_os(CROSS).is_some();
     // Servers that lend nothing: a lent file's write is answered from the log.
     let (stuck, other) = (Server::new("mounts-held")?, Server::new("mounts-by")?);

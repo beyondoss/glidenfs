@@ -1,5 +1,6 @@
 //! One change of a lent folder, logged: the entry is the commit.
 use super::{Asked, Mount, Named, Step};
+use crate::fuse::On;
 use crate::mount::rule::go_after;
 use crate::{holder::Draft, owner::State, ring::Stamp, tree::Handle};
 use glidenfs_kernels::ownership::{
@@ -49,7 +50,7 @@ pub(super) enum Appended {
 }
 
 /// The time now, which an entry's times are.
-pub(super) fn now() -> Time {
+pub(in crate::mount) fn now() -> Time {
     let now = clock_gettime(ClockId::Realtime);
     Time {
         seconds: u64::try_from(now.tv_sec).unwrap_or(0),
@@ -116,7 +117,10 @@ impl Mount {
             .call(state, call, Some(draft), self.owner.clock())?
         {
             Answer::Local => Ok(Appended::Done),
-            Answer::Wait => Err(Step::Park { seen }),
+            Answer::Wait => Err(Step::Park {
+                seen,
+                on: On::LentFolder,
+            }),
             Answer::After { upto, .. } => {
                 go_after(state.owned.saved(upto), seen)?;
                 Ok(Appended::Elsewhere)

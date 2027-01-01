@@ -9,6 +9,7 @@ use crate::{
     budget::Budget,
     core::{Admission, Running},
     export::Export,
+    metrics::Op as Label,
     session::{self, Bindings, MAX_OPS, Sequence},
     volume::FileOp,
     xdr::{BAD_XDR, Input, Output, Result, Status},
@@ -46,6 +47,8 @@ pub(crate) struct Call<'a> {
     /// The server has no room for it: its SEQUENCE is answered DELAY, and the
     /// slot is not taken.
     pub(crate) busy: bool,
+    /// When it took its slot; none for a caller with no slot to take.
+    pub(crate) began: Option<std::time::Instant>,
 }
 impl<'a> Call<'a> {
     /// A call from the test principal.
@@ -67,6 +70,7 @@ impl<'a> Call<'a> {
             defer: false,
             deferred: None,
             busy: false,
+            began: None,
         }
     }
 }
@@ -171,6 +175,7 @@ pub(crate) fn compound(
                 ops_tail,
                 reply_start,
                 count,
+                began: call.began,
                 needs: costs.needs,
                 read_bytes: costs.read_bytes,
             };
@@ -266,6 +271,18 @@ fn answer(
             }
         }
     };
+    // Answered by its first operation: refused, or a retry told again.
+    if matches!(answered, Decoded::Answered { .. }) {
+        let stats = &export.volume.account().stats;
+        stats.operations.add(Label(op.code()), 1);
+    }
+    if let Decoded::Answered { status, done } = answered
+        && status != OK.0
+        && let Some(failed) = done.checked_sub(1).and_then(|last| ops.get(last))
+    {
+        let stats = &export.volume.account().stats;
+        stats.error(failed.code(), Status(status));
+    }
     #[cfg(debug_assertions)]
     if let Decoded::Answered { status, done } = answered
         && status != OK.0

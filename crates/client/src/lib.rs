@@ -24,6 +24,7 @@ mod haltpoll;
 pub mod holder;
 pub mod kept;
 pub mod link;
+mod metrics;
 pub mod mount;
 pub mod mounts;
 pub mod nfs;

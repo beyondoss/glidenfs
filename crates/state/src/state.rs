@@ -204,6 +204,19 @@ impl<T: Types> Ctx<T> {
 }
 
 impl<T: Types> State<T> {
+    /// Entries and most entries of the clients, sessions, stateids, locked
+    /// ranges and resident objects.
+    pub fn usage(&self) -> [(usize, usize); 5] {
+        let limits = &self.limits;
+        [
+            (self.clients.len(), limits.clients.count),
+            (self.sessions.len(), limits.sessions.count),
+            (self.states.len(), limits.states.count),
+            (self.ranges.len(), limits.ranges.count),
+            (self.nodes.len(), limits.handles.count),
+        ]
+    }
+
     /// The state at server start. `recovery` is what the previous instance
     /// left on disk; without it nothing can be reclaimed. `seed` is this
     /// instance's first change value (`kernels::change::seed`).

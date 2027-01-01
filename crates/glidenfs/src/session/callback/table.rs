@@ -43,6 +43,10 @@ struct Table {
 }
 
 impl Backchannels {
+    pub(crate) fn measure(&self, now: &crate::metrics::Now) {
+        now.refused(crate::metrics::Refused::Callbacks, &self.refused);
+    }
+
     /// A CREATE_SESSION State refused for want of room: count it, and ask a
     /// session to use fewer slots.
     pub(crate) fn space_refused(&self) {

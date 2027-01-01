@@ -289,6 +289,11 @@ pub(crate) struct OpenRequest<'a> {
 }
 
 impl<'a> OpenRequest<'a> {
+    /// Whether it may make a name.
+    pub(crate) fn creates(&self) -> bool {
+        matches!(self.create, Ok((how, _)) if !matches!(how, Creation::Existing))
+    }
+
     pub(crate) fn decode(x: &mut Input<'a>) -> Result<Self> {
         x.word()?; // seqid
         let requested = x.word()?;

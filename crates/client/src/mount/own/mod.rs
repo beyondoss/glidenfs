@@ -4,6 +4,7 @@
 //! [`Mount::own`] is the one place a request is put to the holder's kernel.
 //! `None` means the server answers it, and the handlers there ask nothing.
 mod change;
+pub(super) use change::now;
 mod data;
 mod fill;
 mod host;
@@ -14,6 +15,7 @@ mod route;
 mod side;
 
 use super::{Asked, Mount, Reply, Step, held, rule::Ruling};
+use crate::fuse::On;
 use crate::{
     fuse::Call,
     nfs::{self, OpenId},
@@ -325,6 +327,9 @@ impl Mount {
         if behind && !drained {
             self.owner.behind(&[number])?;
         }
-        Err(Step::Park { seen })
+        Err(Step::Park {
+            seen,
+            on: On::LentFolder,
+        })
     }
 }

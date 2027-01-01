@@ -4,6 +4,7 @@ mod attr;
 mod caller;
 mod files;
 mod later;
+mod measure;
 mod names;
 mod own;
 mod pages;
@@ -22,8 +23,9 @@ use caller::Caller;
 
 use crate::{
     cache,
-    fuse::{self, Call, Device, Header, LockKind, Notifier, Request, reply},
+    fuse::{self, Call, Device, Header, LockKind, Notifier, On, Request, reply},
     log,
+    metrics::{At, Given, Op, Side},
     nfs::{self, Client, Cred, OpenId, Unique},
     owner::Owner,
     pool::{End, Lane},
@@ -57,6 +59,8 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 enum Reply {
     Data(Vec<u8>),
     Fail(Errno),
+    /// An error the server decided, passed on.
+    Said(Errno),
     /// The kernel expects nothing.
     Nothing,
 }
@@ -69,8 +73,8 @@ enum Step {
     /// The process is to end: the call waits for the next one.
     Leave,
     /// It waits for an event of the server; `seen` is [`Owner`]'s count of them
-    /// when it was told to.
-    Park { seen: u64 },
+    /// when it was told to, and `on` what it waits for, for an operator.
+    Park { seen: u64, on: On },
     /// The server says not now: make it again after a pause.
     Again,
     /// The writes of `node` have to be answered, or the kernel to forget its
@@ -120,7 +124,11 @@ impl From<nfs::Error> for Step {
                 if !matches!(error, nfs::Error::Status { .. }) {
                     log(format_args!("the server: {error}"));
                 }
-                Self::fail(attr::error(&error))
+                let errno = attr::error(&error);
+                match error {
+                    nfs::Error::Status { .. } => Self::Done(Reply::Said(errno)),
+                    _ => Self::fail(errno),
+                }
             }
         }
     }
@@ -143,6 +151,8 @@ struct Asked<'c, 'r> {
     caller: Caller,
     request: &'r Request,
     once: nfs::Request<'c>,
+    /// Who answers it, for an operator.
+    at: At,
 }
 
 fn waiter(request: &Request) -> nfs::Waiter {
@@ -207,6 +217,8 @@ pub struct Mount {
     /// The platform's word, whether a folder may be borrowed at all, and the
     /// folder a copy keeps its new name in.
     platform: OnceLock<(Platform, bool, PathBuf)>,
+    /// The calls not yet answered, to be counted.
+    calls: OnceLock<fuse::Calls>,
     /// Held, one for each folder, while its names are learnt.
     filling: Mutex<HashMap<NodeId, Arc<Mutex<()>>>>,
     /// When folders were last asked for.
@@ -250,6 +262,7 @@ impl Mount {
             making: AtomicBool::new(false),
             looking: Mutex::default(),
             platform: OnceLock::new(),
+            calls: OnceLock::new(),
             filling: Mutex::default(),
             asked: Mutex::default(),
         });
@@ -296,6 +309,10 @@ impl Mount {
                 return;
             };
             let header = waiting.header();
+            let (on, parked) = waiting.waited();
+            if let Some(waits) = mount.client.stats.waits.of(on) {
+                waits.observe(parked.elapsed());
+            }
             match waiting.resume() {
                 Some(request) => mount.run(request),
                 // Its program gave up, and it has been answered.
@@ -347,7 +364,28 @@ impl Mount {
         Ok(self.owner.state().tree.root(handle, node.attr)?)
     }
 
-    fn run(&self, request: Request) {
+    /// Count what a program is told, and how long that took.
+    fn record(&self, header: Header, began: Instant, reply: &Reply, at: At) {
+        let stats = &self.client.stats;
+        let op = Op(header.opcode);
+        if matches!(reply, Reply::Nothing) {
+            return;
+        }
+        if let Some(took) = stats.calls.of(op).and_then(|calls| calls.of(at)) {
+            took.observe(began.elapsed());
+        }
+        let (error, from) = match reply {
+            Reply::Fail(error) => (*error, Side::Client),
+            Reply::Said(error) => (*error, Side::Server),
+            Reply::Data(_) | Reply::Nothing => return,
+        };
+        let errno = stats.errors.of(op).and_then(|op| op.of(Given(error)));
+        if let Some(errno) = errno {
+            errno.add(from, 1);
+        }
+    }
+
+    fn run(&self, mut request: Request) {
         let header = request.header();
         let unique = header.unique;
         self.owner.serving(unique);
@@ -365,6 +403,7 @@ impl Mount {
                 .client
                 .request(Unique(unique), &ran)
                 .for_program(waiter(&request)),
+            at: At::Here,
         };
         let write_back = match &call {
             Call::Write {
@@ -453,24 +492,28 @@ impl Mount {
                 }
             }
             Step::Done(reply) => {
-                let once = asked.once;
+                let (once, at) = (asked.once, asked.at);
                 probe::at(Point::Replying, unique);
-                match reply {
+                let began = request.began();
+                match &reply {
                     Reply::Data(data) => {
                         // The slots are held until the program has its answer.
-                        drop(call_and_keep(request, |r| r.reply(&data), once));
+                        drop(call_and_keep(request, |r| r.reply(data), once));
                     }
-                    Reply::Fail(error) => {
-                        drop(call_and_keep(request, |r| r.fail(error), once));
+                    Reply::Fail(error) | Reply::Said(error) => {
+                        drop(call_and_keep(request, |r| r.fail(*error), once));
                     }
                     Reply::Nothing => request.done(),
                 }
+                // Only now: the program is not kept waiting for the counting.
+                self.record(header, began, &reply, at);
                 probe::at(Point::Replied, unique);
                 self.answered(header);
                 self.clear_if_done();
             }
-            Step::Park { seen } => {
+            Step::Park { seen, on } => {
                 drop(asked);
+                request.waits_on(on);
                 self.park(request, seen);
             }
             Step::Pages {
@@ -488,6 +531,7 @@ impl Mount {
                 // A signal that would end a wait for another's lock would here
                 // leave the lock held, or not let go: only a kill does, and
                 // the program's close lets go.
+                request.waits_on(On::KernelPages);
                 let Some(waiting) = request.wait_until_killed() else {
                     return self.answered(header);
                 };
@@ -518,6 +562,7 @@ impl Mount {
                     kept.tries = tries.saturating_add(1);
                     (kept.put_off, kept.told) = (note.put_off, note.told);
                 });
+                request.waits_on(On::ServerLater);
                 let Some(waiting) = request.wait() else {
                     return self.answered(header);
                 };
@@ -667,6 +712,7 @@ impl Mount {
 
     /// Answered by the server; the handlers here never ask who owns what.
     fn served(&self, asked: &mut Asked<'_, '_>, call: Call<'_>) -> Handled {
+        asked.at = At::Server;
         if matches!(
             call,
             Call::Write { .. }
@@ -813,6 +859,11 @@ fn held(state: &crate::owner::State, node: NodeId) -> Result<Handle, Step> {
 }
 
 impl fuse::Filesystem for Mount {
+    fn serving(&self, calls: fuse::Calls) {
+        // A mount is served once.
+        let _ = self.calls.set(calls);
+    }
+
     fn handle(&self, request: Request) {
         self.run(request);
     }

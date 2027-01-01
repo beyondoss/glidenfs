@@ -9,12 +9,14 @@ use super::{Budget, Op, decode, decode::Ops, decode::Slot, placement::Needs};
 use crate::status::{NO_FH, OK, SERVERFAULT};
 use crate::{
     core::Running,
+    metrics::{self, Kind},
     session::{self, Bindings, MAX_OPS},
-    volume::Files,
+    volume::{FileOp, Files},
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 use glidenfs_kernels::{identity::Credentials, opcode::OpCode};
 use glidenfs_state::Op as StateOp;
+use glidenfs_wire::metrics::Label;
 
 /// The most READ data a small buffer's reply takes, all its READs together,
 /// leaving a page for the results around it.
@@ -53,6 +55,8 @@ pub(crate) struct Admitted {
     /// Where the reply suffix the slot caches starts.
     pub(super) reply_start: usize,
     pub(super) count: u32,
+    /// When it took its slot: what its latency is counted from.
+    pub(super) began: Option<std::time::Instant>,
     pub(super) needs: Needs,
     /// The READ data this request may return, under its channel's limit.
     pub(super) read_bytes: usize,
@@ -125,6 +129,8 @@ impl Admitted {
             out.0.truncate(self.reply_start);
             return Ok(Some(self));
         };
+        // Only now: one that would have waited runs again from the start.
+        record(&decoded, (status, done), self.began, export);
         let suffix = out.0.get(self.reply_start..).ok_or(BAD_XDR)?;
         let cache = self.running.sequence().is_some_and(|s| s.cache);
         //= rfc8881.txt#section-2.10.6.4
@@ -321,6 +327,54 @@ fn record_error(
         None
     };
     Ok(error)
+}
+
+/// Count each operation that ran, and once for each kind among them how long
+/// the request had been here: one clock reading, and none for the rest.
+fn record(
+    ops: &Ops<'_, '_>,
+    (status, done): (u32, u32),
+    began: Option<std::time::Instant>,
+    export: &crate::export::Export,
+) {
+    let stats = &export.volume.account().stats;
+    let mut timed = [None; 3];
+    // A compound stops at its first error: it is the last one done.
+    if status != OK.0
+        && let Some(op) = done.checked_sub(1).and_then(|last| ops.get(last))
+    {
+        stats.error(op.code(), Status(status));
+    }
+    for op in (0..done).filter_map(|index| ops.get(index)) {
+        stats.operations.add(metrics::Op(op.code()), 1);
+        if let Some(kind) = kind(op)
+            && let Some(slot) = timed.get_mut(kind.at())
+        {
+            *slot = Some(kind);
+        }
+    }
+    let mut timed = timed.into_iter().flatten().peekable();
+    if let Some(began) = began
+        && timed.peek().is_some()
+    {
+        let took = began.elapsed();
+        for latency in timed.filter_map(|kind| stats.latency.of(kind)) {
+            latency.observe(took);
+        }
+    }
+}
+
+fn kind(op: &Op<'_>) -> Option<Kind> {
+    match op.code() {
+        OpCode::Read => Some(Kind::Read),
+        OpCode::Write | OpCode::Append => Some(Kind::Write),
+        OpCode::Create | OpCode::Remove | OpCode::Rename | OpCode::Link => Some(Kind::Namespace),
+        OpCode::Open => match op {
+            Op::File(FileOp::Open(open)) => open.creates().then_some(Kind::Namespace),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn execute(

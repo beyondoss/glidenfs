@@ -410,7 +410,9 @@ impl Serving {
             match source {
                 control::Source::Client(client) => {
                     if let Some((line, fds)) = control.read(client) {
-                        self.volumes.command(line, fds);
+                        if let Some(said) = self.volumes.command(line, fds) {
+                            control.tell(client, &said);
+                        }
                         for said in self.volumes.said() {
                             control.say(&said);
                         }

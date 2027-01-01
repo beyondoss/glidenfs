@@ -388,7 +388,7 @@ impl Volume {
             open_limit: shares.opens,
             table: shares.table,
             data_slots: data::Slots::new(shares.table, Arc::clone(&shares.account)),
-            account: shares.account,
+            account: Arc::clone(&shares.account),
             records: None,
             pseudo,
             boot,
@@ -406,7 +406,7 @@ impl Volume {
             verifier,
             change_seed,
             recovery,
-            writeback: execute::Writeback::new(shares.writeback),
+            writeback: execute::Writeback::new(shares.writeback).timed(shares.account),
             commit_fault: Default::default(),
             tree_lock: None,
         };

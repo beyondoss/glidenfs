@@ -11,7 +11,8 @@ use rustix::{
     },
 };
 use std::{
-    io::{self, IoSlice, IoSliceMut},
+    fs::File,
+    io::{self, IoSlice, IoSliceMut, Seek, Write},
     mem::MaybeUninit,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
@@ -137,4 +138,28 @@ pub fn message(socket: impl AsFd, payload: &mut [u8], empty: Empty) -> io::Resul
         fds,
         cut,
     })
+}
+
+/// The memory file a `metrics` command sends with its question: the text can be
+/// larger than a message, so the answerer writes it there and then answers.
+pub fn page() -> io::Result<File> {
+    let flags = rustix::fs::MemfdFlags::CLOEXEC;
+    Ok(File::from(rustix::fs::memfd_create(
+        "glidenfs-metrics",
+        flags,
+    )?))
+}
+
+/// Write `text` to `page`. Only a memory file is taken: a pipe or a file on a
+/// disk could keep the writer waiting.
+pub fn put(page: OwnedFd, text: &str) -> io::Result<()> {
+    rustix::fs::fcntl_get_seals(&page)?;
+    File::from(page).write_all(text.as_bytes())
+}
+
+/// Copy what was put in `page` to `out`.
+pub fn print(mut page: File, out: &mut impl Write) -> io::Result<()> {
+    page.rewind()?;
+    io::copy(&mut page, out)?;
+    out.flush()
 }

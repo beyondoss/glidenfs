@@ -53,10 +53,14 @@ fn main() -> io::Result<()> {
             let remove = Command::Remove(std::path::absolute(target)?);
             control::ask(Path::new(socket), &remove)
         }
+        ["metrics", socket] => {
+            let text = control::metrics(Path::new(socket))?;
+            io::Write::write_all(&mut io::stdout().lock(), text.as_bytes())
+        }
         ["unmount", socket] => control::ask(Path::new(socket), &Command::Unmount),
         _ => Err(io::Error::other(
             "glidenfs-client serve SOCKET [--take-over] | add SOCKET TARGET SERVER:PORT FOLDER RING \
-             | remove SOCKET TARGET | unmount SOCKET",
+             | remove SOCKET TARGET | unmount SOCKET | metrics SOCKET",
         )),
     }
 }

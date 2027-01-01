@@ -185,7 +185,7 @@ impl Ownership {
             for owner in expired(&silent, now) {
                 proceed.extend(table.step(Event::OwnerEnded { owner }, now).proceed);
             }
-            Self::effects(&mut table, &proceed, true)
+            self.effects(&mut table, &proceed, true)
         };
         self.apply(core, effects)?;
         Ok(())

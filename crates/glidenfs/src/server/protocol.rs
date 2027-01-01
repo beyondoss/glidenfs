@@ -20,6 +20,8 @@ pub(crate) enum Line {
     /// sent with the line.
     Listen(Name),
     Add(Box<Add>),
+    /// Write [`crate::metrics`] into the memory file sent with the line.
+    Metrics,
 }
 
 /// How the folder of an `ADD` reaches the server.
@@ -81,6 +83,9 @@ impl Line {
         if text.contains('\n') {
             return Err(usage());
         }
+        if text == "METRICS" {
+            return Ok(Self::Metrics);
+        }
         let two = |rest: &str| name(&mut rest.split(' ')).filter(|_| rest.split(' ').count() == 2);
         match text.split_once(' ') {
             Some(("STOP", rest)) => two(rest).map(Self::Stop),
@@ -136,6 +141,8 @@ pub(crate) enum Unread {
 pub(crate) enum Said {
     /// To the sender alone: its message named nothing that can be answered.
     Unread(Unread),
+    /// To the sender alone: its file has the metrics, or could not take them.
+    Metrics(bool),
     Ready(Name),
     /// To a client that connects: the volume is served.
     Serving(Name),
@@ -151,6 +158,8 @@ pub(crate) enum Said {
 impl fmt::Display for Said {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::Metrics(true) => f.write_str("METRICS"),
+            Self::Metrics(false) => f.write_str("REFUSED METRICS"),
             Self::Unread(why) => {
                 let why = match why {
                     Unread::Truncated => "truncated",

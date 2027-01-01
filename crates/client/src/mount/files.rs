@@ -7,6 +7,7 @@ use super::{
     rule::Forgotten,
     waits::{self, Want},
 };
+use crate::fuse::On;
 use crate::{
     cache,
     fuse::{Lock, LockKind, reply},
@@ -305,7 +306,10 @@ impl Mount {
                     let wanted = Event::Wanted { upto };
                     self.owner.event(wanted, self.owner.clock())?;
                 }
-                Err(Step::Park { seen })
+                Err(Step::Park {
+                    seen,
+                    on: On::LogUnsent,
+                })
             }
         }
     }

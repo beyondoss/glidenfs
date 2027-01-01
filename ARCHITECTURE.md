@@ -260,6 +260,7 @@ reads or has a free descriptor for), `invalid` (not a command). An `ADD` or
 | `LISTEN A P` (in) | Optional: the launcher's own listening socket for the next `ADD` of `A P`, one descriptor in the same message. See [a restart nobody waits for](#a-restart-nobody-waits-for). |
 | `REFUSED LISTEN A P` (out) | The descriptor is not a socket listening on exactly `A P`, or too many wait; stderr says which. |
 | `STOP A P` (in) | End this volume alone. |
+| `METRICS` (in) / `METRICS` (out) | With one memory file, which the server writes its [metrics](#metrics) into before it answers; `REFUSED METRICS` if it cannot. |
 | `REFUSED MESSAGE REASON` (out) | To the sender alone: see above. |
 | `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make a volume busy. |
 | `READY A P` (out) | It serves; once, not per reopening. |
@@ -2787,6 +2788,29 @@ that position (`ownership::holder`). Each change that would keep one uses one;
 with none left it goes to the server, its grants given back first, as with a
 full grant. The server still refuses one past its count.
 
+## Metrics
+
+`glidenfs metrics` and `glidenfs-client metrics` ask over the control socket the
+program already has. The text is longer than a message, so the command sends a
+memory file with `METRICS` and prints it once answered. The process refuses a
+file that is not one, so writing it never waits.
+
+[`metrics.rs`](crates/wire/src/metrics.rs) is the shared part: `metrics!`
+declares each metric once, with its name and help, and gives both the struct
+counted in and its printing. A label is an enum, so a name, a path or an address
+cannot become one. Each program's set is in its own `metrics.rs`.
+
+* A volume's counts are in its `Account` and a mount's in its NFS client, so
+  they go when it goes. There is no registry.
+* Recording is a relaxed add where a request is answered. Nothing reads it but
+  the printing, and no kernel or State knows of it.
+* What something else holds (grants, unsent changes, table sizes, calls in
+  flight) is read from it when asked, with `try_lock`. What is held is left out
+  and named by `unread`.
+
+The names and how to read them are in
+[DEPLOYMENT.md](DEPLOYMENT.md#metrics).
+
 ## The client's mount
 
 **One process serves every mount of a sandbox, and may die at any instant, so
@@ -2813,6 +2837,8 @@ init that offers the same two words will do. The client says
 `SOCK_SEQPACKET` message a command and one an answer, as the server's is
 ([`unix.rs`](crates/wire/src/unix.rs)). `add`, `remove` and `unmount` (every mount) are idempotent, each
 on a thread of its own, so one that waits for its server holds up no other.
+`metrics` is answered the same way and waits for none of them
+([Metrics](#metrics)).
 
 **Upgrade.** Under systemd a restart of the service is the upgrade: the new
 binary starts with what is stored. With no store,

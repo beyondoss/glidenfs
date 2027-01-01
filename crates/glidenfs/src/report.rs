@@ -56,7 +56,6 @@ impl Counter {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }

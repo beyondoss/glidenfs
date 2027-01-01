@@ -88,8 +88,9 @@ impl Mount {
             return Ok(Reply::Fail(Errno::STALE));
         };
         asked.node = node;
-        if let Reply::Fail(error) = self.dispatch(asked, Call::Getattr { handle: None })? {
-            return Ok(Reply::Fail(error));
+        let known = self.dispatch(asked, Call::Getattr { handle: None })?;
+        if matches!(known, Reply::Fail(_) | Reply::Said(_)) {
+            return Ok(known);
         }
         let mut state = self.owner.state();
         if state.tree.deleted(node) != Some(false) {

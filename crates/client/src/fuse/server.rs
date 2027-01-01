@@ -70,6 +70,7 @@ pub(crate) fn start(
     // is not.
     let flags = fcntl_getfl(&shared.device)?;
     fcntl_setfl(&shared.device, flags | OFlags::NONBLOCK)?;
+    filesystem.serving(super::Calls::of(&shared));
     let server = Server { shared, filesystem };
     server.recover(memory.held, memory.waited);
     let service = Arc::new(Service {
