@@ -378,9 +378,14 @@ impl World {
                 arrives,
                 stale: false,
             });
-            self.arrival_waited |= arrives && reply != Reply::Admit;
+            // Noted only where another uses what moves: the witness of the
+            // scenario about that.
+            self.arrival_waited |=
+                arrives && reply != Reply::Admit && self.used_by_others(s, h).contains(&at);
         }
-        if s.alone && self.server.recalled.len() > recalled {
+        // A folder asked for just before and given after it left, or one whose
+        // RELEASE it passed on the way, is taken back for what it brings in.
+        if s.alone && !cross.raced && self.server.recalled.len() > recalled {
             self.broken = Some("a client's own request took back its own folder");
         }
         if reply != Reply::Admit {
@@ -2010,6 +2015,14 @@ impl World {
             Answer::After { .. } => {
                 let cross = Cross {
                     since: self.holders[h].history.len(),
+                    raced: s.alone
+                        && self.net.iter().any(|msg| match msg {
+                            Msg::Ask { owner, .. } | Msg::Release { owner, .. } => {
+                                World::holder_of(*owner) == h
+                            }
+                            Msg::Granted { h: to, .. } => *to == h,
+                            _ => false,
+                        }),
                 };
                 Some((at, Some(cross)))
             }

@@ -12,6 +12,7 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Hello | glidenfs/src/owner/calls.rs `hello` | `deliver` Hello, `hello` | same |
 | Grant | calls.rs `grant` | `grant` | same; the lists of what is in use are built by the model |
 | Access | owner/plain.rs, refusal.rs, room.rs | plain requests, moves, reclaims, ADOPT | same; `Reach` is built by the model |
+| Access with `arrives` | plain.rs `Table::ask`, volume/gate.rs `placed` (`into`) | `execute`: a holder's own rename across its edge, asked in the parts `ask` takes, beside its GRANT in flight | same; a link of a file is the same ask (no folder moves), and no plain client's or other client's arrival is its own case, being in the way as `touched` |
 | Change | owner/apply.rs | `change` | same |
 | Finished | apply.rs, refusal.rs | `Finish` | same |
 | Postponed | apply.rs | `Postpone` | same |
@@ -82,6 +83,16 @@ The simulator's mount stories hold them to this model (`sim/world/src/replay.rs`
 `rules.rs` here has what the model asks of its own steps too; the rest of what
 the replay asks is true of the model by how its world is built.
 
+## What is lent stays in no other's use
+
+GRANT promises that nothing another client has open, locked or delegated lies
+under the folder. `rules::used_under` asks it of every grant after every step
+(`lent_apart`), and the replay asks it of what the server read for a GRANT
+against the grants the asker already holds. A reclaim still owed and a deleted
+file, which lies nowhere, are not uses. The model's files stay where they are,
+but for one a holder's own rename or link brings in while another uses it
+(`World::landed`).
+
 ## Model transitions with no production line of their own
 
 `Copy`, `Die`, `Crash`, `Reboot`, `Forget`, `Drift`, `NoWord`, `ADay`, `Vanish`,
@@ -91,7 +102,7 @@ network, programs), not the code.
 ## Teeth
 
 Each fault that names a scenario of these models, applied alone, and that
-scenario run. 50 of 50 are caught (51 runs), 0 green. Time is the run without
+scenario run. 51 of 51 are caught (52 runs), 0 green. Time is the run without
 the build. The other ownership faults (124) name kernel, client or mount tests
 only and have not been tried against the model.
 
@@ -126,6 +137,7 @@ a call told to wait leaves the room of its grants as it was).
 | `mut_ownership_lock_silent` | `locks` | a lock is never silently gone | 3 |
 | `mut_ownership_lets_go_here_beside_the_server` | `opened_at_the_server` | nothing forbidden happened | 0 |
 | `mut_ownership_loss_silent` | `lossy` | every waiter is served | 2 |
+| `mut_ownership_own_arrival_passes` | `own_rename_into_a_folder_asked_for` | what is lent is in no other's use | 1 |
 | `mut_ownership_moving_above_lent` | `running_move` | one owner, and it has seen everything | 0 |
 | `mut_ownership_numbers_restart` | `server_restart` | nothing forbidden happened | 1 |
 | `mut_ownership_outlives_lease` | `drift` | nothing forbidden happened | 1 |
@@ -189,6 +201,8 @@ too.
 - The client's tree is modelled, not run: the model calls only `vouched` and
   `may_claim`. A holder's own rename (`Tree::renamed`), a rename that stays
   under the lent folder, and a third folder for one record are not modelled.
+- A rename or link by the holder is asked with the file and where it goes, not
+  the folder it leaves.
 - The guest kernel knows the moved file from the start, opened or not.
 - `mut_ownership_sleep_outlives_boot` and `own_welcome_compares_nothing` are
   caught by a witness alone: no broken promise yet.

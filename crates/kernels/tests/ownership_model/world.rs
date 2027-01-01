@@ -594,6 +594,9 @@ pub const OTHER: CrossId = CrossId(2);
 pub struct Cross {
     /// How long its program's history was when the kernel let it go.
     pub since: usize,
+    /// For [`Scenario::alone`]: a GRANT, its answer or a RELEASE was on its
+    /// way when it left.
+    pub raced: bool,
 }
 
 /// A request let go to the server, where [`Scenario::unanswered`] tells its
