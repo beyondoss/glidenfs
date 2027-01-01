@@ -5,7 +5,7 @@ judge.py collect COVER_DIR OUT          lcov files SEED.lcov to which seeds ran 
 judge.py class PATCH COVER CLEAN_A CLEAN_B SEEDS
     prints: class, a seed to trace (or -), seeds found, seeds that differ, changed lines that ran / all, and the rules broken
 """
-import collections, json, pathlib, re, sys
+import collections, difflib, json, pathlib, re, subprocess, sys, tempfile
 
 
 def collect(where, out):
@@ -29,49 +29,33 @@ def code(text):
 
 
 def changed(patch):
-    """The lines of the unpatched source that the patch is about: those it takes away, and for what it only adds, the line it adds before."""
-    out, name, hunk = [], None, []
-    source = {}
-
-    def flush():
-        if not hunk:
-            return
-        at, body = hunk[0], hunk[1:]
-        src = source.setdefault(name, pathlib.Path(name).read_text().splitlines())
-        gone, added, n = [], [], at
-        for l in body:
-            if l.startswith("-"):
-                if code(l[1:]):
-                    gone.append(n)
-                n += 1
-            elif l.startswith("+"):
-                if code(l[1:]):
-                    added.append(n)
-            else:
-                n += 1
-        if not gone and added:
-            for a in sorted(set(added)):
-                while a <= len(src) and (not src[a - 1].strip() or src[a - 1].strip().startswith("//")):
-                    a += 1
-                gone.append(a)
-        out.extend((name, g) for g in sorted(set(gone)))
-        hunk.clear()
-
-    old = new = 0
-    for l in pathlib.Path(patch).read_text().splitlines():
-        head = re.match(r"@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", l)
-        if old <= 0 and new <= 0:
-            flush()
-            if l.startswith("+++ "):
-                name = l[4:].split("\t")[0].removeprefix("b/")
-            elif head:
-                old, new = int(head[2] or 1), int(head[3] or 1)
-                hunk.append(int(head[1]) + (head[2] == "0"))
-            continue
-        hunk.append(l)
-        old -= l[:1] in ("-", " ", "")
-        new -= l[:1] in ("+", " ", "")
-    flush()
+    """The lines of the unpatched source that the patch is about: those it takes away, and for what it only adds, the line it adds before.
+    From the source as patched, not from the numbers in the patch, which `patch` allows to be off."""
+    out = []
+    names = [l[4:].split("\t")[0].removeprefix("b/") for l in pathlib.Path(patch).read_text().splitlines() if l.startswith("+++ ")]
+    with tempfile.TemporaryDirectory() as at:
+        for name in names:
+            to = pathlib.Path(at, name)
+            to.parent.mkdir(parents=True, exist_ok=True)
+            to.write_bytes(pathlib.Path(name).read_bytes())
+        with open(patch) as said:
+            subprocess.run(["patch", "-p1", "-s", "--no-backup-if-mismatch", "-d", at], stdin=said, stdout=subprocess.DEVNULL, check=True)
+        for name in names:
+            was = pathlib.Path(name).read_text().splitlines()
+            now = pathlib.Path(at, name).read_text().splitlines()
+            lines = set()
+            for op, i, j, k, m in difflib.SequenceMatcher(None, was, now, autojunk=False).get_opcodes():
+                if op == "equal":
+                    continue
+                gone = {n + 1 for n in range(i, j) if code(was[n])}
+                if not gone and any(code(l) for l in now[k:m]):
+                    # Only added: the next line that says something, a closing brace too.
+                    n = i
+                    while n < len(was) - 1 and (not was[n].strip() or was[n].strip().startswith("//")):
+                        n += 1
+                    gone = {n + 1}
+                lines |= gone
+            out.extend((name, n) for n in sorted(lines))
     return out
 
 
