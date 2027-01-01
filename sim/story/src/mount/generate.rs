@@ -228,9 +228,12 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
                 steps.push(Step { at_ms: at_ms + 1_001 + faults.below(10), what });
             }
         }
-        // And one that waits for its state, at two moments in three of a story with trouble. Not with a copy of a running machine: see above.
-        if !troubles.is_empty() && !troubles.contains(&Trouble::Snapshot) && !faults.one_in(3) {
-            let machine = faults.below(u32::from(MACHINES)) as u8;
+        // And, on each machine of a story with trouble, at three moments in four one that waits for its state. Not with a copy of a running
+        // machine: see above.
+        for machine in 0..MACHINES {
+            if troubles.is_empty() || troubles.contains(&Trouble::Snapshot) || faults.one_in(4) {
+                continue;
+            }
             // Few changes are locks: a story that takes them aims at them more often.
             let pair = if kinds.contains(&Kind::Locks) && faults.one_in(4) {
                 faults.pick(&PAIRS.into_iter().filter(|(state, _)| *state == State::OwnLock).collect::<Vec<_>>())

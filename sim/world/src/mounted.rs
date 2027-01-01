@@ -692,14 +692,13 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
     let (mut servers, mut clients) = (servers.into_iter(), clients.into_iter());
     // One story in four on a server that does not lend, as it is without `--owners`.
     let lends = plan.seed % 4 != 0;
-    let mut server_starts = 0;
     // A launcher drives the server where the plan stops one; elsewhere a kill can also land while it starts.
     let launched = faults(plan).any(|f| matches!(f, Fault::StopServer { .. }));
     let begin = move |image, n: u32, words: &str| match launched {
         true => server::Server::launch(image, simos::Proc(1000 + n), words, plan.lease_s, lends),
         false => Ok(start(image, n, plan.lease_s, lends)),
     };
-    let mut server = Some(begin(servers.next().ok_or("no image")?, 0, "")?);
+    let server = Some(begin(servers.next().ok_or("no image")?, 0, "")?);
     server::wait_until_serving(PORT)?;
     let links: Vec<Link> = (0..MACHINES).map(|_| Link::default()).collect();
     let mut machines = Vec::new();
