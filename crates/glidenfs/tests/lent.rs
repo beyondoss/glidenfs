@@ -46,6 +46,8 @@ mod server;
 mod signalled;
 #[path = "lent/stale.rs"]
 mod stale;
+#[path = "lent/stopped.rs"]
+mod stopped;
 #[path = "lent/unanswered.rs"]
 mod unanswered;
 #[path = "lent/waiting.rs"]
@@ -831,6 +833,7 @@ const SHARDS: [&[&str]; 4] = [
     &[
         "signalled",
         "left",
+        "stopped",
         "reboot",
         "cutshort",
         "owed",
@@ -1078,6 +1081,9 @@ fn parent() -> io::Result<()> {
     }
     if wanted("left") {
         left::run(&dir, server.id(), server.address())?;
+    }
+    if wanted("stopped") {
+        stopped::run(&dir, server.id(), server.address())?;
     }
     if wanted("reboot") {
         fs::write(dir.join("boot-g"), "the first boot")?;

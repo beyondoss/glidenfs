@@ -20,6 +20,7 @@ use glidenfs_kernels::ownership::{
 };
 use glidenfs_wire::attr::FileType;
 use rustix::io::Errno;
+use std::sync::atomic::Ordering;
 
 /// `O_ACCMODE` and `O_EXCL`.
 const ACCESS_MODE: u32 = 3;
@@ -130,10 +131,19 @@ impl Mount {
         if asked.request.recovered() && asked.request.was_in_flight() {
             return Err(nfs::Error::Indeterminate.into());
         }
+        // Counted before it looks: whoever ends the process waits for it.
+        self.appends.fetch_add(1, Ordering::SeqCst);
+        if self.ending.load(Ordering::SeqCst) {
+            self.appends.fetch_sub(1, Ordering::SeqCst);
+            return Err(Step::Leave);
+        }
         asked.request.set_in_flight(true);
         let done = self.client.append(OpenId(file), data);
         if matches!(done, Err(nfs::Error::Later | nfs::Error::NotRun)) {
             asked.request.set_in_flight(false);
+            self.appends.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            self.remember(asked.unique, |note| note.appended = true);
         }
         Ok(done?)
     }
