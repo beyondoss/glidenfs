@@ -86,10 +86,10 @@ the replay asks is true of the model by how its world is built.
 ## What is lent stays in no other's use
 
 GRANT promises that nothing another client has open, locked or delegated lies
-under the folder. `rules::used_under` asks it of every grant after every step
-(`lent_apart`), and the replay asks it of what the server read for a GRANT
-against the grants the asker already holds. A reclaim still owed and a deleted
-file, which lies nowhere, are not uses. The model's files stay where they are,
+under the folder. `lent_apart` asks it of every grant after every step. A
+reclaim still owed and a deleted file, which lies nowhere, are not uses. The
+replay does not ask it: a real server says what is in use only at a GRANT, and
+no story with the bug put back had the holder ask for another after it. The model's files stay where they are,
 but for one a holder's own rename or link brings in while another uses it
 (`World::landed`).
 

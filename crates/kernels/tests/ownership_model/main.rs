@@ -596,9 +596,8 @@ fn exclusive(m: &Owned, w: &World) -> bool {
 fn lent_apart(m: &Owned, w: &World) -> bool {
     w.server.grants.iter().all(|g| {
         let h = World::holder_of(id_of(g.owner));
-        let used = w.used_by_others(&m.0, h).into_iter();
-        let used: Vec<_> = used.map(|at| w.lies(at)).collect();
-        !rules::used_under(&g.node, &used)
+        let used = w.used_by_others(&m.0, h);
+        !used.into_iter().any(|at| w.lies(at).starts_with(&g.node))
     })
 }
 

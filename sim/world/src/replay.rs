@@ -219,13 +219,6 @@ impl Check {
                     return;
                 };
                 self.count("server grant lists".into());
-                // `used` is others' than the asker's: none of it may lie under
-                // a grant the asker holds already.
-                let mut own = self.host.table.iter().flat_map(|t| t.grants.iter().filter(|g| g.owner.0 == owner));
-                if let Some(grant) = own.find(|g| rules::used_under(&g.node, used)) {
-                    let lent = grant.node.clone();
-                    self.broke("lent-in-another's-use", || format!("owner {owner:x} grant {lent:?}; used {used:?}"));
-                }
                 let said =
                     rules::grant_lists(&asked.busy, &asked.held, &asked.moving, asked.grace, &asked.running, used, reclaiming);
                 if let Some(why) = said {
