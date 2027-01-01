@@ -184,6 +184,8 @@ pub(super) struct Sent {
     failure: Option<Lost>,
     /// A transmission got no answer.
     unanswered: bool,
+    /// When it was last put on the wire, for an operator.
+    at: Instant,
 }
 
 impl Pending {
@@ -430,6 +432,7 @@ impl Client {
             step: Step::AsSent,
             failure: None,
             unanswered: false,
+            at: Instant::now(),
         };
         self.record(&sent)?;
         let mut pending = Pending {
@@ -455,6 +458,7 @@ impl Client {
             failure: None,
             // The server that had it may have run it.
             unanswered: true,
+            at: Instant::now(),
         };
         Ok(Pending {
             slot,
@@ -466,6 +470,7 @@ impl Client {
     /// Send `pending`'s bytes; a failure is told by [`Client::finish`].
     pub(super) fn transmit(&self, pending: &mut Pending) {
         let Pending { slot, sent, .. } = pending;
+        sent.at = Instant::now();
         // Sent again, a request of the original's session would be answered
         // from its reply cache.
         let done = if !self.worded_or_stopped() {
@@ -528,6 +533,7 @@ impl Client {
             let sent = &mut pending.sent;
             let (seen, reply) = match received {
                 Ok(reply) => {
+                    self.stats.rpc.observe(sent.at.elapsed());
                     self.gone.store(false, Ordering::Release);
                     let Judged { seen, at, flags } = judge(reply.body())?;
                     if flags & STATE_REVOKED != 0 {

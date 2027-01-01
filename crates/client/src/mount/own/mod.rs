@@ -4,6 +4,7 @@
 //! [`Mount::own`] is the one place a request is put to the holder's kernel.
 //! `None` means the server answers it, and the handlers there ask nothing.
 mod change;
+pub(super) use change::now;
 mod data;
 mod fill;
 mod host;

@@ -38,7 +38,7 @@ pub use mount::{Device, attach, detach};
 pub(crate) use mount::{device_at, listed};
 pub use notify::Notifier;
 pub use refuse::refuse;
-pub use request::{Request, Waiting};
+pub use request::{Calls, On, Request, Waiting};
 pub use server::serve;
 pub(crate) use server::start;
 pub(crate) use signals::ends_wait;
@@ -69,4 +69,7 @@ pub trait Filesystem: Send + Sync + 'static {
     /// The transport has answered `unique` itself, which [`Filesystem::handle`]
     /// will not see: whatever was kept for its answer may go.
     fn refused(&self, _header: Header) {}
+
+    /// Told once, before any request: how the calls in flight are counted.
+    fn serving(&self, _calls: Calls) {}
 }

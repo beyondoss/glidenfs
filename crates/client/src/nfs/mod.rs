@@ -209,6 +209,20 @@ pub struct Counts {
 }
 
 /// One more of `count`: its new total, for the line that says so.
+impl Client {
+    /// For an operator: the line to the server.
+    pub(crate) fn measure(&self, now: &crate::metrics::Now) {
+        if let Some(connected) = now.connected.of(crate::metrics::Line::Server) {
+            connected.set(u64::from(!self.gone.load(Ordering::Relaxed)));
+        }
+        let counts = &self.counts;
+        now.connection_errors
+            .set(counts.connection_errors.load(Ordering::Relaxed));
+        now.recoveries
+            .set(counts.recoveries.load(Ordering::Relaxed));
+    }
+}
+
 pub(crate) fn counted(count: &AtomicU64) -> u64 {
     count.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
@@ -219,6 +233,8 @@ pub type Names = dyn Fn(&[u8]) -> Option<(Vec<u8>, Vec<u8>)> + Send + Sync;
 /// A client of one export.
 pub struct Client {
     channel: conn::Channel,
+    /// What an operator graphs of the mount.
+    pub(crate) stats: crate::metrics::Stats,
     owner: Mutex<Vec<u8>>,
     /// Says calls wait: the platform resumed this machine, and nobody has
     /// said yet whether it is a copy.
@@ -272,6 +288,7 @@ impl Client {
             disowned: Mutex::default(),
             stopping: AtomicBool::new(false),
             gone: AtomicBool::new(false),
+            stats: Default::default(),
             verifier: config.verifier,
             patience: config.patience,
             store: Arc::clone(&store),

@@ -13,15 +13,39 @@ use std::{
     collections::HashMap,
     os::fd::{AsFd, OwnedFd},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU8, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How often a signalled call that waits is looked at for a kill.
 const LOOK: Duration = Duration::from_millis(100);
+
+/// What a call not yet answered waits on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum On {
+    /// Nothing set aside: a thread has it, here or asking the server.
+    #[default]
+    Running,
+    /// A folder lent to this mount, or an event of the server.
+    LentFolder,
+    /// The server said not now.
+    ServerLater,
+    /// The guest kernel, to write or drop pages.
+    KernelPages,
+}
+
+impl On {
+    /// Each, in order.
+    pub const ALL: [Self; 4] = [
+        Self::Running,
+        Self::LentFolder,
+        Self::ServerLater,
+        Self::KernelPages,
+    ];
+}
 
 /// Where a request that has not been answered is.
 pub(super) enum Live {
@@ -35,8 +59,44 @@ pub(super) enum Live {
 pub(super) struct Room {
     /// By `unique`.
     pub(super) live: HashMap<u64, Live>,
+    /// When each was read, and what it waits on: for an operator.
+    since: HashMap<u64, (Instant, On)>,
     /// A thread is looking after signalled calls that wait.
     watching: bool,
+}
+
+impl Room {
+    /// `unique` is answered.
+    fn gone(&mut self, unique: u64) {
+        self.live.remove(&unique);
+        self.since.remove(&unique);
+    }
+}
+
+/// The calls not yet answered, to be counted. It keeps nothing alive.
+pub struct Calls(Weak<Shared>);
+
+impl Calls {
+    pub(super) fn of(shared: &Arc<Shared>) -> Self {
+        Self(Arc::downgrade(shared))
+    }
+
+    /// How many wait on each of [`On::ALL`], and when the oldest of them was
+    /// read. `None`: busy, which is not waited for.
+    pub fn count(&self) -> Option<[(u64, Option<Instant>); 4]> {
+        let mut counted = <[(u64, Option<Instant>); 4]>::default();
+        let Some(shared) = self.0.upgrade() else {
+            return Some(counted);
+        };
+        let room = shared.room.try_lock().ok()?;
+        for (began, on) in room.since.values() {
+            if let Some((count, oldest)) = counted.get_mut(*on as usize) {
+                *count = count.saturating_add(1);
+                *oldest = Some(oldest.map_or(*began, |other| other.min(*began)));
+            }
+        }
+        Some(counted)
+    }
 }
 
 /// What requests share.
@@ -111,7 +171,7 @@ impl Shared {
         let Some(header) = slot.header() else {
             return slot.free();
         };
-        self.room().live.remove(&header.unique);
+        self.room().gone(header.unique);
         self.send(&mut slot, header.unique, error, data);
         slot.free();
     }
@@ -281,19 +341,27 @@ pub struct Request {
     shared: Arc<Shared>,
     header: Header,
     recovered: bool,
+    /// When it was read, or taken over.
+    began: Instant,
+    /// What it is to wait on, if it waits.
+    on: On,
 }
 
 impl Request {
     pub(super) fn new(slot: Slot, shared: Arc<Shared>, header: Header, recovered: bool) -> Self {
-        shared
-            .room()
-            .live
-            .insert(header.unique, Live::Running(slot.notes()));
+        let began = Instant::now();
+        {
+            let mut room = shared.room();
+            room.live.insert(header.unique, Live::Running(slot.notes()));
+            room.since.insert(header.unique, (began, On::Running));
+        }
         Self {
             slot: Some(slot),
             shared,
             header,
             recovered,
+            began,
+            on: On::Running,
         }
     }
 
@@ -336,6 +404,16 @@ impl Request {
         }
     }
 
+    /// When it was read.
+    pub fn began(&self) -> Instant {
+        self.began
+    }
+
+    /// Say what the wait that follows is for.
+    pub fn waits_on(&mut self, on: On) {
+        self.on = on;
+    }
+
     /// The arguments that follow the header.
     pub fn body(&self) -> &[u8] {
         self.slot.as_ref().map_or(&[], Slot::body)
@@ -369,7 +447,7 @@ impl Request {
     /// The kernel expects no answer (FORGET).
     pub fn done(mut self) {
         if let Some(slot) = self.slot.take() {
-            self.shared.room().live.remove(&self.header.unique);
+            self.shared.room().gone(self.header.unique);
             slot.free();
         }
     }
@@ -387,10 +465,16 @@ impl Request {
             self.shared.refuse(slot, Errno::INTR);
             return None;
         }
+        if let Some(since) = self.shared.room().since.get_mut(&unique) {
+            since.1 = self.on;
+        }
         Some(Waiting {
             shared: Arc::clone(&self.shared),
             header: self.header,
             recovered: self.recovered,
+            began: self.began,
+            on: self.on,
+            parked: Instant::now(),
         })
     }
 
@@ -416,6 +500,9 @@ pub struct Waiting {
     shared: Arc<Shared>,
     header: Header,
     recovered: bool,
+    began: Instant,
+    on: On,
+    parked: Instant,
 }
 
 impl Waiting {
@@ -436,7 +523,15 @@ impl Waiting {
         slot.notes().bound.store(0, Ordering::Relaxed);
         room.live
             .insert(self.header.unique, Live::Running(slot.notes()));
+        if let Some(since) = room.since.get_mut(&self.header.unique) {
+            since.1 = On::Running;
+        }
         Some(slot)
+    }
+
+    /// What it waited on, and since when.
+    pub fn waited(&self) -> (On, Instant) {
+        (self.on, self.parked)
     }
 
     /// The request, to answer now. `None`: its caller gave up and it has been
@@ -447,6 +542,8 @@ impl Waiting {
             shared: Arc::clone(&self.shared),
             header: self.header,
             recovered: self.recovered,
+            began: self.began,
+            on: self.on,
         })
     }
 }

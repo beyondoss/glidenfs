@@ -359,6 +359,11 @@ impl Owner {
         }
     }
 
+    /// The state if nothing holds it: for an operator, who does not wait.
+    pub(crate) fn try_state(&self) -> Option<MutexGuard<'_, State>> {
+        self.state.try_lock().ok()
+    }
+
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }

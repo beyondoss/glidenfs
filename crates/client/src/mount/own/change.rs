@@ -49,7 +49,7 @@ pub(super) enum Appended {
 }
 
 /// The time now, which an entry's times are.
-pub(super) fn now() -> Time {
+pub(in crate::mount) fn now() -> Time {
     let now = clock_gettime(ClockId::Realtime);
     Time {
         seconds: u64::try_from(now.tv_sec).unwrap_or(0),
