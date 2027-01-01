@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Waiting this long on a server that only says to ask again is said.
-const LONG: Duration = Duration::from_secs(30);
+pub(super) const LONG: Duration = Duration::from_secs(30);
 
 /// Who waits, and for what.
 #[derive(Clone, Copy, Debug)]

@@ -11,6 +11,7 @@ use rustix::{
     time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec},
 };
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, VecDeque},
     io,
     os::fd::{AsFd, OwnedFd},
@@ -289,9 +290,24 @@ impl End {
     }
 }
 
+thread_local! {
+    /// The lane this thread's job has a place in, if the job may give it up.
+    static PLACE: Cell<Option<Arc<Lane>>> = const { Cell::new(None) };
+}
+
+/// The job this thread runs is to wait long: give up its place in its lane, so
+/// that it holds up no other job there. Nothing elsewhere.
+pub(crate) fn waits_in_place() {
+    if let Some(lane) = PLACE.take() {
+        lane.give_up_a_place();
+    }
+}
+
 /// Jobs of one mount, at most `limit` at once. One that panics ends the mount.
 pub(crate) struct Lane {
     limit: usize,
+    /// Its jobs are each their own: one that waits long gives up its place.
+    gives_up: bool,
     state: Mutex<(usize, VecDeque<Job>)>,
     end: Arc<End>,
     pool: &'static Pool,
@@ -299,8 +315,19 @@ pub(crate) struct Lane {
 
 impl Lane {
     pub(crate) fn new(limit: usize, end: &Arc<End>) -> io::Result<Arc<Self>> {
+        Self::made(limit, false, end)
+    }
+
+    /// [`Lane::new`] for jobs that wait for no other of the lane, any of which
+    /// may leave it by [`waits_in_place`].
+    pub(crate) fn of_waits(limit: usize, end: &Arc<End>) -> io::Result<Arc<Self>> {
+        Self::made(limit, true, end)
+    }
+
+    fn made(limit: usize, gives_up: bool, end: &Arc<End>) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             limit,
+            gives_up,
             state: Mutex::default(),
             end: Arc::clone(end),
             pool: pool()?,
@@ -318,7 +345,20 @@ impl Lane {
         }
     }
 
-    fn drain(&self) {
+    /// The place of a job that goes on without it: to the next one queued, if
+    /// any is.
+    fn give_up_a_place(self: &Arc<Self>) {
+        let mut state = lock(&self.state);
+        if state.1.is_empty() {
+            state.0 -= 1;
+        } else {
+            drop(state);
+            let lane = Arc::clone(self);
+            self.pool.run(move || lane.drain());
+        }
+    }
+
+    fn drain(self: &Arc<Self>) {
         loop {
             let job = {
                 let mut state = lock(&self.state);
@@ -328,9 +368,14 @@ impl Lane {
                 };
                 job
             };
+            PLACE.set(self.gives_up.then(|| Arc::clone(self)));
             if catch_unwind(AssertUnwindSafe(job)).is_err() {
                 self.end
                     .raise(Err(io::Error::other("a job of the mount panicked")));
+            }
+            // Given up: the place is another's, or nobody's.
+            if self.gives_up && PLACE.take().is_none() {
+                return;
             }
         }
     }

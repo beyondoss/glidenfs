@@ -13,8 +13,9 @@ use super::{
     establish::Half,
     rpc::Cred,
     store::{Kept, KeptRef, SessionId, Unique},
+    waiter,
 };
-use crate::{log, sync::lock};
+use crate::{log, pool, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
     status::{DELAY, GRACE, MISORDERED, OK},
@@ -30,6 +31,9 @@ use std::{
 const PAUSE: Duration = Duration::from_millis(2);
 /// The longest pause.
 const LONGEST_PAUSE: Duration = Duration::from_millis(500);
+/// The longest pause before a request the server still runs is sent again:
+/// each time may carry 1 MiB, and only a call already long sees it.
+const LONGEST_STILL_RUNNING: Duration = Duration::from_secs(5);
 /// SEQ4_STATUS_EXPIRED_ALL_STATE_REVOKED, EXPIRED_SOME_STATE_REVOKED,
 /// ADMIN_STATE_REVOKED and RECALLABLE_STATE_REVOKED (RFC 8881 §18.46.3).
 const STATE_REVOKED: u32 = 0x08 | 0x10 | 0x20 | 0x40;
@@ -202,11 +206,6 @@ impl Pending {
 /// twice is harmless. Only the outcomes that say so carry it.
 pub(super) struct Unrun(());
 
-impl Unrun {
-    /// Of a request not sent yet.
-    pub(super) const FIRST: Self = Self(());
-}
-
 /// A change that ran: it is not made again.
 pub(super) enum Ran {
     /// Every operation has its result.
@@ -249,8 +248,8 @@ pub(super) enum Finished {
     Unasked(Answer),
     /// Build the request again and start it.
     Again(Unrun),
-    /// The server says not now.
-    Later(Later),
+    /// The server says not now. None of it ran.
+    Later(Unrun),
     /// The server no longer has the session: recover from it first.
     Gone {
         /// The session.
@@ -258,14 +257,6 @@ pub(super) enum Finished {
         /// If the request may then be made again.
         again: Option<Unrun>,
     },
-}
-
-/// What to do once a call the server put off is taken up again.
-pub(super) enum Later {
-    /// The server still runs it: send the same bytes on the same slot.
-    Resend,
-    /// It did not run: build it again.
-    Rebuild(Unrun),
 }
 
 /// A COMPOUND's reply.
@@ -353,6 +344,35 @@ impl Backoff {
     pub(super) fn put_off(&mut self) {
         std::thread::sleep(self.pause);
         self.pause = (self.pause * 2).min(LONGEST_PAUSE);
+    }
+}
+
+/// The wait of [`Client::finish`] for a request the server is not done with.
+#[derive(Default)]
+struct StillRunning {
+    pause: Duration,
+    since: Option<Instant>,
+    told: bool,
+}
+
+impl StillRunning {
+    /// Pause before the request is sent again. The thread waits in place, so
+    /// it gives up the place it has among calls taken up again.
+    fn wait(&mut self, client: &Client, sent: &Sent) {
+        pool::waits_in_place();
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if !self.told && since.elapsed() >= waiter::LONG {
+            self.told = true;
+            log(format_args!(
+                "put_off_long_total={}: the server has only said to wait for {}s: \
+                 it is not done with the request on slot {}",
+                counted(&client.counts.put_off_long),
+                since.elapsed().as_secs(),
+                sent.ticket.slot,
+            ));
+        }
+        self.pause = (self.pause * 2).clamp(PAUSE, LONGEST_STILL_RUNNING);
+        std::thread::sleep(self.pause);
     }
 }
 
@@ -511,12 +531,21 @@ impl Client {
     }
 
     /// Take the reply, reconnecting and sending the request again as long as
-    /// `patience` allows. A server that says not now is not waited for.
+    /// `patience` allows. An operation the server puts off is not waited for.
+    ///
+    /// A request the server may still be running is: a DELAY on SEQUENCE is no
+    /// reply yet, and the same bytes go again on the same slot until there is
+    /// one. Given back then, the slot would go to the next call, which could
+    /// not be made on it, and the request, made anew on another, could be
+    /// overtaken by a later one and then undo it. No outcome here says "still
+    /// running", so no caller can let such a request go. Only a server that
+    /// says nothing for `patience` is given up on.
     ///
     /// The slot stays taken until `pending` is dropped.
     pub(super) fn finish(&self, pending: &mut Pending) -> Result<Finished> {
         let mut backoff = Backoff::new(self.patience);
         let mut broke = None;
+        let mut still_running = StillRunning::default();
         loop {
             let received = match pending.sent.failure.take() {
                 Some(lost) => Err(lost),
@@ -570,8 +599,14 @@ impl Client {
                     });
                 }
                 Next::Again => return Ok(Finished::Again(Unrun(()))),
-                Next::ResendLater => return Ok(Finished::Later(Later::Resend)),
-                Next::AgainLater => return Ok(Finished::Later(Later::Rebuild(Unrun(())))),
+                // Still running, or too busy to take it: which, is not said.
+                Next::ResendLater => {
+                    // An answer to ask again is an answer: the time for none
+                    // starts anew.
+                    backoff.patience.renew();
+                    still_running.wait(self, sent);
+                }
+                Next::AgainLater => return Ok(Finished::Later(Unrun(()))),
                 Next::StepBack => {
                     let gone = match sent.step {
                         Step::Back(gone) => gone,
@@ -620,21 +655,6 @@ impl Client {
         Finished::Gone {
             old: sent.ticket.session,
             again: repeatable.then_some(Unrun(())),
-        }
-    }
-
-    /// [`Client::finish`] for the client's own calls, which have nobody to
-    /// hand a wait to: one the server still runs is sent again here.
-    pub(super) fn finish_waiting(&self, pending: &mut Pending) -> Result<Finished> {
-        let mut backoff = Backoff::new(self.patience);
-        loop {
-            match self.finish(pending)? {
-                Finished::Later(Later::Resend) => {
-                    backoff.put_off();
-                    self.transmit(pending);
-                }
-                finished => return Ok(finished),
-            }
         }
     }
 

@@ -2936,7 +2936,8 @@ A file made in a lent folder therefore changes number once after it is closed:
 
 A call that has to wait (for the server, for the log to be durable, for a lock)
 is parked: it holds no reader, slot or thread, and is made again, and decided
-again, when what it waits for may have come.
+again, when what it waits for may have come. One whose request the server still
+runs is not over, and waits on its thread and slot (Client NFS, below).
 
 **What the guest kernel may keep** is in
 [`cache.rs`](crates/client/src/cache.rs); `tests/cache` holds it against a real
@@ -3012,9 +3013,10 @@ queued behind it and those a program goes on making: its program hears it at
 `fsync` or `close`. The lease's renewal asks every second meanwhile. A call a
 program waits in, an `O_DIRECT` write among them, keeps its own patience. A
 `mounts` run with 60 s of patience and a mapping written without pause saw a
-healthy unlock go after 72 s. Two things have no bound: a server that answers
-every WRITE with "ask again" is waited for, as by a hard mount, and one that
-answers other requests but no WRITE gives each write back its patience in turn.
+healthy unlock go after 72 s. A server that answers but is not done has no
+bound, as by a hard mount: one that tells every WRITE to ask again, and one
+still running a WRITE (its disk does not answer), whose write back stays on its
+slot until it is done. Patience counts only a server that says nothing.
 
 To get out of a wait held by a dead mount, abort it
 (`/sys/fs/fuse/connections/N/abort`) or `umount -f` it.
@@ -3230,6 +3232,21 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   WRITE run twice would undo what another client wrote or cut off in between.
   A process that dies with a request the server never got leaves its slot a
   sequence ahead: the next one steps back until the server takes it.
+* **A request the server may still run keeps its slot.** DELAY on an operation
+  says it did not run, and the call is parked and made anew. DELAY on SEQUENCE
+  says the server is still running what was sent under that slot and sequence,
+  or is too busy to take it. Either way it is no reply yet: `Client::finish`
+  sends the same bytes on the same slot, with pauses up to 5 s, until there is
+  one, and no outcome of it says "still running", so no caller can let such a
+  request go. Let go, its slot would go back to the free list while the server
+  still held it, the next call of any program would take it and be refused
+  there until the disk answered (one stuck WRITE stalled the whole mount), and
+  the request, made anew on another slot, could succeed, be written over, and
+  then be undone by the first copy. The waiting thread gives up its place among
+  the four that take up parked calls (`pool::waits_in_place`). Only a server
+  that says nothing for the client's patience is given up on, and then whether
+  it ran or will run is unknown. A program waiting so cannot be killed until
+  the server answers.
 * **What must outlive a connection** (session, slot sequences, opens and locks)
   lives behind the caller's `Store`, and an open is changed only in one step
   (`change_open`). The client keeps no written data: every WRITE is stable.

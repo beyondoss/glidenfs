@@ -19,7 +19,8 @@ use std::{
 };
 
 /// Calls of one mount taken up again that are made at once. A call here never
-/// waits for another of them.
+/// waits for another of them; one that waits long for the server leaves its
+/// place ([`pool::waits_in_place`]).
 const AT_ONCE: usize = 4;
 
 /// The calls whose time has not come. PROCEED brings every one of them to now,
@@ -96,7 +97,7 @@ impl Later {
         Ok(Self(Arc::new(Parked {
             queue: Mutex::new(Queue::new()),
             proceeds: AtomicU64::new(0),
-            lane: Lane::new(AT_ONCE, end)?,
+            lane: Lane::of_waits(AT_ONCE, end)?,
             run: Box::new(run),
             pool: pool::pool()?,
         })))

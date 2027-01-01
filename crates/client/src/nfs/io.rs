@@ -221,7 +221,7 @@ impl Client {
             let session = self.session()?;
             let slot = self.slots.wait();
             let mut pending = self.start(slot, session, ops, &held.cred, Class::Once, None)?;
-            let finished = self.finish_waiting(&mut pending)?;
+            let finished = self.finish(&mut pending)?;
             drop(pending);
             match finished {
                 Finished::Reply(answer) | Finished::Unasked(answer) => {
@@ -258,8 +258,8 @@ impl Client {
     }
 
     /// The parts of `data`, several in flight. However it ends, no part is
-    /// still on its way to the server when it returns, so that it cannot land
-    /// on a later write.
+    /// still on its way to a server that answers, so that it cannot land on a
+    /// later write: each reply is waited for ([`Client::finish`]).
     fn write_round(
         &self,
         session: Whole,

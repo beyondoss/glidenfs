@@ -337,6 +337,11 @@ impl ShortLease {
     pub(crate) fn address(&self) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], self.port))
     }
+
+    /// The export's directory on the server's disk.
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.root
+    }
 }
 
 impl Drop for ShortLease {
