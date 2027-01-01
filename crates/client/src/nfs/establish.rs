@@ -540,7 +540,9 @@ impl Client {
     /// sleep. Returns when to ask again: thrice in a lease.
     pub fn keep_lease(&self) -> Duration {
         let held = |open: &Opened| matches!(open.state, OpenState::Open(_));
-        if self.store.opens().iter().any(held)
+        let gone = || self.gone.load(Ordering::Acquire);
+        // Also while write backs fail: only an answer ends that.
+        if (gone() || self.store.opens().iter().any(held))
             && let Err(e) = self.renew()
         {
             log(format_args!(
@@ -554,6 +556,9 @@ impl Client {
             && let Err(e) = self.read_limits()
         {
             log(format_args!("the server's limits were not read: {e}"));
+        }
+        if gone() {
+            return UNREAD;
         }
         limits().map_or(UNREAD, |limits| (limits.lease / 3).max(UNREAD))
     }

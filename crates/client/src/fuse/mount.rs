@@ -126,6 +126,18 @@ impl Drop for Device {
 /// root folder. Needs CAP_SYS_ADMIN. Stops compaction moving locked memory,
 /// for the whole machine, until the [`Device`] is dropped.
 pub fn attach(target: &Path, config: Config) -> io::Result<Device> {
+    let uname = rustix::system::uname();
+    let release = uname.release().to_string_lossy();
+    if syncs_past_writes(&release) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "Linux {release} ends a sync of a FUSE mount with its writes still out, so a lock \
+                 would be let go before them: use a kernel outside 6.18.8 to 6.18.20 and 6.19.0 \
+                 to 6.19.10"
+            ),
+        ));
+    }
     // A mount left by a process that had nowhere to keep it answers nothing.
     if matches!(rustix::fs::stat(target), Err(Errno::NOTCONN)) {
         detach(target)?;
@@ -167,6 +179,21 @@ pub fn attach(target: &Path, config: Config) -> io::Result<Device> {
         }
     }
     Ok(device)
+}
+
+/// Whether `release` is a kernel where no wait for one mount's writes exists:
+/// it counts none in `/proc/meminfo` (6.16 and later) and its `syncfs` skips
+/// FUSE ([`syncer`](crate::syncer)). Upstream's stable releases with that
+/// change and not yet its removal.
+fn syncs_past_writes(release: &str) -> bool {
+    let mut parts = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let version = (parts.next(), parts.next(), parts.next().unwrap_or(0));
+    matches!(
+        version,
+        (Some(6), Some(18), 8..=20) | (Some(6), Some(19), 0..=10)
+    )
 }
 
 /// Unmount what [`attach`] mounted, at once.

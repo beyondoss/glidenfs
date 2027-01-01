@@ -2782,6 +2782,10 @@ ended. Who serves is decided by the server's own handover kernel
 ([`handover.rs`](crates/kernels/src/handover.rs)); any failure before the
 commit leaves the old one serving. No mount or add is under way meanwhile.
 
+A process killed while its threads wait in `NOTIFY_INVAL_INODE` for pages only
+it can answer stays a zombie with its mount until a successor serves it, or the
+connection is aborted (`umount -f`, or `abort` in fusectl).
+
 The root folder is for `syncfs` (below). A process killed while it waits for an
 answer of its own cannot die, and with the device kept no successor would be
 started to answer, so it is opened once, as the mount is made, before anything
@@ -2944,7 +2948,43 @@ request. `fsync` waits for the requests but takes the file's inode lock, which
 the very call that needs the give-back may hold. So the wait takes no lock
 ([`syncer.rs`](crates/client/src/syncer.rs)): `syncfs` of the mount starts the
 writeback of every dirty page, then `WritebackTmp` in `/proc/meminfo`, which
-counts the pages of every unanswered FUSE write, is waited for to be 0. The
+counts the pages of every unanswered FUSE write, is waited for to be 0.
+
+**This wait is the machine's, not the mount's, on Linux before 6.16.** A write
+of any FUSE mount that is never answered (a dead mount left behind, a volume of
+the same process whose server is gone) holds every unlock and give-back of
+every mount. There is no exact count of one mount's writes to read there:
+FUSE ends a page's writeback early, and a write queued behind a truncate or an
+`fsync` of its file is in no count but that one (`fuse_flush_writepages`), not
+even in `/sys/fs/fuse/connections/N/waiting`. The kernel keeps the exact wait
+(its sync buckets, asked by `syncfs`) only for virtiofs. A guest kernel that
+sets `fc->sync_fs` for `fuse` would give it: `syncfs` then waits for this
+mount's writes and sends `FUSE_SYNCFS`, after which `WritebackTmp` need not be
+read.
+
+How long another mount's write holds a wait, when its volume is one this
+process serves and that volume's server is gone: about the client's patience
+(120 s) and a `stall` on each side of it. The first write back to run out of
+patience is given up with EIO, and from then until the server answers anything
+every write back of that volume fails at once (`Client::write_back`), those
+queued behind it and those a program goes on making: its program hears it at
+`fsync` or `close`. The lease's renewal asks every second meanwhile. A call a
+program waits in, an `O_DIRECT` write among them, keeps its own patience. A
+`mounts` run with 60 s of patience and a mapping written without pause saw a
+healthy unlock go after 72 s. Two things have no bound: a server that answers
+every WRITE with "ask again" is waited for, as by a hard mount, and one that
+answers other requests but no WRITE gives each write back its patience in turn.
+
+To get out of a wait held by a dead mount, abort it
+(`/sys/fs/fuse/connections/N/abort`) or `umount -f` it.
+
+| Linux | What is waited for |
+|---|---|
+| before 6.16 | `WritebackTmp`: exact, but every mount's |
+| 6.16 and later | `syncfs` itself, this mount's: a page is under writeback until answered, and `WritebackTmp` is always 0 |
+| 6.18.8 to 6.18.20, 6.19.0 to 6.19.10 | nothing: `syncfs` skips FUSE. No volume is mounted (`fuse/mount.rs`) |
+
+The
 `syncfs` is made on the folder kept since the mount was made: it asks nothing
 of the mount.
 
@@ -2973,7 +3013,7 @@ of length of an open file reaches past the grant. It is counted and logged
 |---|---|
 | A write failed | it is answered: the program's `fsync` or `close` says it. `syncfs` answers with it too, whosever file it was; that fails no lock call and holds back no grant |
 | The writeback cannot be started (`syncfs` has no folder to work on) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits_total`) and logged |
-| Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Another FUSE file system that answers no write holds it up too |
+| Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Before Linux 6.16, another FUSE mount that answers no write holds it up too |
 | A write back cannot be answered here | the grant goes back without the wait and the page reaches the server after it: counted and logged |
 | The process dies meanwhile | its successor is asked to drain again |
 

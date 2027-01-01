@@ -1,7 +1,7 @@
 //! Programs that are not ours: SQLite with several writers, one database on
 //! different mounts, and a tree that `git` and `make` work in.
 use crate::{
-    common::{Program, Trouble, at, check, close, fail, now_ms, sleep_ms},
+    common::{BUSY, Program, Trouble, at, check, close, fail, now_ms, sleep_ms},
     helper::Helper,
 };
 use std::{
@@ -241,6 +241,15 @@ impl Tree {
         Ok(())
     }
 
+    /// The sources as another mount shows them.
+    fn looked_at(&mut self, numbers: &[u64]) -> io::Result<()> {
+        let m = if self.mount == 0 { 2 } else { 0 };
+        let own = std::mem::replace(&mut self.mount, m);
+        let seen = self.sources(numbers);
+        self.mount = own;
+        seen
+    }
+
     fn write(&mut self, name: &str, text: &str) -> io::Result<()> {
         let path = self.root().join(name);
         self.program.step(&format!("write {name}"), || {
@@ -308,6 +317,11 @@ impl Tree {
         })?;
         let now = self.now.clone();
         self.sources(&now)?;
+        // Now and then from a mount that lives the whole run: it takes the
+        // folder back from whoever is lent it.
+        if self.commits.is_multiple_of(7) {
+            self.looked_at(&now)?;
+        }
         if self.commits.is_multiple_of(3) {
             self.command("git", &["checkout", "-q", "HEAD~1"])?;
             let before = self.before.clone();
@@ -414,6 +428,7 @@ pub(crate) fn tree(program: Program, mount: usize) -> io::Result<()> {
             tree.program.held("idle", "idling")?;
         }
         tree.once()?;
-        tree.program.pace(20);
+        // Alone on a lent mount: its work is cheap there and is what is soaked.
+        tree.program.pace(if tree.mount < BUSY { 20 } else { 5 });
     }
 }

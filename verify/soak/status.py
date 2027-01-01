@@ -46,10 +46,10 @@ def main(folder):
         stale = said["operations_by_kind"].get("files estale_retried", 0)
         if stale:
             lines.append(f"ESTALE retried (known, Linux): {stale}")
-        old = said["operations_by_kind"].get("shared stale_append_reads", 0)
-        if old:
-            lines.append(f"TOLERATED stale reads (known fault): {old}")
         lines.append("faults: " + " ".join(f"{k}={n}" for k, n in said["faults"].items()))
+        lent = said.get("lent")
+        if lent:
+            lines.append("lent: " + ", ".join(f"{k} {n:,}" for k, n in lent.items()))
         missing = said["not_seen_yet"]
         more = f" +{len(missing) - 4}" if len(missing) > 4 else ""
         lines.append("not yet: " + (", ".join(missing[:4]) + more if missing else "nothing"))
@@ -65,7 +65,7 @@ def main(folder):
             return f"{'gone' if now is None else now}({'-' if warm is None else warm})"
 
         for of in said["processes"]:
-            values = " ".join(pair(of, n) for n in ("rss_mb", "fds", "threads"))
+            values = " ".join(pair(of, n) for n in ("anon_mb", "fds", "threads"))
             lines.append(f" {of['of']}: {values}")
         lines.append(f"cpu {said['cpu_cores_average']:.2f} cores average")
         lines.append(

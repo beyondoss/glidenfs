@@ -32,6 +32,21 @@ fn replaced(n: usize) -> bool {
     n % 2 == 1
 }
 
+/// The hidden names at the server: an owner's, and those for plain opens, which
+/// carry no owner.
+fn kept(export: &Path) -> io::Result<(usize, usize)> {
+    let (mut owned, mut plain) = (0, 0);
+    for entry in fs::read_dir(export.join(".glidenfs-new-kept"))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&format!("{:032x}-", 0)) {
+            plain += 1;
+        } else {
+            owned += 1;
+        }
+    }
+    Ok((owned, plain))
+}
+
 /// A folder's link count is 2 and one for each folder a listing shows.
 fn counted(folder: &Path) -> io::Result<()> {
     let mut shown = 0;
@@ -81,9 +96,13 @@ pub(super) fn run(dir: &Path) -> io::Result<()> {
             read.starts_with(b"MORE"),
         )?;
     }
-    // As many as it said it had room for, and not one more.
-    let kept = fs::read_dir(export.join(".glidenfs-new-kept"))?.count();
-    check(|| format!("the server keeps {kept} files"), kept == MOST)?;
+    // As many for the owner as it said it had room for, and not one more. The
+    // others are open at the server, which keeps those for as long.
+    let (owned, plain) = kept(&export)?;
+    check(
+        || format!("the server keeps {owned} files of the owner's and {plain} for their opens"),
+        (owned, plain) == (MOST, FILES - MOST),
+    )?;
     let wanted: Vec<String> = (0..FILES)
         .filter(|n| replaced(*n))
         .map(|n| format!("f{n}"))
@@ -116,6 +135,14 @@ pub(super) fn run(dir: &Path) -> io::Result<()> {
         }
     }
     drop(open);
+    let began = Instant::now();
+    while kept(&export)?.1 != 0 {
+        check(
+            || "files nobody has open are kept".into(),
+            began.elapsed() < PATIENCE,
+        )?;
+        thread::sleep(Duration::from_millis(100));
+    }
     // The server has made its hidden folder: the root does not count it.
     let root = dir.join("k");
     counted(&root)?;

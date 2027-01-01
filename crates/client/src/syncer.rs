@@ -13,7 +13,12 @@
 //! - `WritebackTmp` in `/proc/meminfo` counts the pages of every FUSE write
 //!   that is not answered, queued ones too. Read as 0, after the per-CPU
 //!   counts are folded, none that was begun before is out. Another FUSE file
-//!   system's writes are counted with ours, which only makes the wait longer.
+//!   system's writes are counted with ours, and one that is never answered
+//!   holds every wait on the machine.
+//!
+//! From Linux 6.16 a page stays under writeback until its write is answered
+//! and `WritebackTmp` is always 0: `syncfs` alone waits, for this mount only.
+//! Where its `syncfs` skips FUSE, nothing is mounted (`fuse/mount.rs`).
 use crate::fuse::Device;
 use std::{
     io, thread,

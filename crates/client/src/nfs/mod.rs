@@ -231,6 +231,9 @@ pub struct Client {
     disowned: Mutex<Vec<SessionId>>,
     /// Whoever makes a session is to stop: [`Client::copied`] waits for it.
     stopping: AtomicBool,
+    /// A write of the kernel's pages ran out of patience and the server has
+    /// not answered since: the next fail at once ([`Client::write_back`]).
+    gone: AtomicBool,
     patience: Duration,
     store: Arc<dyn Store>,
     slots: Arc<session::Slots>,
@@ -268,6 +271,7 @@ impl Client {
             names: OnceLock::new(),
             disowned: Mutex::default(),
             stopping: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             verifier: config.verifier,
             patience: config.patience,
             store: Arc::clone(&store),
