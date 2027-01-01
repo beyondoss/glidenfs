@@ -1,6 +1,6 @@
 //! As [`crate::generate`]: swarms of kinds and faults, and moments at which programs meet on one file while something fails.
 
-use super::{Act, BLOCKS, FDS, FOLDERS, MACHINES, NAMES, PROGRAMS, What};
+use super::{Act, BLOCKS, FDS, FOLDERS, MACHINES, NAMES, PROGRAMS, What, Wake};
 use crate::generate::Rng;
 use crate::plan::{LinkState, Plan, Step};
 
@@ -39,9 +39,11 @@ enum Fault {
     Reboot,
     AtRelease,
     Planned,
+    Sleep,
+    Copy,
 }
 
-const TROUBLES: [Fault; 8] = [Fault::AtRelease, Fault::Planned, Fault::Reboot, Fault::Client, Fault::Server, Fault::Cut, Fault::Silent, Fault::LoseReplies];
+const TROUBLES: [Fault; 10] = [Fault::AtRelease, Fault::Planned, Fault::Sleep, Fault::Copy, Fault::Reboot, Fault::Client, Fault::Server, Fault::Cut, Fault::Silent, Fault::LoseReplies];
 
 /// What a program probably has at a descriptor.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -149,6 +151,8 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
                 Fault::Server => What::KillServer { down_ms: faults.pick(&[5, 200, 2_000]) },
                 Fault::AtRelease => What::KillServerAtRelease { down_ms: faults.pick(&[5, 200, 2_000]) },
                 Fault::Planned => What::StopServer { down_ms: faults.pick(&[5, 200, 2_000]) },
+                Fault::Sleep => What::Sleep { machine, ms, wake: Wake::Same },
+                Fault::Copy => What::Sleep { machine, ms, wake: faults.pick(&[Wake::Copy, Wake::CopyUntold]) },
                 Fault::Cut => What::Link { machine, state: LinkState::Cut, ms },
                 Fault::Silent => What::Link { machine, state: LinkState::Silent, ms },
                 Fault::LoseReplies => What::Link { machine, state: LinkState::LoseReplies, ms },

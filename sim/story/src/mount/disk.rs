@@ -1,7 +1,7 @@
 //! One local disk, and what it answers: the whole of what programs were promised.
 
 use super::{FOLDERS, NAMES, Op, Outcome};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const ALL: usize = (FOLDERS * NAMES) as usize;
 
@@ -24,6 +24,10 @@ pub struct Disk {
     opens: BTreeMap<u64, (File, bool)>,
     /// Bits of blocks each program has locked shared and exclusive.
     locks: BTreeMap<(File, u8), (u8, u8)>,
+    /// Locks a copy's original took, which the server keeps until its lease runs out: whether another is refused them is not said.
+    left: BTreeMap<(File, u8), (u8, u8)>,
+    /// The files whose opens a program may have lost with its locks.
+    lost: BTreeSet<(u8, File)>,
 }
 
 fn bits(from: u8, to: u8) -> u8 {
@@ -55,6 +59,16 @@ impl Disk {
     /// Whether `open` is of a file no name leads to.
     pub fn unnamed(&self, open: u64) -> bool {
         self.opens.get(&open).is_some_and(|(file, _)| self.files[usize::from(*file)].links == 0)
+    }
+
+    /// Whether `program` may have lost `open`.
+    pub fn lost(&self, program: u8, open: u64) -> bool {
+        self.opens.get(&open).is_some_and(|(file, _)| self.lost.contains(&(program, *file)))
+    }
+
+    /// Whether `program` holds a lock on the file of `open`.
+    pub fn locked(&self, program: u8, open: u64) -> bool {
+        self.opens.get(&open).is_some_and(|(file, _)| self.locks.contains_key(&(*file, program)))
     }
 
     /// `op` done, whoever was told what. False: it could not be.
@@ -158,8 +172,9 @@ impl Disk {
                     f == file && p != program && (alone | if exclusive { shared } else { 0 }) & want != 0
                 };
                 let taken = self.locks.iter().any(held);
+                let may_be_taken = self.left.iter().any(|(&(f, _), &(shared, alone))| f == file && (alone | if exclusive { shared } else { 0 }) & want != 0);
                 match outcome {
-                    Outcome::Errno(libc_errno::EAGAIN | libc_errno::EACCES) => !wait && taken,
+                    Outcome::Errno(libc_errno::EAGAIN | libc_errno::EACCES) => !wait && (taken || may_be_taken),
                     Outcome::Ok if !taken => {
                         let (shared, alone) = self.locks.entry((file, program)).or_default();
                         (*shared, *alone) = if exclusive { (*shared & !want, *alone | want) } else { (*shared | want, *alone & !want) };
@@ -180,6 +195,17 @@ impl Disk {
             }
             (Op::Gone, Outcome::Ok) => {
                 self.locks.retain(|(_, of), _| *of != program);
+                true
+            }
+            (Op::Copied, Outcome::Ok) => {
+                for ((file, of), held) in std::mem::take(&mut self.locks) {
+                    if of == program {
+                        self.left.insert((file, of), held);
+                        self.lost.insert((of, file));
+                    } else {
+                        self.locks.insert((file, of), held);
+                    }
+                }
                 true
             }
             (Op::Unlink { name } | Op::Rename { name, .. }, Outcome::Errno(libc_errno::ENOENT)) => self.names[usize::from(name)].is_none(),

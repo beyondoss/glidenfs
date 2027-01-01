@@ -5,7 +5,7 @@ use crate::kernel::{DIED, Handle, Kernel, NEVER, ROOT};
 use crate::server;
 use crate::story::{PORT, machine, start};
 use sim_link::Link;
-use sim_story::mount::{Act, BLOCKS, Event, FDS, FOLDERS, MACHINES, NAMES, Op, Outcome, PROGRAMS, What};
+use sim_story::mount::{Act, BLOCKS, Event, FDS, FOLDERS, MACHINES, NAMES, Op, Outcome, PROGRAMS, What, Wake};
 use sim_story::plan::{LinkState, Plan};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -84,6 +84,7 @@ impl Machine {
 
     /// A kernel, a mount laid out in memory, and a name for the boot.
     fn boot(number: u8, boot: u32, image: &Image) -> Result<(Arc<Kernel>, OwnedFd, i32), String> {
+        std::fs::write(format!("machine-{number}/vmclock"), vmclock()).map_err(|e| e.to_string())?;
         std::fs::write(format!("machine-{number}/boot"), format!("machine {number} boot {boot}\n")).map_err(|e| e.to_string())?;
         let (kernel, device) = Kernel::new(&format!("fuse-{number}-{boot}.sock")).map_err(|e| format!("the device: {e}"))?;
         // SAFETY: the device is open.
@@ -95,6 +96,7 @@ impl Machine {
     }
 
     fn boot_again(&mut self, image: Image) -> Result<(), String> {
+        crate::replay::woke(usize::from(self.number));
         self.boots += 1;
         (self.kernel, self.device, self.memory) = Self::boot(self.number, self.boots, &image)?;
         self.serve(image);
@@ -120,6 +122,30 @@ impl Machine {
             panic!("the client ended with {ended}");
         });
     }
+}
+
+/// Where in a VMClock page its generation counter is.
+const GENERATION: usize = 104;
+
+/// The VMClock page a machine boots with, as far as a mount reads it.
+fn vmclock() -> Vec<u8> {
+    let mut page = vec![0; 4096];
+    page[0..4].copy_from_slice(&0x4b4c_4356_u32.to_le_bytes());
+    page[8..10].copy_from_slice(&1_u16.to_le_bytes());
+    // It has a generation counter.
+    page[24..32].copy_from_slice(&(1_u64 << 8).to_le_bytes());
+    page[GENERATION..GENERATION + 8].copy_from_slice(&1_u64.to_le_bytes());
+    page
+}
+
+/// The machine is a snapshot restored from now on: its counter has moved.
+fn copy(machine: usize) {
+    use std::os::unix::fs::FileExt as _;
+    let path = format!("machine-{machine}/vmclock");
+    let page = std::fs::OpenOptions::new().read(true).write(true).open(path).expect("the page is there");
+    let mut count = [0; 8];
+    page.read_exact_at(&mut count, GENERATION as u64).expect("the page is whole");
+    page.write_all_at(&(u64::from_le_bytes(count) + 1).to_le_bytes(), GENERATION as u64).expect("the page is written");
 }
 
 /// Why a program goes no further.
@@ -435,6 +461,7 @@ enum Turn {
     StartServer,
     KillAtRelease(u32),
     StopServer(u32),
+    Sleep(usize, u32, Wake),
     Break(usize, LinkState),
     Heal(usize),
 }
@@ -451,6 +478,7 @@ fn turns(plan: &Plan<What>) -> Vec<(u32, Turn)> {
             What::KillServer { down_ms } => turns.extend([(at, Turn::KillServer), (at + down_ms, Turn::StartServer)]),
             What::KillServerAtRelease { down_ms } => turns.push((at, Turn::KillAtRelease(down_ms))),
             What::StopServer { down_ms } => turns.push((at, Turn::StopServer(down_ms))),
+            What::Sleep { machine, ms, wake } => turns.push((at, Turn::Sleep(machine.into(), ms, wake))),
             What::Link { machine, state, ms } => turns.extend([(at, Turn::Break(machine.into(), state)), (at + ms, Turn::Heal(machine.into()))]),
             What::Act { .. } => {}
         }
@@ -508,6 +536,7 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
             std::thread::spawn(move || program.perform(acts))
         })
         .collect();
+    let mut sleeps = Vec::new();
     for (ms, turn) in turns(plan) {
         std::thread::sleep(at(ms).saturating_duration_since(Instant::now()));
         let at_us = history.now();
@@ -587,6 +616,30 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                     server = Some(begin(servers.next().ok_or("no image left")?, server_starts, &words)?);
                 }
             }
+            Turn::Sleep(n, ms, wake) => {
+                let (memory, history) = (machines[n].memory, history.clone());
+                sleeps.push(std::thread::spawn(move || {
+                    // SAFETY: the mount's memory outlives the story.
+                    let memory = unsafe { std::os::fd::BorrowedFd::borrow_raw(memory) };
+                    let Ok(platform) = glidenfs_client::mount::platform(memory) else { return };
+                    // No client to hear it, or no end to what it gives back: it did not sleep.
+                    let slept = matches!(platform.prepare_sleep(Duration::from_secs(20)), Ok(true));
+                    if slept {
+                        crate::replay::slept(n);
+                        history.tell(Event::Slept { machine: n as u8, at_us: history.now() });
+                    }
+                    std::thread::sleep(Duration::from_millis(ms.into()));
+                    crate::replay::woke(n);
+                    if slept && wake != Wake::Same {
+                        history.tell(Event::Copied { machine: n as u8, at_us: history.now() });
+                        copy(n);
+                    }
+                    match wake {
+                        Wake::CopyUntold if slept => {}
+                        _ => drop(platform.woke(slept && wake == Wake::Copy)),
+                    }
+                }));
+            }
             Turn::Break(n, state) => {
                 history.tell(Event::Link { machine: n as u8, state, at_us });
                 match state {
@@ -603,6 +656,10 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
         }
     }
     links.iter().for_each(Link::heal);
+    // A machine still asleep is woken before anyone looks.
+    for sleep in sleeps {
+        sleep.join().map_err(|_| "the platform panicked")?;
+    }
     let mut hung = false;
     for program in programs {
         hung |= program.join().map_err(|_| "a program panicked")?.is_err();
