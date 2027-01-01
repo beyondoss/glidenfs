@@ -2600,8 +2600,7 @@ recovers at once; none waits for another.
 * META lists a lent folder in pages, a folder before what is in it.
 * RELEASE answers the lent folder's change attribute. A folder no longer where
   it was lent has none told and is logged; the grant is given back all the same.
-  RELEASE is never answered STALE for a folder: the holder takes that for a
-  grant already gone, and the server would keep it until the holder is ended.
+  RELEASE of a grant already gone is answered as done, and never STALE.
 * A file removed while open keeps a hidden name. ADOPT makes it an ordinary
   open; the name goes once its owner holds no grant and nobody has the file
   open (looked at once a second after a grant ends, and after a restart;

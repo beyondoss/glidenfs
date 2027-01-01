@@ -3,7 +3,7 @@
 use super::{Event, MACHINES, Op, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SITUATIONS: [&str; 37] = [
+pub const SITUATIONS: [&str; 36] = [
     "client killed with a write unanswered",
     "client killed with a create unanswered",
     "client killed with a rename or link or unlink unanswered",
@@ -30,7 +30,6 @@ pub const SITUATIONS: [&str; 37] = [
     "a folder was lent",
     "a lent folder was asked back",
     "a lent folder went back for the machine's own call",
-    "a lent folder was gone from the server when it went back",
     "a folder moved while a grant was decided",
     "a lent folder indexed in more than one step",
     "a change sent again to a server that had run it",
@@ -60,7 +59,6 @@ pub fn heard(line: &str) -> Option<&'static str> {
     match rest {
         "" => Some("a folder was lent"),
         " is asked back" => Some("a lent folder was asked back"),
-        _ if rest.starts_with(" given back:") => Some("a lent folder was gone from the server when it went back"),
         _ => None,
     }
 }

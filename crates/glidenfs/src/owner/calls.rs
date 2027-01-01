@@ -486,9 +486,7 @@ impl Ownership {
         // answers with nothing.
         let mut changed = Vec::new();
         if let Ok(node) = self.lent(caller.owner, number) {
-            // What is said of the folder never keeps the grant here: the
-            // holder takes a STALE answer to RELEASE for a grant already gone,
-            // and would not give it back again.
+            // What is said of the folder never keeps the grant here.
             match export.volume.folder_at(&export.core, &node) {
                 Ok(folder) => changed.push(wire::Changed {
                     fileid: node.last().ok_or(SERVERFAULT)?.0,
