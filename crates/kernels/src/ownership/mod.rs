@@ -52,6 +52,7 @@ use vstd::prelude::*;
 pub mod asks;
 pub mod expiry;
 pub mod holder;
+pub mod index;
 pub mod parents;
 pub mod redo;
 pub mod room;
@@ -150,6 +151,52 @@ pub fn forgets(grace: bool, holds: bool, open: bool) -> (result: bool)
         result == (!grace && !holds && !open),
 {
     !grace && !holds && !open
+}
+
+/// What becomes of an open in a page a holder gives back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Adopts {
+    /// The grant answers for the file.
+    Granted,
+    /// It lies elsewhere: another's to give.
+    Elsewhere,
+    /// Where it lies is not known: opened only as the user could without a
+    /// grant, once nobody else is lent anything it might lie under.
+    Ask,
+    /// Where it lies is not known, and the server waits for reclaims: opened
+    /// only as the user could without a grant, and at once, as a reclaim is.
+    /// The holder had it open before the restart, and waiting for another's
+    /// folder could wait for a reclaim that waits for this one.
+    Held,
+}
+
+/// An open in a page: of a file `kept` for this owner, `covered` by the grant,
+/// or `placed` somewhere the server knows, while it `reclaims` or not.
+pub fn adopts(kept: bool, covered: bool, placed: bool, reclaims: bool) -> (result: Adopts)
+    ensures
+        result is Granted <==> kept || covered,
+        result is Elsewhere <==> !kept && !covered && placed,
+        result is Held <==> !kept && !covered && !placed && reclaims,
+{
+    if kept || covered {
+        Adopts::Granted
+    } else if placed {
+        Adopts::Elsewhere
+    } else if reclaims {
+        Adopts::Held
+    } else {
+        Adopts::Ask
+    }
+}
+
+/// Whether a restarted server, whose table `waits`, is done waiting: the lease
+/// has passed or every owner with a log has said HELLO. State must be done
+/// waiting for reclaims too.
+pub fn grace_over(waits: bool, passed: bool, all_heard: bool) -> (result: bool)
+    ensures
+        result == (waits && (passed || all_heard)),
+{
+    waits && (passed || all_heard)
 }
 
 /// The same limit in bytes.

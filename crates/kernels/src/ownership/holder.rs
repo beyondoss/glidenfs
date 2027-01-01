@@ -32,7 +32,6 @@
 //! * on [`Tell::NewOwner`] it takes a new owner id before it sends anything,
 //!   and delivers no reply meant for the old one. The log never starts again
 //!   under an id the server may still get an old change for;
-//! * it says [`Event::Expired`] when the server's lease refuses it;
 //! * the names given for a call are every name the object has, and for a
 //!   rename or link also the names it makes; `opened` is the grant the file
 //!   was opened under;
@@ -120,7 +119,7 @@ pub use grants::lend;
 use grants::{adopted, counted, drained, give_back, granted, recall, refused, renewed, roomed};
 #[cfg(verus_keep_ghost)]
 pub use grants::{lends_under, lent_now, lent_one, may_lend};
-use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
+use life::{cleared, guest_restarted, rejoined, woke, worker_restarted};
 use locks::{crossed, ran, unanswered};
 use log::synced;
 use room::{closed, recounted};
@@ -363,8 +362,6 @@ pub enum Event {
     },
     /// The lease was renewed by a request sent at `sent` in `generation`.
     Renewed { sent: Millis, generation: u64 },
-    /// The lease refuses this holder: it ran out.
-    Expired { at: Millis },
     /// The server wants the grant back.
     Recalled { number: GrantId },
     /// The holder wants the server to have what is open under the grant.
@@ -863,7 +860,6 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         } else {
             (h, Tell::Done)
         },
-        Event::Expired { at } => (expired(h, at), Tell::Done),
         Event::Recalled { number } => recall(h, number, Cause::Server, clock.now),
         Event::Yield { number } => recall(h, number, Cause::OwnCall, clock.now),
         Event::Closed { number } => (closed(h, number), Tell::Done),

@@ -10,6 +10,9 @@ description = "One story: the real server in simos, clients speaking NFS to it"
 [dependencies]
 # The wire client of the repo's tests names `serve_until`.
 glidenfs = { path = "../../crates/glidenfs", features = ["fixture"] }
+# What the two libraries tell (`src/replay.rs`), in the types they were built with.
+glidenfs-client = { path = "../../crates/client", features = ["fixture"] }
+glidenfs-kernels = { path = "../../crates/kernels" }
 libc = "0.2"
 serde = "1"
 serde_json = "1"

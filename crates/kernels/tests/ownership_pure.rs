@@ -264,6 +264,7 @@ fn chain(nodes: &[u64]) -> Node {
 /// Owner 1 asks for the folder `nodes` ends in.
 fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server, Reply) {
     let event = server::Event::Grant {
+        grace: false,
         owner: OwnerId(1),
         principal: Principal(1),
         boot: Boot(1),

@@ -40,4 +40,18 @@ pub fn reclaim_refused(status: u32, locked: bool) -> (r: Refused)
     }
 }
 
+/// What becomes of the open when one call of its reclaim was refused. Once the
+/// OPEN was taken back (`at_open` false: a LOCK under it was refused) there is
+/// no opening it again: the program holds a range it may no longer have.
+pub fn refused_at(status: u32, at_open: bool, locked: bool) -> (r: Refused)
+    ensures
+        r == Refused::Reopen <==> at_open && !locked && gone(status),
+{
+    if at_open {
+        reclaim_refused(status, locked)
+    } else {
+        Refused::Lost
+    }
+}
+
 } // verus!

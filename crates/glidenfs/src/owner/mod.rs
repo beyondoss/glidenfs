@@ -81,7 +81,7 @@ use glidenfs_kernels::{
     ownership::{
         GrantId, KEPT_MOST, Millis, Node, OwnerId, Position, Principal,
         expiry::holder_over,
-        overlaps,
+        grace_over, overlaps,
         room::{Disk, Promise, promised},
         server::{self, Event, Out, Reply, Server},
     },
@@ -256,6 +256,7 @@ impl Ownership {
         let mut store = store::Store::new(directory);
         store.provision()?;
         let (server, watched) = store.load(lease, lends)?;
+        crate::watch::tell(&crate::watch::Fact::Loaded { table: &server });
         // A stop between a log's end and its mark's removal left the file.
         for owner in store.marked_owners()? {
             if !server.logs.iter().any(|log| log.owner == owner) {
@@ -373,8 +374,8 @@ impl Ownership {
         {
             let table = lock(&self.table)?;
             let server = &table.server;
-            if !server.grace || (now.0 < server.lease.0 && !server.logs.iter().all(|log| log.heard))
-            {
+            let heard = server.logs.iter().all(|log| log.heard);
+            if !grace_over(server.grace, now.0 >= server.lease.0, heard) {
                 return Ok(());
             }
         }

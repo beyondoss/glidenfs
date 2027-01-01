@@ -1,0 +1,11 @@
+State waits for reclaims, the table knows of no restart, and a folder is lent.
+verus: refused
+binary: ownership_model scenarios::a_server_without_its_table
+red: nothing forbidden happened
+--- a/crates/kernels/src/ownership/server/grant.rs
++++ b/crates/kernels/src/ownership/server/grant.rs
+@@ -318,3 +318,3 @@
+-    } else if s.grace || ask.grace {
++    } else if s.grace {
+         Some(Reason::Grace)
+     } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS || client_spent(ask.free, own) {

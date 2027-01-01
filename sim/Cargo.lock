@@ -478,6 +478,8 @@ name = "sim-world"
 version = "0.0.0"
 dependencies = [
  "glidenfs",
+ "glidenfs-client",
+ "glidenfs-kernels",
  "libc",
  "rustix",
  "serde",

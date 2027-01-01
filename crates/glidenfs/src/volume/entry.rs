@@ -9,7 +9,9 @@ use crate::owner::{Ownership, applied::Made, parents::Changed, touched::Written}
 use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
 use disk::entry::Staged;
 use glidenfs_kernels::ownership::{
-    GrantId, Node, OwnerId, is_covered,
+    GrantId, Node, OwnerId,
+    index::last_name,
+    is_covered,
     parents::{Reach, reach},
     redo::{Did, Found, found},
 };
@@ -246,6 +248,8 @@ impl Volume {
         name: &[u8],
     ) -> Result<()> {
         let (into, dir) = Self::folder(into)?;
+        let owners = lent.owners;
+        let _changing = owners.index_changing(lent.grant)?;
         disk::entry::link(&AsServer::server(), &pin, &dir, name)?;
         Self::indexed(lent, &pin)?;
         Self::linked(lent, object, Self::changed(&pin)?, into);
@@ -262,11 +266,11 @@ impl Volume {
             Err(e) => return Err(e.into()),
         }
         if let Some((object, links, inode)) = taken {
-            if links == 1 {
+            let last = last_name(false, false, links);
+            if last {
                 lent.owners.index_remove(lent.grant, inode)?;
             }
             let dir = self.identify(dir)?.id;
-            let last = links == 1;
             lent.moved.push(Moved::Name { dir, object, last });
         }
         Ok(())
@@ -310,6 +314,8 @@ impl Volume {
         let moved = disk::server::lookup(&server, from, old, None)?;
         let over = self.shown(to, new)?;
         let id = self.identify(moved.try_clone()?)?.id;
+        let owners = lent.owners;
+        let _changing = owners.index_changing(lent.grant)?;
         disk::entry::rename(&server, (from, old), (to, new), RenameFlags::empty())?;
         if let Some((over, links, inode)) = over.filter(|(over, ..)| *over != id) {
             // Replaced, so removed: nothing moved with it.
@@ -425,7 +431,7 @@ impl Volume {
         if let Some((object, links, inode)) = taken {
             Self::unnamed(lent, object, Changed::Name(inode), *folder);
             // A kept file still has its hidden name.
-            let last = keep.is_none() && (directory || links == 1);
+            let last = last_name(keep.is_some(), directory, links);
             if last {
                 lent.owners.index_remove(lent.grant, inode)?;
             }

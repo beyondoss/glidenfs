@@ -318,15 +318,20 @@ impl Ownership {
         if store.written() >= generation {
             return Ok(());
         }
-        let (generation, bytes) = {
+        let (generation, bytes, told) = {
             let table = lock(&self.table)?;
-            (table.generation, store::encode(&table.server))
+            let told = crate::watch::watched().then(|| table.server.clone());
+            (table.generation, store::encode(&table.server), told)
         };
         let bytes = bytes.map_err(|_malformed| SERVERFAULT)?;
         store.write(generation, &bytes).map_err(|e| {
             report(format_args!("ownership table not written: {e}"));
             SERVERFAULT
-        })
+        })?;
+        if let Some(table) = &told {
+            crate::watch::tell(&crate::watch::Fact::Saved { table });
+        }
+        Ok(())
     }
 }
 

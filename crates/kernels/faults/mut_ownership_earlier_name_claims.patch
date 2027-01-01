@@ -1,0 +1,11 @@
+A name learnt under an earlier grant claims a change.
+verus: refused
+binary: ownership_model scenarios::a_file_moved_while_its_folder_is_not_lent
+red: nothing forbidden happened
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -402,3 +402,3 @@
+     match seen {
+-        Some(seen) => seen.0 == grant.0,
++        Some(seen) => true,
+         None => false,
