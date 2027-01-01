@@ -62,7 +62,7 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Granted | client/src/link/talk.rs | `receive` | same |
 | Renewed, Stale | talk.rs `renewal` | `receive` | same |
 | Synced, Roomed, Position | talk.rs `synced_events` | `receive` | same |
-| Greeted | client/src/owner.rs, `welcome` | `receive` | same |
+| Greeted, and a server ahead of the log | client/src/link/talk.rs `welcomed`, `welcome`, `outrun` | `receive`, `welcome` | same: a holder told `woke(copy)` by what HELLO showed does what the link does but take a new client name |
 | Unknown, Failed, Recalled, Adopted | talk.rs | `receive` | same |
 | Drained, GiveBack | talk.rs, mount/pages.rs | `pump` | same |
 | Written, Wanted | holder/mod.rs, mount/files.rs | `Write`, `Fsync` | same |
@@ -95,7 +95,7 @@ but for one a holder's own rename or link brings in while another uses it
 
 ## Model transitions with no production line of their own
 
-`Copy`, `Die`, `Crash`, `Reboot`, `Forget`, `Drift`, `NoWord`, `ADay`, `Vanish`,
+`Copy`, `Snapshot`, `Restore`, `Die`, `Crash`, `Reboot`, `Forget`, `Drift`, `NoWord`, `ADay`, `Vanish`,
 `Swap`, `Look`, `Deliver`, `Dup`, `Drop`: what the world does (platform,
 network, programs), not the code.
 

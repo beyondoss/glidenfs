@@ -1,6 +1,7 @@
 F8: a machine told it slept, behind a server that another used its id on, is not taken for a copy.
 verus: refused
 client: link::tests::a_restore_the_original_ran_past_is_a_copy_whatever_it_is_told link::tests::a_restore_the_original_ran_past_creates_nothing_under_the_old_id
+tests: scenarios::restored_behind
 diff --git a/crates/kernels/src/ownership/holder/keep.rs b/crates/kernels/src/ownership/holder/keep.rs
 --- a/crates/kernels/src/ownership/holder/keep.rs
 +++ b/crates/kernels/src/ownership/holder/keep.rs

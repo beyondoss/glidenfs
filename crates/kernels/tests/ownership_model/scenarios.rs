@@ -6,10 +6,11 @@ use crate::{
     DISK_FILLED, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT,
     KEPT, KEPT_RECLAIMED, LAPSED, LAPSED_AFTER_CRASH, LATE, LEFT_BEFORE_MOUNT, LENT_AGAIN,
     LENT_ANEW, LENT_AWAKE, LET_GO, LINKED_BACK, LOCAL, LOST, MADE_UNDER, MOVED_AWAY,
-    MOVED_BETWEEN_LISTINGS, OPEN, PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED,
-    RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST,
-    RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED,
-    STOPPED_LENDING, STREAMED, TABLE_GONE, TAKEN_HALF, TWO, UNTOLD, VANISHED, WALKED, check,
+    MOVED_BETWEEN_LISTINGS, OPEN, OUTRAN, PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST,
+    REBOOTED, RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED,
+    REPLY_LOST, RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED,
+    SERVED, SLEPT_ON, SPOILED, STOPPED_LENDING, STREAMED, TABLE_GONE, TAKEN_HALF, TWO, UNTOLD,
+    VANISHED, WALKED, check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -348,6 +349,26 @@ fn copies() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, SERVED, LOST]);
+}
+
+/// A holder restored from a snapshot of itself after the original has run on
+/// and died, and told it is the one that slept: what it calls saved is at the
+/// server. A plain read takes the folder back, so that the original may also
+/// have given back the grant the snapshot holds.
+#[test]
+fn restored_behind() {
+    let scenario = Scenario {
+        asks: [&[At::F], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Read(At::F)],
+        asked: 2,
+        writes: 3,
+        fsyncs: 1,
+        restores: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, OUTRAN, SLEPT_ON, LOST]);
 }
 
 /// A copy announced first: the original gives everything back, so what is
