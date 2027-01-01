@@ -293,6 +293,17 @@ impl Link {
         Ok(())
     }
 
+    /// Whether the platform's word is out. A link that has ended takes no
+    /// turns, and until the next one this is all that settles it.
+    pub(crate) fn unworded(&self) -> io::Result<bool> {
+        let out = self.owner.unworded();
+        if out {
+            let moved = self.host.clock().generation;
+            lock(&self.talk).unworded(&self.owner, self.host.as_ref(), moved)?;
+        }
+        Ok(out)
+    }
+
     /// [`Link::start`], waited for.
     #[cfg(test)]
     fn run(self: &Arc<Self>, dial: Arc<dyn Dial>) -> Ended {

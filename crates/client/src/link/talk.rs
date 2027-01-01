@@ -645,10 +645,15 @@ impl Talk {
 
     /// The generation moved. If the platform does not say what that was, this
     /// is a copy: the safe word, which only costs what was unsent.
-    fn unworded(&mut self, owner: &Owner, host: &dyn Host, moved: u64) -> io::Result<()> {
+    pub(super) fn unworded(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        moved: u64,
+    ) -> io::Result<()> {
         match self.unworded {
             Some((generation, since)) if generation == moved => {
-                if self.ended.is_none() && since.elapsed() >= WORD {
+                if since.elapsed() >= WORD {
                     log(format_args!(
                         "owner link: restored or copied, and no word in {} s: taken for a copy",
                         WORD.as_secs()
