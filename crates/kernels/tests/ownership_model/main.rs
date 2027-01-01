@@ -52,8 +52,8 @@ use glidenfs_kernels::ownership::{
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
 use world::{
-    Action, At, Change, Claim, Flight, HOLDERS, IDS, Item, Keep, Msg, Paused, Scenario, Side,
-    World, id_of, oid,
+    Action, At, CRASHED_BETWEEN, Change, Claim, Flight, HOLDERS, IDS, Item, Keep, MOVED_BETWEEN,
+    Msg, Paused, Scenario, Side, World, id_of, oid,
 };
 
 struct Owned(Scenario);
@@ -1231,6 +1231,12 @@ impl Model for Owned {
                 // Under the id that slept: a new id was never asleep.
                 side.slept_over && side.epoch == 0 && !side.h.grants.is_empty()
             }),
+            Property::sometimes(DIED_BETWEEN, |_, w: &World| {
+                w.between & CRASHED_BETWEEN != 0
+            }),
+            Property::sometimes(MOVED_BETWEEN_LISTINGS, |_, w: &World| {
+                w.between & MOVED_BETWEEN != 0
+            }),
             Property::sometimes(RUNS_SWAPPED, |_, w: &World| {
                 w.swapped && w.moving.is_some() && w.claim.is_none()
             }),
@@ -1460,6 +1466,8 @@ const HANDED: &str = "a local lock is taken at the server on recall";
 const RACED: &str = "a move reads its name again";
 const VANISHED: &str = "a folder with no name is asked for";
 const RUNS_SWAPPED: &str = "a move runs on a name that shows another folder";
+const DIED_BETWEEN: &str = "a worker dies between two listings";
+const MOVED_BETWEEN_LISTINGS: &str = "another client moves between two listings";
 const MADE_UNDER: &str = "a claimed move finds a folder lent under its name";
 const ASIDE: &str = "the folder beside the touched file is lent again";
 const ACROSS: &str = "a file not under it is renamed while its owner holds a folder";

@@ -25,8 +25,9 @@ use glidenfs_kernels::status::NO_GRACE;
 
 use crate::rules;
 use crate::world::{
-    Action, At, BORDER, Change, Claim, Cross, Flight, HOLDERS, Item, Keep, Msg, OTHER, PLAIN,
-    Paused, Scenario, TICK, Use, World, class_of, id_of, oid, touch_of,
+    Action, At, BORDER, CRASHED_BETWEEN, Change, Claim, Cross, Flight, HOLDERS, Item, Keep, LINKS,
+    MOVED_BETWEEN, Msg, OTHER, PLAIN, Paused, Scenario, TICK, Use, World, class_of, id_of,
+    links_to, oid, touch_of,
 };
 use crate::{
     LAPSED_AFTER, Owned, RENEW_GONE, REPEAT_SEEN, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP,
@@ -453,7 +454,10 @@ impl World {
                 self.drop_link(h);
                 // The records outlive it; the names and what it looked at do
                 // not.
-                (self.holders[h].learnt, self.holders[h].named) = (None, false);
+                if self.holders[h].walk.take().is_some() {
+                    self.between |= CRASHED_BETWEEN;
+                }
+                (self.holders[h].learnt, self.holders[h].named) = (None, 0);
                 if !self.holders[h].half.is_empty() {
                     self.holders[h].connecting = connect_reclaims(true);
                     self.holders[h].looked = false;
@@ -1362,23 +1366,25 @@ impl World {
             && let Some(grant) = self.over(h, at)
             && !may_claim(self.holders[h].learnt, grant)
         {
-            let listed = !self.moved_away(s, at);
-            let side = &mut self.holders[h];
-            // Listing anew drops a name it had, and with it the record's
-            // folder (`Tree::refill`); one it never had stays in the record.
-            let folder = 1;
-            let mut parent = u64::from(side.recorded && (listed || !side.named));
-            parent = vouched(parent, folder, listed);
-            (side.named, side.recorded) = (listed, parent == folder);
-            if !side.recorded {
+            if !self.walked(s, h, at, grant) {
+                return;
+            }
+            if self.holders[h].recorded & links_to(at) != links_to(at) {
                 // No folder to claim it in: the server answers.
                 self.left.writes = self.left.writes.saturating_sub(1);
                 return;
             }
-            // Claimed by what the record says, listed or not.
-            side.learnt = Some(grant);
+            self.holders[h].learnt = Some(grant);
         }
-        let (names, links) = World::told(s, at);
+        let (mut names, links) = World::told(s, at);
+        if s.moves_away.is_some() {
+            // Claimed by what the records say, listed or not.
+            let recorded = self.holders[h].recorded;
+            names.retain(|name| {
+                let file = if *name == at.node() { at } else { At::Link };
+                recorded & links_to(file) == links_to(file)
+            });
+        }
         let write_back = if back {
             WriteBack::Back
         } else {
@@ -1805,6 +1811,49 @@ impl World {
         }
     }
 
+    /// List the next folder on the way down to a name of `at`, as one round of
+    /// `Mount::vouch`; whether the walk has ended. One begun under another
+    /// grant starts again: what it marked fresh claims nothing under this one.
+    fn walked(&mut self, s: &Scenario, h: usize, at: At, grant: GrantId) -> bool {
+        let mut wanted = links_to(at);
+        if s.linked && at == At::F {
+            wanted |= links_to(At::Link);
+        }
+        // Only a folder that is lent is listed.
+        let lent: Vec<usize> = (0..LINKS.len())
+            .filter(|&l| wanted & (1 << l) != 0)
+            .filter(|&l| self.over(h, LINKS[l].0).is_some())
+            .collect();
+        let side = &self.holders[h];
+        let begun = side.walk.filter(|(g, _)| may_claim(Some(*g), grant));
+        let done = usize::from(begun.map_or(0, |(_, done)| done));
+        if let Some(&l) = lent.get(done) {
+            let bit = 1 << l;
+            let listed = !(self.away && s.moves_away == Some(LINKS[l].1));
+            let side = &mut self.holders[h];
+            // Listing anew drops a name it had, and with it the record's
+            // folder (`Tree::refill`); one it never had stays in the record.
+            let folder = 1;
+            let had = side.named & bit != 0;
+            let mut parent = u64::from(side.recorded & bit != 0 && (listed || !had));
+            parent = vouched(parent, folder, listed);
+            side.named = side.named & !bit | if listed { bit } else { 0 };
+            side.recorded = side.recorded & !bit | if listed || parent == folder { bit } else { 0 };
+            if done + 1 < lent.len() {
+                side.walk = Some((grant, u8::try_from(done + 1).unwrap_or(u8::MAX)));
+                return false;
+            }
+        }
+        self.holders[h].walk = None;
+        // What the walk listed, its records give as the server has it.
+        let gone = |&l: &usize| self.away && s.moves_away == Some(LINKS[l].1);
+        let recorded = self.holders[h].recorded;
+        if lent.iter().any(|l| gone(l) && recorded & (1 << l) != 0) {
+            self.broken = Some("a walk left a folder that does not have the file");
+        }
+        true
+    }
+
     /// The grant `h` has over `at`, one not going back first.
     fn over(&self, h: usize, at: At) -> Option<GrantId> {
         let node = at.node();
@@ -1833,6 +1882,9 @@ impl World {
         });
         if reply == Reply::Admit {
             self.away = true;
+            if self.holders.iter().any(|side| side.walk.is_some()) {
+                self.between |= MOVED_BETWEEN;
+            }
         }
     }
 

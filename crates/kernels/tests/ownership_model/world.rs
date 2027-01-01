@@ -90,6 +90,30 @@ impl At {
     }
 }
 
+/// The folder each name sits in and what it names, a bit each in a holder's
+/// tree: what a walk lists, top down.
+pub const LINKS: [(At, At); 4] = [
+    (At::D, At::F),
+    (At::D, At::E),
+    (At::E, At::G),
+    (At::X, At::Link),
+];
+pub const ALL_LINKS: u8 = 0b1111;
+
+pub const CRASHED_BETWEEN: u8 = 1;
+pub const MOVED_BETWEEN: u8 = 2;
+
+/// The [`LINKS`] between `at` and the top: each is one folder to list.
+pub fn links_to(at: At) -> u8 {
+    match at {
+        At::F => 0b0001,
+        At::E => 0b0010,
+        At::G => 0b0110,
+        At::Link => 0b1000,
+        _ => 0,
+    }
+}
+
 /// An owner id as the kernels type it.
 pub fn oid(owner: u64) -> OwnerId {
     OwnerId(u128::from(owner))
@@ -612,11 +636,13 @@ pub struct Side {
     /// The grant under which it last looked at the names of the file it has
     /// open.
     pub learnt: Option<GrantId>,
-    /// Its tree has the name of [`Scenario::moves_away`], which the guest
-    /// kernel knows from the start; a new worker has not, until a listing.
-    pub named: bool,
-    /// The record it keeps still gives that file its folder.
-    pub recorded: bool,
+    /// Its tree has these [`LINKS`]; a new worker has none, until a listing.
+    /// The guest kernel knows the moved node from the start.
+    pub named: u8,
+    /// The records it keeps still give these [`LINKS`].
+    pub recorded: u8,
+    /// A walk down to the file under this grant has listed this many folders.
+    pub walk: Option<(GrantId, u8)>,
     /// The grant the holder counts that open under; `None` for one at the
     /// server.
     pub under: Option<GrantId>,
@@ -759,6 +785,9 @@ pub struct World {
     pub vanished: bool,
     /// [`Scenario::moves_away`] has moved.
     pub away: bool,
+    /// What came between two listings of a walk: [`CRASHED_BETWEEN`],
+    /// [`MOVED_BETWEEN`].
+    pub between: u8,
     /// A GRANT for it was asked after that.
     pub asked_vanished: bool,
     /// The name the plain client moves shows `E`.
@@ -1080,8 +1109,9 @@ impl World {
             mapped: None,
             open: false,
             learnt: None,
-            named: true,
-            recorded: true,
+            named: ALL_LINKS,
+            recorded: ALL_LINKS,
+            walk: None,
             under: None,
             since: 0,
             broke: false,
@@ -1150,6 +1180,7 @@ impl World {
             names_ended: 0,
             vanished: false,
             away: false,
+            between: 0,
             asked_vanished: false,
             swapped: false,
             again: false,

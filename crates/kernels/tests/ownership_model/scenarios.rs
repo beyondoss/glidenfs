@@ -2,13 +2,14 @@
 use crate::world::{At, NOTHING, Scenario, Third, Use};
 use crate::{
     ACROSS, ADOPT_IN_GRACE, ADOPT_WAITED, ADOPTED_BESIDE, ALONE, ASIDE, BACK, BY_ID, CIRCLE,
-    CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DISK_FILLED, DURABLE, ENDED, FORGOTTEN,
-    FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT, KEPT_RECLAIMED, LAPSED,
+    CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DIED_BETWEEN, DISK_FILLED, DURABLE, ENDED,
+    FORGOTTEN, FULL, GIVEN_BACK, HALF_RECLAIMED, HANDED, HANDED_KEPT, KEPT, KEPT_RECLAIMED, LAPSED,
     LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LINKED_BACK, LOCAL, LOST,
-    MADE_UNDER, MOVED_AWAY, OPEN, PAST, PLAIN_RAN_OUT, RACED, RAN_OUT, RAN_OUT_AND_LOST, REBOOTED,
-    RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST,
-    RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, SPOILED,
-    STOPPED_LENDING, STREAMED, TABLE_GONE, TAKEN_HALF, TWO, UNTOLD, VANISHED, WALKED, check,
+    MADE_UNDER, MOVED_AWAY, MOVED_BETWEEN_LISTINGS, OPEN, PAST, PLAIN_RAN_OUT, RACED, RAN_OUT,
+    RAN_OUT_AND_LOST, REBOOTED, RECLAIMED_LENT, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED,
+    REPEATED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED,
+    RUNS_SWAPPED, SERVED, SPOILED, STOPPED_LENDING, STREAMED, TABLE_GONE, TAKEN_HALF, TWO, UNTOLD,
+    VANISHED, WALKED, check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -1697,6 +1698,51 @@ fn a_file_with_two_names_one_moved() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, MOVED_AWAY]);
+}
+
+/// A folder on the way to the open file is moved by another client, and the
+/// worker dies: its successor has two records and no name, and lists the
+/// folders one at a time, with death and the move between any two.
+#[test]
+fn a_folder_moved_and_the_worker_restarted() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::G], &[]],
+        plain: &[Use::Write(At::X), Use::Write(At::D)],
+        opens_of: [Some(At::G), None],
+        opens: true,
+        moves_away: Some(At::E),
+        crashes: 1,
+        asked: 3,
+        writes: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(
+        scenario,
+        &[LOCAL, MOVED_AWAY, DIED_BETWEEN, MOVED_BETWEEN_LISTINGS],
+    );
+}
+
+/// The same for a file with a second name in a folder also lent: its record
+/// gives two folders, one of which the file has left.
+#[test]
+fn a_file_with_two_names_and_the_worker_restarted() {
+    let scenario = Scenario {
+        asks: [&[At::D, At::X], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::D)],
+        opens_of: [Some(At::F), None],
+        opens: true,
+        moves_away: Some(At::F),
+        linked: true,
+        crashes: 1,
+        asked: 3,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[MOVED_AWAY, DIED_BETWEEN]);
 }
 
 /// A third holder, of a folder beside the other two.
