@@ -260,10 +260,7 @@ impl Mount {
                 if !self.fill(asked, folder, under)? {
                     return Ok(false);
                 }
-                // A record outlives the worker that learnt its names, and a
-                // listing drops only names it had: what this one did not name
-                // is not in the folder, whatever the record says.
-                self.owner.state().tree.orphan(folder, below)?;
+                self.owner.state().tree.vouch(folder, below)?;
             }
         }
         // Moved: looked at again by what the listings said.

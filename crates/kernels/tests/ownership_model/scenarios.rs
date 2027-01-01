@@ -1642,6 +1642,26 @@ fn a_file_moved_while_its_folder_is_not_lent() {
     check(scenario, &[LOCAL, MOVED_AWAY]);
 }
 
+/// The same where the worker dies after the move: its successor keeps the
+/// record, with its folder, and not the name, so no listing drops it.
+#[test]
+fn a_file_moved_and_the_worker_restarted() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::X), Use::Write(At::D)],
+        opens_of: [Some(At::F), None],
+        opens: true,
+        moves_away: Some(At::F),
+        crashes: 1,
+        asked: 3,
+        writes: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, MOVED_AWAY]);
+}
+
 /// The same where the folder over the open file moves.
 #[test]
 fn a_folder_moved_with_an_open_file_below() {

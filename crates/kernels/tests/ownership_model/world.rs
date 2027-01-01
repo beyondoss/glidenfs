@@ -612,6 +612,11 @@ pub struct Side {
     /// The grant under which it last looked at the names of the file it has
     /// open.
     pub learnt: Option<GrantId>,
+    /// Its tree has the name of [`Scenario::moves_away`], which the guest
+    /// kernel knows from the start; a new worker has not, until a listing.
+    pub named: bool,
+    /// The record it keeps still gives that file its folder.
+    pub recorded: bool,
     /// The grant the holder counts that open under; `None` for one at the
     /// server.
     pub under: Option<GrantId>,
@@ -1075,6 +1080,8 @@ impl World {
             mapped: None,
             open: false,
             learnt: None,
+            named: true,
+            recorded: true,
             under: None,
             since: 0,
             broke: false,

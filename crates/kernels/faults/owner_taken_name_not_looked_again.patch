@@ -5,7 +5,7 @@ tests: scenarios::a_folder_made_and_lent_under_a_move
 server: nfs::tests::owners::gone::a_folder_made_and_lent_under_a_name_being_removed_stays
 --- a/crates/kernels/src/ownership/parents.rs
 +++ b/crates/kernels/src/ownership/parents.rs
-@@ -381,13 +381,7 @@ pub fn claim_stands(claimed: Option<u64>, shows: Option<u64>) -> (stands: bool)
+@@ -381,13 +381,7 @@
      ensures
          stands <==> shows is None || shows == claimed,
  {
@@ -19,4 +19,4 @@ server: nfs::tests::owners::gone::a_folder_made_and_lent_under_a_name_being_remo
 +    true
  }
  
- /// Whether a holder may claim a change by the names it has of a node under
+ /// The folder a node's record gives, once that folder has been listed under the
