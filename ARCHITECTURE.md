@@ -2730,6 +2730,24 @@ before its address is changed, so a changed counter stops every local answer
 and every send until the platform says which this is. The one that slept keeps
 what it has and renews before it answers alone; a copy takes a new id.
 
+The word is not taken over what the server shows. A HELLO answered with more
+applied than the log holds, while it still lists a grant the holder has, means
+another machine has used the id since: the original ran on past the snapshot.
+The link does then what `woke(true)` does
+([`outrun`](crates/kernels/src/ownership/holder/keep.rs), Verus). Nothing is
+logged between the word and that answer, for nothing is answered alone until a
+renewal. Taken for the one that slept it would number its changes over the
+original's, which the server answers as already run, and fsync would say yes. A
+holder that rebooted holds no grant, and one whose grants are all gone hears
+that and takes up the server's position with its next grant: neither is asked.
+
+Two machines that run at once never reach the server from one address, and a
+copy has its own before it is told what it is. The server knows an id by the
+address it is used from, and nothing else keeps two of one id apart: two told
+they are the one that slept, at one address, close each other's connection and
+number over each other. The host or platform that gives out addresses owes
+this, as it owes that they are not spoofed.
+
 The counter is loaded again inside the holder's lock before each local answer,
 and compared before each record is written to the server. The platform speaks
 through [`Platform`](crates/client/src/platform.rs), which the process holding

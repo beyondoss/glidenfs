@@ -14,7 +14,7 @@ use crate::{
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes, left_of};
 use glidenfs_kernels::ownership::{
     Boot, CrossId, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
-    holder::{Answer as Said, Call, Event, Holder, Kind},
+    holder::{Answer as Said, Call, Event, Holder, Kind, Saved, log_end, saved},
     server::{self, Reply, Server},
     window::{WINDOW, keeps},
 };
@@ -80,6 +80,8 @@ struct Table {
     made: Vec<(KernelOwner, u64, Made)>,
     /// FINDs served.
     finds: usize,
+    /// The file of each write and create run, by the id made here.
+    wrote: Vec<u64>,
 }
 
 struct Far {
@@ -118,6 +120,7 @@ impl Far {
                 hellos: 0,
                 made: Vec::new(),
                 finds: 0,
+                wrote: Vec::new(),
             }),
             faults,
             origin: Instant::now(),
@@ -488,6 +491,14 @@ fn handle(
             let upto = match step(&mut table, event, at) {
                 Reply::Apply { seq } => {
                     table.ran.push((owner, seq.0));
+                    if let wire::Change::Write {
+                        file: Object::Created { id },
+                        ..
+                    }
+                    | wire::Change::Create { id, .. } = apply.change
+                    {
+                        table.wrote.push(id.0);
+                    }
                     if let wire::Change::Create { id, .. } = apply.change {
                         table.made.push((owner, seq.0, id));
                     }
@@ -1650,6 +1661,17 @@ fn create(
 /// Log `change` of the object `node` under the grant of `lent`: whether it was
 /// answered here.
 fn logs(a: &Sandbox, lent: u64, name: u64, node: NodeId, change: wire::Change<'_>) -> bool {
+    matches!(asks(a, lent, name, node, change), Ok(Said::Local))
+}
+
+/// What a change of the object `node` under the grant of `lent` is answered.
+fn asks(
+    a: &Sandbox,
+    lent: u64,
+    name: u64,
+    node: NodeId,
+    change: wire::Change<'_>,
+) -> io::Result<Said> {
     let asked = Call {
         id: CrossId(name),
         names: vec![vec![ROOT, NodeId(lent), node]],
@@ -1673,11 +1695,8 @@ fn logs(a: &Sandbox, lent: u64, name: u64, node: NodeId, change: wire::Change<'_
         change,
     };
     let clock = a.worker.clock();
-    matches!(
-        a.owner
-            .call(&mut a.owner.state(), asked, Some(draft), clock),
-        Ok(Said::Local)
-    )
+    a.owner
+        .call(&mut a.owner.state(), asked, Some(draft), clock)
 }
 
 /// A mount lent a folder of its own, ready to create.
@@ -1703,11 +1722,8 @@ fn a_copy_writes_nothing() -> io::Result<()> {
     a.link.stop();
     drop(a.running.take().map(std::thread::JoinHandle::join));
     a.writes(2, 3)?;
+    let bytes = memory_of(&a)?;
     let copy_memory = memfd()?;
-    let mut bytes = Vec::new();
-    let mut original = a.memory.try_clone()?;
-    io::Seek::rewind(&mut original)?;
-    original.read_to_end(&mut bytes)?;
     std::os::unix::fs::FileExt::write_all_at(&copy_memory, &bytes, 0)?;
     let folder = scratch("copied", 1)?;
     copy_folder(&a.folder, &folder)?;
@@ -1737,6 +1753,117 @@ fn a_copy_writes_nothing() -> io::Result<()> {
     assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
     assert_eq!(far.ran(1), Vec::<u64>::new());
     Ok(())
+}
+
+/// Every byte of the memory file of `a`.
+fn memory_of(a: &Sandbox) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut memory = a.memory.try_clone()?;
+    io::Seek::rewind(&mut memory)?;
+    memory.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A snapshot with two changes unsent. The original runs on, sends three more
+/// and dies. The copy is told it is the one that slept, makes five changes of
+/// its own, the second a create if `creates`, and calls fsync: whatever it
+/// calls safe has run at the server.
+fn restored_behind_the_server(name: &str, creates: bool) -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = creating(&far, name, 1, 2)?;
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+    a.writes(2, 2)?;
+    let memory = memfd()?;
+    std::os::unix::fs::FileExt::write_all_at(&memory, &memory_of(&a)?, 0)?;
+    let folder = scratch(&format!("{name}-restored"), 1)?;
+    copy_folder(&a.folder, &folder)?;
+
+    a.waits_first(talk::SILENCE);
+    a.start();
+    for file in 102..105 {
+        until("a write of the original", || {
+            matches!(a.write(2, file), Ok(Said::Local))
+        })?;
+    }
+    a.durable(5)?;
+    assert_eq!(far.ran(1), [1, 2, 3, 4, 5]);
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+
+    let mut copy = Sandbox::over(&far, 1, 1, memory, folder, 1, BOOT)?;
+    copy.link.woke(false)?;
+    copy.start();
+    let mut answered = Vec::new();
+    for file in 200..205 {
+        let create = creates && file == 201;
+        let (id, local) = answered_here(&copy, file, create)?;
+        if local {
+            answered.push(id);
+        }
+    }
+    let end = copy.owner.holder(log_end);
+    copy.owner
+        .event(Event::Wanted { upto: end }, copy.worker.clock())?;
+    let mut fsync = Saved::NotYet;
+    until("the fsync returns", || {
+        fsync = copy.owner.holder(|h| saved(h, end));
+        fsync != Saved::NotYet
+    })?;
+    if fsync == Saved::Yes {
+        let wrote = lock(&far.table).wrote.clone();
+        let missing: Vec<_> = answered.iter().filter(|id| !wrote.contains(id)).collect();
+        assert!(
+            missing.is_empty(),
+            "fsync said yes, and these never ran: {missing:?}"
+        );
+    }
+    // The server is ahead of it: it is a copy, whatever it was told.
+    assert!(copy.owner.holder(|h| h.lost), "the copy kept the id");
+    let ended = copy.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
+    assert_eq!(far.ran(1), [1, 2, 3, 4, 5]);
+    Ok(())
+}
+
+/// Make the change of `file`, once it is answered: the id of what it changed,
+/// and whether here. `false`: it is the server's to make.
+fn answered_here(a: &Sandbox, file: u64, create: bool) -> io::Result<(u64, bool)> {
+    let mut said = (file, false);
+    until("an answer", || {
+        let answer = if create {
+            let id = a.owner.state().next_made();
+            let text = file.to_string();
+            let change = wire::Change::Create {
+                parent: Object::Held {
+                    handle: Bytes(&[1; 16]),
+                },
+                name: Bytes(text.as_bytes()),
+                id: Made(id.0),
+                new: wire::New::File {},
+                mode: 0o700,
+                uid: 0,
+                gid: 0,
+            };
+            said.0 = id.0;
+            asks(a, 2, file, id, change)
+        } else {
+            a.write(2, file)
+        };
+        said.1 = matches!(answer, Ok(Said::Local));
+        said.1 || matches!(answer, Ok(Said::Server))
+    })?;
+    Ok(said)
+}
+
+#[test]
+fn a_restore_the_original_ran_past_is_a_copy_whatever_it_is_told() -> io::Result<()> {
+    restored_behind_the_server("outrun", false)
+}
+
+#[test]
+fn a_restore_the_original_ran_past_creates_nothing_under_the_old_id() -> io::Result<()> {
+    restored_behind_the_server("outrun-create", true)
 }
 
 fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {

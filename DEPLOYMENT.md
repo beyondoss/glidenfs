@@ -158,9 +158,12 @@ unsent, and the next `fsync` or `close` of those files fails with `EIO`.
 | Several machines start from one snapshot | `woke(true)` in each |
 | You do not know | `woke(true)` |
 
-`woke(false)` in any other case can lose changes that `fsync` reported as
-saved. A machine brought back from an older snapshot after its host was lost
-is the second row: it ran on after the snapshot.
+Call `woke(false)` only in the first row. A machine brought back from an older
+snapshot after its host was lost is the second row: it ran on after the
+snapshot. Told `woke(false)` there, the client takes itself for a copy when the
+server shows changes it never made, and says so in its log. It cannot see
+this of two machines that run at once from one address: they can lose changes
+that `fsync` reported as saved.
 
 **Also required:**
 

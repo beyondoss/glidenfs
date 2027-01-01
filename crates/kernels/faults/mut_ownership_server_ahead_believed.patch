@@ -1,0 +1,15 @@
+F8: a machine told it slept, behind a server that another used its id on, is not taken for a copy.
+verus: refused
+client: link::tests::a_restore_the_original_ran_past_is_a_copy_whatever_it_is_told link::tests::a_restore_the_original_ran_past_creates_nothing_under_the_old_id
+diff --git a/crates/kernels/src/ownership/holder/keep.rs b/crates/kernels/src/ownership/holder/keep.rs
+--- a/crates/kernels/src/ownership/holder/keep.rs
++++ b/crates/kernels/src/ownership/holder/keep.rs
+@@ -104,7 +104,7 @@
+     ensures
+         result <==> !h.rejoining && said.0 > end(*h) && holds_listed(*h, listed@),
+ {
+-    if h.rejoining || said.0 <= h.base.0 || said.0 - h.base.0 <= h.entries.len() as u64 {
++    if true || h.rejoining || said.0 <= h.base.0 || said.0 - h.base.0 <= h.entries.len() as u64 {
+         return false;
+     }
+     let mut i: usize = 0;

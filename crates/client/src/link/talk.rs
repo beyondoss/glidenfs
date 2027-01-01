@@ -1271,6 +1271,16 @@ impl Talk {
                 instance,
                 mark,
             } => {
+                let upto = Position(applied.seq.0);
+                let listed: Vec<GrantId> = held.iter().map(|g| GrantId(g.0)).collect();
+                let (events, base) = owner.holder(|h| (welcome(h, &listed, upto), h.base));
+                // Before anything of the answer is taken: none of it is ours.
+                if matches!(events.first(), Some(Event::Woke { copy: true })) {
+                    log(format_args!(
+                        "owner link: told same, but the server is ahead: taken for a copy"
+                    ));
+                    return self.woke(owner, host, true);
+                }
                 // Before the position is taken: what another instance said of
                 // creates not yet durable is asked again.
                 owner.met(instance);
@@ -1281,9 +1291,6 @@ impl Talk {
                 self.on.greeting.greet(recovering);
                 self.given = held.iter().map(|g| GrantId(g.0)).collect();
                 self.hold_ms = HOLD_MS;
-                let upto = Position(applied.seq.0);
-                let listed: Vec<GrantId> = held.iter().map(|g| GrantId(g.0)).collect();
-                let (events, base) = owner.holder(|h| (welcome(h, &listed, upto), h.base));
                 if matches!(events.first(), Some(Event::Failed)) {
                     return self.forgot(owner, host, upto.0, base);
                 }
