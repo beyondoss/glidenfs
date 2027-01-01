@@ -27,6 +27,7 @@ use glidenfs_wire::{
     status::{NOENT, NOTDIR, STALE},
 };
 use std::{
+    collections::HashSet,
     io,
     path::PathBuf,
     sync::{
@@ -612,7 +613,9 @@ impl Mount {
     /// may still name it: by the names it has here and
     /// those that later entries take from it, then in every folder it is known
     /// to be in. A folder need not be listed: what is known of one goes with
-    /// its grant and with any node dropped from it.
+    /// its grant and with any node dropped from it. A file in none of them that
+    /// still has a name is looked for in every folder: one not found may have
+    /// been moved past the walk, so only a file with no name is given up.
     fn look(&self, at: Position, node: NodeId) -> io::Result<Placed> {
         // A file the server had is named by its handle in the change itself.
         let logged = match self.owner.entry(at)? {
@@ -633,16 +636,14 @@ impl Mount {
             },
             None => None,
         };
-        let (handle, mut names, mut folders, kept) = {
+        let (handle, mut names, mut folders) = {
             let state = self.owner.state();
             // Its create's answer has not been read: nothing is known yet.
             let Some(handle) = state.handle(node).or(logged) else {
                 return Ok(Placed::Later);
             };
             let (names, folders) = state.tree.seen_at(node);
-            // No record: the machine restarted, and only the log was on disk.
-            let kept = state.tree.attr(node).is_some();
-            (handle, names, folders, kept)
+            (handle, names, folders)
         };
         let end = self.owner.holder(log_end);
         for position in at.0 + 1..=end.0 {
@@ -681,31 +682,44 @@ impl Mount {
                 }
             }
         }
-        if !kept {
-            return self.search(&cred, handle);
+        match answered(self.client.getattr(&cred, &handle.0)) {
+            Ok(Some(attr)) if attr.links > 0 => self.search(&cred, handle),
+            Ok(_) => Ok(Placed::Nowhere),
+            Err(Unanswered) => Ok(Placed::Later),
         }
-        Ok(Placed::Nowhere)
     }
 
-    /// Look in every folder of the mount for the file of `handle`, of which
-    /// nothing else is known.
+    /// Look in every folder of the mount for the file of `handle`, those lent
+    /// here first: after a restart of the machine none are known to be. A folder
+    /// that does not answer is passed by. `Later`: not found this time.
     fn search(&self, cred: &nfs::Cred, handle: Handle) -> io::Result<Placed> {
-        let Some(root) = self.owner.state().tree.handle(tree::ROOT) else {
-            return Ok(Placed::Later);
+        // Walked from the end.
+        let mut folders: Vec<Handle> = {
+            let state = self.owner.state();
+            let lent = state.owned.holder().grants.iter();
+            let lent = lent.filter_map(|g| state.tree.handle(*g.node.last()?));
+            state
+                .tree
+                .handle(tree::ROOT)
+                .into_iter()
+                .chain(lent)
+                .collect()
         };
-        let mut folders = vec![root];
+        let mut walked = HashSet::new();
         while let Some(folder) = folders.pop() {
-            let Ok(listed) = answered(self.everything(cred, &folder.0)) else {
-                return Ok(Placed::Later);
+            if !walked.insert(folder.0) {
+                continue;
+            }
+            let Ok(Some(listed)) = answered(self.everything(cred, &folder.0)) else {
+                continue;
             };
-            for (name, object) in listed.into_iter().flatten() {
+            for (name, object) in listed {
                 if object.handle == handle.0 {
                     // Only a LOOKUP makes the server remember.
                     let found = answered(self.client.lookup(cred, &folder.0, &name));
-                    let Ok(found) = found else {
-                        return Ok(Placed::Later);
-                    };
-                    if found.is_some_and(|found| found.handle == handle.0) {
+                    if let Ok(Some(found)) = found
+                        && found.handle == handle.0
+                    {
                         return Ok(Placed::Found);
                     }
                 } else if object.attr.kind == FileType::Directory {
@@ -713,7 +727,7 @@ impl Mount {
                 }
             }
         }
-        Ok(Placed::Nowhere)
+        Ok(Placed::Later)
     }
 
     /// The names `change` takes away or gives to something else.

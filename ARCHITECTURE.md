@@ -2276,11 +2276,15 @@ When the server knows no folder for a file it runs nothing and answers
 ([`host.rs`](crates/client/src/mount/own/host.rs)): by the names it knows and
 those later entries take, then by reading every folder it knows the file to be
 in. It does not ask for a listing of its own, which goes with a grant and with
-any node dropped from it. After a restart of the machine only the log is left,
-which names a file by its handle and says no folder: the holder then looks
-through every folder of the mount for it. No answer from the server, or an answer of
-`Unplaced` again after it was found, waits and asks again. Only a file that is
-in none of those folders is given up: something removed it past the log. Its
+any node dropped from it. A file in none of them is asked for by its handle: one
+that still has a name is looked for in every folder, those lent to the holder
+first. After a restart of the machine only the log is left, which names the file
+by its handle and says no folder, and the holder knows no lent folder: it is
+found by that walk alone. No answer from the server, an answer of `Unplaced`
+again after it was found, or a walk that did not find it (it may have been moved
+past the walk) waits and looks again. Only a file with no name left is given up:
+something removed it past the log, or the log's own earlier changes did and
+nothing keeps it. Its
 change is sent as a change of nothing, so the rest of the log runs, and only
 that file is lost: its open files answer `EIO` at the next write, `fsync` or
 `close`, as after a lapsed lease. A write or `setattr` of a file that is gone is

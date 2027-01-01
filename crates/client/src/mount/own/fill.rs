@@ -22,7 +22,7 @@ use glidenfs_kernels::ownership::{
 use glidenfs_wire::{attr::FileType, status::ACCESS};
 use rustix::io::Errno;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -128,20 +128,6 @@ impl Mount {
             return Ok(false);
         }
         let handle = held(&self.owner.state(), folder)?;
-        // The files open here that this folder names, as it was last known.
-        let served = lock(&self.opens)
-            .values()
-            .map(|o| o.node)
-            .collect::<Vec<_>>();
-        let local = self.client.locals_of(|_| true).into_iter().map(|o| o.node);
-        let open_here = |state: &State, node: &NodeId| {
-            let names = self.object_named(state, *node).names;
-            names
-                .iter()
-                .any(|chain| chain.iter().rev().nth(1) == Some(&folder))
-        };
-        let mut before = served.into_iter().chain(local).collect::<Vec<_>>();
-        before.retain(|node| open_here(&self.owner.state(), node));
         let mark = self.mark();
         let found = match self.everything(asked.caller.cred(), &handle.0) {
             Ok(found) => found,
@@ -154,7 +140,7 @@ impl Mount {
             drop(state);
             return Err(self.ask_again(asked.unique));
         }
-        state.tree.refill(folder)?;
+        let mut gone = state.tree.refill(folder)?;
         for (name, object) in found {
             let handle = crate::mount::handle(&object.handle)?;
             let node = state
@@ -171,12 +157,30 @@ impl Mount {
             }
         }
         state.tree.filled(folder, grant)?;
-        if before.iter().any(|node| !open_here(&state, node)) {
+        gone.retain(|node| state.tree.names_of(*node).all(|(at, _)| at != folder));
+        drop(state);
+        self.say_gone(&gone);
+        Ok(true)
+    }
+
+    /// Say that a file open here is among `gone`, the nodes a folder lent
+    /// again no longer names: others moved or removed it while it was not. The
+    /// opens are read only if something is gone, once.
+    fn say_gone(&self, gone: &[NodeId]) {
+        if gone.is_empty() {
+            return;
+        }
+        let served = lock(&self.opens)
+            .values()
+            .map(|o| o.node)
+            .collect::<Vec<_>>();
+        let local = self.client.locals_of(|_| true).into_iter().map(|o| o.node);
+        let open: HashSet<NodeId> = served.into_iter().chain(local).collect();
+        if gone.iter().any(|node| open.contains(node)) {
             log(format_args!(
                 "lent: a file open here was moved or removed while its folder was not"
             ));
         }
-        Ok(true)
     }
 
     /// The lock of those who learn `folder`'s names: one at a time.
