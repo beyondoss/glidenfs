@@ -5,7 +5,7 @@ use glidenfs_kernels::ownership::room::listing;
 impl Ownership {
     /// What is left to do after steps that may have changed the grants and
     /// told `proceed` to ask again.
-    pub(super) fn effects(table: &mut Table, proceed: &[OwnerId], recall: bool) -> Effects {
+    pub(super) fn effects(&self, table: &mut Table, proceed: &[OwnerId], recall: bool) -> Effects {
         let mut effects = Effects {
             generation: table.generation,
             flushes: std::mem::take(&mut table.flushes),
@@ -18,6 +18,20 @@ impl Ownership {
                     .push((*owner, Arc::clone(&peer.pusher), push::Call::Proceed));
             }
         }
+        let now = Instant::now();
+        let server = &table.server;
+        for number in &server.recalled {
+            table.asked.entry(number.0).or_insert(now);
+        }
+        table.asked.retain(|number, asked| {
+            let out = server.grants.iter().any(|g| g.number.0 == *number)
+                && server.recalled.contains(&GrantId(*number));
+            if !out {
+                let stats = &self.account.stats;
+                stats.give_back.observe(now.duration_since(*asked));
+            }
+            out
+        });
         if recall {
             // Owed to an owner that is away, too, while the table knows it.
             let (peers, server) = (&table.peers, &table.server);
@@ -30,7 +44,6 @@ impl Ownership {
                     .push((*owner, Arc::clone(&peer.pusher), push::Call::Proceed));
                 false
             });
-            let now = Instant::now();
             for grant in &table.server.grants {
                 let due = table.server.recalled.contains(&grant.number)
                     && table
@@ -132,7 +145,7 @@ impl Ownership {
             let mut table = lock(&self.table)?;
             let out = table.step(event, now);
             answers.push((owner, out.reply));
-            effects = Self::effects(&mut table, &out.proceed, true);
+            effects = self.effects(&mut table, &out.proceed, true);
             effects.flushes.append(&mut rest);
             self.set_promise(effects.kept);
         }
@@ -170,7 +183,12 @@ impl Ownership {
             .into_iter()
             .map(|id| (id, unwritten.seen(&id)))
             .collect();
-        if let Err(e) = touched::write_out(&files) {
+        let began = Instant::now();
+        let written = touched::write_out(&files);
+        if !files.is_empty() {
+            self.account.stats.fsync.observe(began.elapsed());
+        }
+        if let Err(e) = written {
             // This sync fails for it; the next is asked afresh.
             files.iter().for_each(|file| file.told());
             return Err(e);

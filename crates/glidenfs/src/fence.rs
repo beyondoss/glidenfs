@@ -19,6 +19,11 @@ use std::{
 /// Volumes a panic has ended since the process started.
 static VOLUMES_FENCED: Counter = Counter::new();
 
+/// Volumes this process has ended for a panic.
+pub(crate) fn fenced() -> u64 {
+    VOLUMES_FENCED.get()
+}
+
 #[derive(Default)]
 pub(crate) struct Fence {
     down: AtomicBool,

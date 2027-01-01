@@ -276,6 +276,13 @@ fn answer(
         let stats = &export.volume.account().stats;
         stats.operations.add(Label(op.code()), 1);
     }
+    if let Decoded::Answered { status, done } = answered
+        && status != OK.0
+        && let Some(failed) = done.checked_sub(1).and_then(|last| ops.get(last))
+    {
+        let stats = &export.volume.account().stats;
+        stats.error(failed.code(), Status(status));
+    }
     #[cfg(debug_assertions)]
     if let Decoded::Answered { status, done } = answered
         && status != OK.0

@@ -7,6 +7,7 @@ use crate::{
     sync::lock,
     xdr::Status,
 };
+use glidenfs_kernels::opcode::OpCode;
 use glidenfs_kernels::ownership::{
     GrantId, Node, NodeId, OwnerId,
     server::{Event, Reason, Server},
@@ -87,6 +88,20 @@ fn kind(change: &wire::Change<'_>) -> &'static str {
     }
 }
 
+/// The operation a change is, for an operator: what a program is not told now
+/// and finds later.
+pub(super) fn op(change: &wire::Change<'_>) -> OpCode {
+    match change {
+        wire::Change::Write { .. } => OpCode::Write,
+        wire::Change::Setattr { .. } => OpCode::Setattr,
+        wire::Change::Rename { .. } => OpCode::Rename,
+        wire::Change::Link { .. } => OpCode::Link,
+        wire::Change::Remove { .. } | wire::Change::Drop { .. } => OpCode::Remove,
+        wire::Change::Create { .. } => OpCode::Create,
+        wire::Change::Skipped {} => OpCode::Illegal,
+    }
+}
+
 /// A change that ran and could not. Once a log: nothing after it runs.
 pub(super) fn report_failed(
     owner: OwnerId,
@@ -107,6 +122,26 @@ pub(super) fn report_failed(
 
 /// How many reasons a GRANT is refused for: each has a count of its own.
 pub(super) const REASONS: usize = Reason::Cooled as usize + 1;
+
+/// The words of [`word`], in the order of [`Reason`].
+pub(crate) const REFUSALS: [&str; REASONS] = [
+    "log",
+    "moved_since_chain_read",
+    "grace",
+    "client_share",
+    "max_grants",
+    "revoked",
+    "sleeping",
+    "no_room",
+    "overlap_own",
+    "overlap_other",
+    "busy_unplaced",
+    "busy_running",
+    "busy_held",
+    "moving",
+    "waiter",
+    "cooled",
+];
 
 fn word(reason: Reason) -> &'static str {
     match reason {

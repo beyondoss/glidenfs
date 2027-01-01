@@ -7,6 +7,7 @@
 //!
 //! What may be locked under the state lock: ARCHITECTURE.md, "Lock order".
 
+use crate::metrics::{Now, Part, Refused, What};
 use crate::{
     account::Account,
     digest::Digest,
@@ -818,6 +819,35 @@ impl Core {
     }
 
     /// Whether a client holds the export ([`State::busy`]).
+    /// For an operator: how full State's tables are, and what they refused.
+    pub(crate) fn measure(&self, now: &Now) {
+        for (what, count) in [
+            (Refused::Opens, &self.open_refused),
+            (Refused::Places, &self.places_refused),
+            (Refused::Locks, &self.locks_refused),
+            (Refused::Ranges, &self.ranges_refused),
+        ] {
+            now.refused(what, count);
+        }
+        self.backchannels.measure(now);
+        let Ok(state) = self.state.try_lock() else {
+            return now.unread(Part::Tables);
+        };
+        let tables = [
+            What::Clients,
+            What::Sessions,
+            What::States,
+            What::Ranges,
+            What::Objects,
+        ];
+        for (what, (used, limit)) in tables.into_iter().zip(state.usage()) {
+            if let (Some(a), Some(b)) = (now.used.of(what), now.limit.of(what)) {
+                a.set(used);
+                b.set(limit);
+            }
+        }
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.state(true, |state| state.busy())
     }

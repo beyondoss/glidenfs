@@ -201,6 +201,8 @@ impl Ownership {
         made.applied(seq);
         if let Err(status) = &ran {
             super::refusal::report_failed(owner, folder.as_ref(), seq.0, &args.change, *status);
+            let stats = &self.account.stats;
+            stats.error(super::refusal::op(&args.change), *status);
         }
         lock(&self.table)?.stuck.remove(&owner);
         let took = ran.is_ok().then_some((number, took));

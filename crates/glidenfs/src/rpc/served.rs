@@ -2,6 +2,7 @@
 //! and what its requests may hold of the server's threads. The decision is
 //! [`glidenfs_kernels::inflight`]; this keeps the counts and who waits.
 use super::event::Loop;
+use crate::metrics::{Flight, Now};
 use crate::{
     buffers::Buffers,
     export::Export,
@@ -221,6 +222,25 @@ impl Volume {
         let _gate = lock(&self.gate);
         self.ticking.store(false, Ordering::Release);
         self.gone.notify_all();
+    }
+
+    /// For an operator: requests running and parked, and the age of the
+    /// oldest running. `false` when the gate is busy, which is not waited for.
+    pub(super) fn measure(&self, now: &Now) -> bool {
+        let Ok(gate) = self.gate.try_lock() else {
+            return false;
+        };
+        let parked = gate.held.parked;
+        let running = gate.held.requests.saturating_sub(parked);
+        if let Some(count) = now.in_flight.of(Flight::Running) {
+            count.set(running);
+        }
+        if let Some(count) = now.in_flight.of(Flight::Parked) {
+            count.set(parked);
+        }
+        let oldest = gate.running.values().map(|since| since.0).min();
+        now.oldest_request.set(oldest.map(|at| at.elapsed()));
+        true
     }
 
     pub(super) fn connections(&self) -> usize {

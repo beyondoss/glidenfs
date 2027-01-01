@@ -4,7 +4,9 @@
 //! when a flush fails.
 
 use super::*;
+use crate::account::Account;
 use crate::pool::{Permit, Shape, Share};
+use std::{sync::Arc, time::Instant};
 
 /// Most writeback permits one export may hold.
 pub(in crate::volume) const PER_EXPORT: usize = 128;
@@ -22,6 +24,8 @@ pub(crate) struct Writeback {
     /// The witnesses this export may hold, out of the process's.
     share: Share,
     failed: AtomicBool,
+    /// Whose disk syncs are timed, for an operator.
+    account: Option<Arc<Account>>,
     /// What a test counts and breaks at each barrier.
     seam: crate::seam::Barriers,
 }
@@ -31,8 +35,24 @@ impl Writeback {
         Self {
             share,
             failed: AtomicBool::new(false),
+            account: None,
             seam: Default::default(),
         }
+    }
+
+    /// Time this volume's syncs.
+    pub(crate) fn timed(mut self, account: Arc<Account>) -> Self {
+        self.account = Some(account);
+        self
+    }
+
+    fn sync_timed(&self, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let began = Instant::now();
+        let result = sync();
+        if let Some(account) = &self.account {
+            account.stats.fsync.observe(began.elapsed());
+        }
+        result
     }
 
     /// A place for one more witness; none makes the write stable.
@@ -63,12 +83,12 @@ impl Writeback {
     pub(super) fn sync(&self, file: &File) -> std::result::Result<(), Failure> {
         let other = self.seam.before_fsync(file);
         let file = other.as_ref().unwrap_or(file);
-        self.finish(file.sync_all())
+        self.finish(self.sync_timed(|| file.sync_all()))
     }
 
     pub(crate) fn sync_filesystem(&self, on: &File) -> std::result::Result<(), Failure> {
         self.seam.before_syncfs();
-        self.finish(fs::syncfs(on).map_err(Into::into))
+        self.finish(self.sync_timed(|| fs::syncfs(on).map_err(Into::into)))
     }
 
     // fsync can consume an error just once. No success follows a failed

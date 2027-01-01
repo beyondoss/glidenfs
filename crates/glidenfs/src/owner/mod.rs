@@ -56,6 +56,7 @@ mod table;
 mod takeover;
 pub(crate) mod touched;
 
+use crate::metrics::{Now, Part, Refused, Why};
 use crate::sync::{Rank, Ranked, RankedRw};
 use index::Indexes;
 use kept::Kept;
@@ -64,6 +65,7 @@ use parents::{Parents, Reached};
 use plain::Claim;
 pub(crate) use plain::{Pass, Reach, Running};
 pub(crate) use push::{Pusher, StreamPusher};
+pub(crate) use refusal::REFUSALS;
 pub(crate) use takeover::CarriedOwners;
 use touched::{Idle, Touched, Written};
 
@@ -153,6 +155,9 @@ pub(crate) struct Table {
     /// that a chain read before one of them is not granted.
     moved: u64,
     recalled: HashMap<u64, Instant>,
+    /// When each grant not yet back was first asked for: what an operator
+    /// reads. `recalled` is when it was last sent.
+    asked: HashMap<u64, Instant>,
     /// Owners whose PROCEED was not sent: their connection took no data.
     owed: HashSet<OwnerId>,
     /// What each owner wrote that no sync covers yet.
@@ -178,6 +183,26 @@ pub(crate) struct Table {
 enum Walking {
     Here(Walk),
     Out,
+}
+
+impl Ownership {
+    /// For an operator: what is lent, what is asked back, and what was not
+    /// lent. The table is not waited for.
+    pub(crate) fn measure(&self, now: &Now) {
+        let Ok(table) = self.table.try_lock() else {
+            return now.unread(Part::Lending);
+        };
+        now.grants.set(table.server.grants.len());
+        now.asked.set(table.asked.len());
+        let oldest = table.asked.values().min();
+        now.oldest_ask.set(oldest.map(Instant::elapsed));
+        for (why, count) in table.grant_refused.iter().enumerate() {
+            if let Some(not_lent) = now.not_lent.of(Why(why)) {
+                not_lent.set(count.get());
+            }
+        }
+        now.refused(Refused::Index, &table.indexes.refused);
+    }
 }
 
 /// One export's ownership.
@@ -288,6 +313,7 @@ impl Ownership {
             next_running: 0,
             moved: 0,
             recalled: HashMap::new(),
+            asked: HashMap::new(),
             owed: HashSet::new(),
             touched: HashMap::new(),
             kept: Kept::default(),
@@ -386,7 +412,7 @@ impl Ownership {
         let effects = {
             let mut table = lock(&self.table)?;
             let out = table.step(Event::GraceOver, now);
-            Self::effects(&mut table, &out.proceed, false)
+            self.effects(&mut table, &out.proceed, false)
         };
         self.apply(core, effects)?;
         Ok(())
@@ -408,7 +434,7 @@ impl Ownership {
             for (owner, upto) in behind {
                 table.step(Event::Sync { owner, upto }, now);
             }
-            Self::effects(&mut table, &[], false)
+            self.effects(&mut table, &[], false)
         };
         self.apply(core, effects)?;
         Ok(())

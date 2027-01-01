@@ -6,6 +6,7 @@
 //! that. A leaf. The decision is [`glidenfs_kernels::budget::lease`]; this
 //! keeps the counts. One lock, under which nothing is locked, taken only when a volume
 //! crosses one of its steps.
+use crate::metrics::{Now, Part, Refused, What};
 use crate::{
     dirty::{Total, Unwritten},
     limits::LOG_BYTES,
@@ -58,6 +59,8 @@ enum Of {
 /// The pools of one server.
 pub(crate) struct Machine {
     free: Ranked<[usize; 3]>,
+    /// What there was to share out.
+    all: [usize; 3],
     refused: [crate::report::Counter; 3],
     unwritten: Arc<Total>,
 }
@@ -69,8 +72,45 @@ impl Machine {
             // fifth of the memory: an eighth is shared out before that.
             unwritten: Total::new(memory as u64 / 2),
             free: Ranked::vital(Rank::Shared, [memory, descriptors, buffers]),
+            all: [memory, descriptors, buffers],
             refused: std::array::from_fn(|_| crate::report::Counter::new()),
         })
+    }
+}
+
+impl Machine {
+    /// For an operator: what all volumes share and have been refused.
+    pub(crate) fn measure(&self, now: &Now) {
+        let shared = [
+            What::ProcessMemory,
+            What::ProcessDescriptors,
+            What::ProcessBuffers,
+        ];
+        match self.free.try_lock() {
+            Ok(free) => {
+                for (what, (all, free)) in shared.into_iter().zip(self.all.iter().zip(free.iter()))
+                {
+                    measured(now, what, all.saturating_sub(*free), *all);
+                }
+            }
+            Err(_) => now.unread(Part::Process),
+        }
+        let kinds = [
+            Refused::ProcessMemory,
+            Refused::ProcessDescriptors,
+            Refused::ProcessBuffers,
+        ];
+        for (kind, count) in kinds.into_iter().zip(&self.refused) {
+            now.refused(kind, count);
+        }
+    }
+}
+
+/// `used` of `limit` of `what`.
+fn measured(now: &Now, what: What, used: usize, limit: usize) {
+    if let (Some(a), Some(b)) = (now.used.of(what), now.limit.of(what)) {
+        a.set(used);
+        b.set(limit);
     }
 }
 
@@ -200,6 +240,24 @@ impl Account {
     #[cfg(test)]
     pub(crate) fn solo() -> Option<Arc<Self>> {
         Self::open(&Machine::new(1 << 30, 1 << 20, 1 << 30), 1 << 17)
+    }
+
+    /// For an operator: what the volume holds of each budget, and its most.
+    pub(crate) fn measure(&self, now: &Now) {
+        let held = |holding: &Holding| holding.held.load(Ordering::Relaxed);
+        let of = [
+            (What::Memory, held(&self.memory), &self.memory),
+            (What::Handles, held(&self.handles), &self.handles),
+            (
+                What::DataDescriptors,
+                self.opened.load(Ordering::Relaxed),
+                &self.data,
+            ),
+            (What::Buffers, held(&self.buffers), &self.buffers),
+        ];
+        for (what, used, holding) in of {
+            measured(now, what, used, holding.ceiling);
+        }
     }
 
     pub(crate) fn unwritten(&self) -> &Unwritten {

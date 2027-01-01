@@ -15,8 +15,8 @@ use crate::{
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 use glidenfs_kernels::{identity::Credentials, opcode::OpCode};
-use glidenfs_wire::metrics::Label;
 use glidenfs_state::Op as StateOp;
+use glidenfs_wire::metrics::Label;
 
 /// The most READ data a small buffer's reply takes, all its READs together,
 /// leaving a page for the results around it.
@@ -130,7 +130,7 @@ impl Admitted {
             return Ok(Some(self));
         };
         // Only now: one that would have waited runs again from the start.
-        record(&decoded, done, self.began, export);
+        record(&decoded, (status, done), self.began, export);
         let suffix = out.0.get(self.reply_start..).ok_or(BAD_XDR)?;
         let cache = self.running.sequence().is_some_and(|s| s.cache);
         //= rfc8881.txt#section-2.10.6.4
@@ -333,12 +333,18 @@ fn record_error(
 /// the request had been here: one clock reading, and none for the rest.
 fn record(
     ops: &Ops<'_, '_>,
-    done: u32,
+    (status, done): (u32, u32),
     began: Option<std::time::Instant>,
     export: &crate::export::Export,
 ) {
     let stats = &export.volume.account().stats;
     let mut timed = [None; 3];
+    // A compound stops at its first error: it is the last one done.
+    if status != OK.0
+        && let Some(op) = done.checked_sub(1).and_then(|last| ops.get(last))
+    {
+        stats.error(op.code(), Status(status));
+    }
     for op in (0..done).filter_map(|index| ops.get(index)) {
         stats.operations.add(metrics::Op(op.code()), 1);
         if let Some(kind) = kind(op)

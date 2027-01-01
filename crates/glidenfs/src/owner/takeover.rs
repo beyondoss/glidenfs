@@ -567,6 +567,7 @@ fn taken_table(
         next_running: carried.next_running,
         moved: carried.moved,
         recalled: HashMap::new(),
+        asked: HashMap::new(),
         owed: carried.owed.into_iter().map(OwnerId).collect(),
         touched,
         kept: Kept::default(),

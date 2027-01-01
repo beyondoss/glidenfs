@@ -8,6 +8,7 @@ use super::{
     protocol::{Add, Folder, Line, Name, Refusal, Said},
     setup::{self, Flags},
 };
+use crate::metrics::{Build, NotAdded, Now, Part};
 use crate::{
     account::{Account, Machine},
     admission,
@@ -22,6 +23,7 @@ use glidenfs_kernels::{
     identity::Window,
     tenancy::{self, Action, End, Event, Phase, Tenancy},
 };
+use std::time::SystemTime;
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, PipeWriter, Write},
@@ -41,6 +43,26 @@ const REMEMBERED: usize = 4096;
 
 mod takeover;
 pub(super) use takeover::CarriedVolumes;
+
+/// For an operator: what one volume's owners hold now.
+fn measure(entry: &Entry) -> Now {
+    let now = Now::default();
+    let serving = entry.serving.as_ref();
+    let serves = matches!(entry.tenancy.phase, Phase::Serving { .. }) && serving.is_some();
+    now.serving.set(u64::from(serves));
+    now.instance.set(entry.instance);
+    entry.account.measure(&now);
+    if let Some(serving) = serving {
+        if !serving.served.measure(&now) {
+            now.unread(Part::Requests);
+        }
+        serving.export.core.measure(&now);
+        if let Some(owners) = serving.export.owners.as_deref() {
+            owners.measure(&now);
+        }
+    }
+    now
+}
 
 /// What a volume's threads tell the owner of [`Volumes`].
 pub(super) enum Done {
@@ -136,6 +158,8 @@ pub(super) struct Volumes {
     /// Lines to say.
     said: Vec<Said>,
     stopping: bool,
+    /// ADDs that started nothing, by why.
+    not_added: [u64; 5],
     /// A volume did not end clean while the server was stopping.
     unclean: bool,
     /// Why the last volume that could not be opened was not.
@@ -174,6 +198,7 @@ impl Volumes {
             started: Instant::now(),
             said: Vec::new(),
             stopping: false,
+            not_added: [0; 5],
             unclean: false,
             failure: None,
         }
@@ -244,23 +269,52 @@ impl Volumes {
     }
 
     /// Write the metrics into the one file sent.
+    /// Nothing here waits: a volume whose lock is held is said to be unread.
     fn metrics(&self, fds: Vec<OwnedFd>) -> bool {
-        let named: Vec<_> = self
+        let volumes: Vec<_> = self
             .entries
             .iter()
             .map(|(&(address, port), entry)| {
                 let label = format!("volume=\"{address}:{port}\"");
-                (label, &entry.account.stats)
+                (label, &entry.account.stats, measure(entry))
             })
             .collect();
-        let named: Vec<_> = named.iter().map(|(l, s)| (l.as_str(), *s)).collect();
-        let text = crate::metrics::text(&named);
+        let volumes: Vec<_> = volumes
+            .iter()
+            .map(|(label, stats, now)| (label.as_str(), *stats, now))
+            .collect();
+        let text = crate::metrics::text(&volumes, &self.measure());
         let Ok([page]) = <[OwnedFd; 1]>::try_from(fds) else {
             return false;
         };
         crate::handover::put(page, text.as_str())
             .map_err(|e| report(format_args!("metrics not written: {e}")))
             .is_ok()
+    }
+
+    /// The process's own.
+    fn measure(&self) -> Now {
+        let now = Now::default();
+        self.machine.measure(&now);
+        now.fenced.set(crate::fence::fenced());
+        for (why, count) in self.not_added.iter().enumerate() {
+            if let Some(not_added) = NotAdded::ALL
+                .get(why)
+                .and_then(|&why| now.not_added.of(why))
+            {
+                not_added.set(*count);
+            }
+        }
+        if let Some(build) = now.build.of(Build::This) {
+            build.set(1_u64);
+        }
+        let started = SystemTime::now()
+            .checked_sub(self.started.elapsed())
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok());
+        if let Some(started) = started {
+            now.started.set(started.as_secs());
+        }
+        now
     }
 
     fn stop(&mut self, name: Name) {
@@ -317,6 +371,9 @@ impl Volumes {
         if let Err((why, e)) = self.admit(add, fds, listener) {
             report(format_args!("export {}: not added: {e}", name.1));
             self.failure = Some(e);
+            if let Some(count) = self.not_added.get_mut(why as usize) {
+                *count = count.saturating_add(1);
+            }
             self.said.push(Said::Refused(name, why));
         }
     }

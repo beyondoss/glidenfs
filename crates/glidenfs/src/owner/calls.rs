@@ -142,7 +142,7 @@ impl Ownership {
                 old = table.connected(owner, peer, now);
             }
             let held = table.held(owner);
-            let effects = Self::effects(&mut table, &out.proceed, true);
+            let effects = self.effects(&mut table, &out.proceed, true);
             (out.reply, held, effects, old)
         };
         self.apply(&export.core, effects)?;
@@ -377,7 +377,7 @@ impl Ownership {
                 table.count_refused_grant(caller.owner, reason);
             }
             *view = View::of(&table);
-            (out.reply, Self::effects(&mut table, &out.proceed, false))
+            (out.reply, self.effects(&mut table, &out.proceed, false))
         };
         self.apply(&export.core, effects)?;
         self.tell_sample(export, &caller, before, &read)?;
@@ -624,7 +624,7 @@ impl Ownership {
                 }
             });
             let kept = wire::List::new(kept.collect()).ok_or(SERVERFAULT)?;
-            (Self::effects(&mut table, &proceed, true), applied, kept)
+            (self.effects(&mut table, &proceed, true), applied, kept)
         };
         let written = self.keep_rooms_of(owner);
         // Also when that failed: the effects were taken from the table, and a
@@ -668,7 +668,7 @@ impl Ownership {
         let now = self.now();
         let mut table = lock(&self.table)?;
         let out = table.step(event, now);
-        let effects = Self::effects(&mut table, &out.proceed, true);
+        let effects = self.effects(&mut table, &out.proceed, true);
         Ok((out.reply, effects))
     }
 }

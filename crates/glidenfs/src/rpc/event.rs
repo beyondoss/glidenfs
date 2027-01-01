@@ -730,6 +730,10 @@ impl Served {
     }
 
     /// Connections added and not yet ended.
+    pub(crate) fn measure(&self, now: &crate::metrics::Now) -> bool {
+        self.0.measure(now)
+    }
+
     pub(crate) fn connections(&self) -> usize {
         self.0.connections()
     }

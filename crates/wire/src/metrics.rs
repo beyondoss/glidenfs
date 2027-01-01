@@ -53,6 +53,92 @@ impl Metric for AtomicU64 {
     }
 }
 
+/// A number read from its owner when the text is asked for. Unread, it is not
+/// printed: an unknown is never a zero.
+pub struct Gauge(AtomicU64);
+
+/// The same for a count its owner keeps: a `counter`.
+#[derive(Default)]
+pub struct Count(Gauge);
+
+/// The same for how long the oldest of something has been there.
+#[derive(Default)]
+pub struct Age(Gauge);
+
+const UNREAD: u64 = u64::MAX;
+
+impl Default for Gauge {
+    fn default() -> Self {
+        Self(AtomicU64::new(UNREAD))
+    }
+}
+
+impl Gauge {
+    /// It was read as `value`.
+    pub fn set(&self, value: impl TryInto<u64>) {
+        let value = value.try_into().unwrap_or(UNREAD - 1);
+        self.0.store(value.min(UNREAD - 1), Ordering::Relaxed);
+    }
+
+    fn read(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Relaxed)).filter(|&value| value != UNREAD)
+    }
+}
+
+impl Count {
+    /// Its owner has counted `value`.
+    pub fn set(&self, value: impl TryInto<u64>) {
+        self.0.set(value);
+    }
+}
+
+impl Age {
+    /// `None`: there is nothing, so nothing has waited.
+    pub fn set(&self, oldest: Option<Duration>) {
+        self.0.set(oldest.unwrap_or_default().as_nanos());
+    }
+}
+
+impl Metric for Gauge {
+    const KIND: &'static str = "gauge";
+
+    fn samples(&self, text: &mut Text, name: &str, labels: &str) {
+        if let Some(value) = self.read() {
+            text.sample(name, labels, value);
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.read().is_none()
+    }
+}
+
+impl Metric for Count {
+    const KIND: &'static str = "counter";
+
+    fn samples(&self, text: &mut Text, name: &str, labels: &str) {
+        self.0.samples(text, name, labels);
+    }
+
+    fn idle(&self) -> bool {
+        self.0.read().is_none_or(|value| value == 0)
+    }
+}
+
+impl Metric for Age {
+    const KIND: &'static str = "gauge";
+
+    fn samples(&self, text: &mut Text, name: &str, labels: &str) {
+        if let Some(nanos) = self.0.read() {
+            text.seconds(name, labels, nanos);
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.0.idle()
+    }
+}
+
 /// Durations, counted in fixed buckets.
 #[derive(Default)]
 pub struct Histogram {
@@ -78,15 +164,17 @@ impl Metric for Histogram {
     fn samples(&self, text: &mut Text, name: &str, labels: &str) {
         let and = if labels.is_empty() { "" } else { "," };
         let mut count = 0_u64;
-        let bounds = BOUNDS.iter().map(|(_, seconds)| *seconds).zip(&self.buckets);
+        let bounds = BOUNDS
+            .iter()
+            .map(|(_, seconds)| *seconds)
+            .zip(&self.buckets);
         for (seconds, bucket) in bounds.chain([("+Inf", &self.over)]) {
             count = count.saturating_add(bucket.load(Ordering::Relaxed));
             let labels = format!("{labels}{and}le=\"{seconds}\"");
             text.sample(&format!("{name}_bucket"), &labels, count);
         }
         let nanos = self.nanos.load(Ordering::Relaxed);
-        let (whole, part) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
-        text.line(&format!("{name}_sum"), labels, format_args!("{whole}.{part:09}"));
+        text.seconds(&format!("{name}_sum"), labels, nanos);
         text.sample(&format!("{name}_count"), labels, count);
     }
 
@@ -106,6 +194,31 @@ pub trait Label: Copy {
     fn at(self) -> usize;
     /// The value at a place, if there is one.
     fn value(at: usize) -> Option<String>;
+}
+
+/// A label whose values are words: an enum, with its [`Label`].
+#[macro_export]
+macro_rules! labels {
+    ($(#[$of:meta])* $vis:vis enum $name:ident: $key:literal {
+        $($(#[$about:meta])* $value:ident = $word:expr,)*
+    }) => {
+        $(#[$of])*
+        #[derive(Clone, Copy)]
+        $vis enum $name { $($(#[$about])* $value,)* }
+
+        impl $crate::metrics::Label for $name {
+            const KEY: &'static str = $key;
+            const SLOTS: usize = [$($word),*].len();
+
+            fn at(self) -> usize {
+                self as usize
+            }
+
+            fn value(at: usize) -> Option<String> {
+                [$($word),*].get(at).map(|&word| word.to_owned())
+            }
+        }
+    };
 }
 
 /// One metric for each value of a label.
@@ -205,6 +318,11 @@ impl Text {
     /// One sample.
     pub fn sample(&mut self, name: &str, labels: &str, value: u64) {
         self.line(name, labels, format_args!("{value}"));
+    }
+
+    fn seconds(&mut self, name: &str, labels: &str, nanos: u64) {
+        let (whole, part) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
+        self.line(name, labels, format_args!("{whole}.{part:09}"));
     }
 
     fn line(&mut self, name: &str, labels: &str, value: std::fmt::Arguments<'_>) {

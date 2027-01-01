@@ -274,7 +274,7 @@ impl Ownership {
         };
         Ok(Asked {
             told: admitted.then_some(true).or(again.then_some(false)),
-            effects: Self::effects(&mut table, &proceed, !admitted && !again),
+            effects: self.effects(&mut table, &proceed, !admitted && !again),
             holders,
         })
     }
@@ -319,7 +319,7 @@ impl Ownership {
             for owner in owners {
                 proceed.extend(table.step(Event::Lapsed { owner }, now).proceed);
             }
-            Self::effects(&mut table, &proceed, false)
+            self.effects(&mut table, &proceed, false)
         };
         self.apply(core, effects)?;
         Ok(())
