@@ -14,7 +14,7 @@ use crate::{
     pool::{self, End},
     ring,
     sync::lock,
-    tree::Handle,
+    tree::{self, Handle},
 };
 use glidenfs_kernels::ownership::{
     self, GrantId, Node, NodeId, Position,
@@ -22,10 +22,12 @@ use glidenfs_kernels::ownership::{
     is_covered,
 };
 use glidenfs_wire::{
+    attr::FileType,
     owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId},
     status::{NOENT, NOTDIR, STALE},
 };
 use std::{
+    collections::HashSet,
     io,
     path::PathBuf,
     sync::{
@@ -611,12 +613,33 @@ impl Mount {
     /// may still name it: by the names it has here and
     /// those that later entries take from it, then in every folder it is known
     /// to be in. A folder need not be listed: what is known of one goes with
-    /// its grant and with any node dropped from it.
+    /// its grant and with any node dropped from it. A file in none of them that
+    /// still has a name is looked for in every folder: one not found may have
+    /// been moved past the walk, so only a file with no name is given up.
     fn look(&self, at: Position, node: NodeId) -> io::Result<Placed> {
+        // A file the server had is named by its handle in the change itself.
+        let logged = match self.owner.entry(at)? {
+            Some(entry) => match entry.change()?.1 {
+                Change::Write {
+                    file: Object::Held { handle },
+                    ..
+                }
+                | Change::Setattr {
+                    object: Object::Held { handle },
+                    ..
+                }
+                | Change::Link {
+                    object: Object::Held { handle },
+                    ..
+                } => Some(crate::mount::handle(handle.0)?),
+                _ => None,
+            },
+            None => None,
+        };
         let (handle, mut names, mut folders) = {
             let state = self.owner.state();
             // Its create's answer has not been read: nothing is known yet.
-            let Some(handle) = state.tree.handle(node) else {
+            let Some(handle) = state.handle(node).or(logged) else {
                 return Ok(Placed::Later);
             };
             let (names, folders) = state.tree.seen_at(node);
@@ -659,7 +682,52 @@ impl Mount {
                 }
             }
         }
-        Ok(Placed::Nowhere)
+        match answered(self.client.getattr(&cred, &handle.0)) {
+            Ok(Some(attr)) if attr.links > 0 => self.search(&cred, handle),
+            Ok(_) => Ok(Placed::Nowhere),
+            Err(Unanswered) => Ok(Placed::Later),
+        }
+    }
+
+    /// Look in every folder of the mount for the file of `handle`, those lent
+    /// here first: after a restart of the machine none are known to be. A folder
+    /// that does not answer is passed by. `Later`: not found this time.
+    fn search(&self, cred: &nfs::Cred, handle: Handle) -> io::Result<Placed> {
+        // Walked from the end.
+        let mut folders: Vec<Handle> = {
+            let state = self.owner.state();
+            let lent = state.owned.holder().grants.iter();
+            let lent = lent.filter_map(|g| state.tree.handle(*g.node.last()?));
+            state
+                .tree
+                .handle(tree::ROOT)
+                .into_iter()
+                .chain(lent)
+                .collect()
+        };
+        let mut walked = HashSet::new();
+        while let Some(folder) = folders.pop() {
+            if !walked.insert(folder.0) {
+                continue;
+            }
+            let Ok(Some(listed)) = answered(self.everything(cred, &folder.0)) else {
+                continue;
+            };
+            for (name, object) in listed {
+                if object.handle == handle.0 {
+                    // Only a LOOKUP makes the server remember.
+                    let found = answered(self.client.lookup(cred, &folder.0, &name));
+                    if let Ok(Some(found)) = found
+                        && found.handle == handle.0
+                    {
+                        return Ok(Placed::Found);
+                    }
+                } else if object.attr.kind == FileType::Directory {
+                    folders.push(crate::mount::handle(&object.handle)?);
+                }
+            }
+        }
+        Ok(Placed::Later)
     }
 
     /// The names `change` takes away or gives to something else.

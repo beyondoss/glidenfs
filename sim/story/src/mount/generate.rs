@@ -8,6 +8,7 @@ const PROFILE: u64 = 0x1f83_d9ab_fb41_bd6b;
 const MOMENTS: u64 = 0x5be0_cd19_137e_2179;
 const ACTS: u64 = 0xa54f_f53a_5f1d_36f1;
 const FAULTS: u64 = 0x510e_527f_ade6_82d1;
+const MOVED: u64 = 0x9b05_688c_2b3e_6c1f;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -160,6 +161,50 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
             }
         }
     }
+    let mut moved = Rng::of(seed, MOVED);
+    if moved.one_in(4) {
+        steps.extend(moved_away(&mut moved, at_ms + 1_000));
+    }
     steps.sort_by_key(|s| s.at_ms);
     Plan { seed, lease_s, steps }
+}
+
+/// A program holds a file open while the other machine moves it out of its folder, which is lent to the holder again, and goes on using it.
+fn moved_away(r: &mut Rng, at_ms: u32) -> Vec<Step<What>> {
+    let (program, folder) = (r.below(u32::from(MACHINES)) as u8, r.below(u32::from(FOLDERS)) as u8);
+    let other = (program + 1) % MACHINES;
+    let first = r.below(u32::from(NAMES)) as u8;
+    let (name, near) = (folder * NAMES + first, folder * NAMES + (first + 1) % NAMES);
+    let to = (folder + 1) % FOLDERS * NAMES + r.below(u32::from(NAMES)) as u8;
+    let block = r.below(u32::from(BLOCKS)) as u8;
+    let open = |fd, name| Act::Open { fd, name, create: true, exclusive: false, append: false };
+    let mut steps = Vec::new();
+    let mut at = |ms: u32, program: u8, act: Act| steps.push(Step { at_ms: at_ms + ms, what: What::Act { program, act } });
+    // The folder first, so that the open is one the holder makes itself.
+    at(0, program, Act::Close { fd: 1 });
+    at(10, program, open(1, near));
+    at(3_000, program, Act::Close { fd: 0 });
+    at(3_010, program, open(0, name));
+    at(3_100, program, Act::Write { fd: 0, block });
+    at(4_000, other, Act::Rename { name, to });
+    // Past the pause after a folder goes back, and then by the holder's own calls in it.
+    let again = 34_000 + r.below(15_000);
+    for wait in [0, 4_000] {
+        at(again + wait, program, Act::Close { fd: 1 });
+        at(again + wait + 10, program, open(1, near));
+        at(again + wait + 100, program, Act::Write { fd: 1, block });
+    }
+    let used = |r: &mut Rng| match r.below(4) {
+        0 => Act::Write { fd: 0, block },
+        1 => Act::Resize { fd: 0, blocks: block },
+        2 => Act::Read { fd: 0, block },
+        _ => Act::Size { fd: 0 },
+    };
+    at(again + 8_000, program, used(r));
+    at(again + 10_000, other, Act::Close { fd: 0 });
+    at(again + 10_010, other, open(0, to));
+    at(again + 10_100, other, Act::Write { fd: 0, block: (block + 1) % BLOCKS });
+    at(again + 12_000, program, used(r));
+    at(again + 13_000, program, Act::Fsync { fd: 0 });
+    steps
 }
