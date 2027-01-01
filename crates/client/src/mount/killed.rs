@@ -170,7 +170,7 @@ impl Mount {
                         "what request {unique} of a killed program got may not be given back"
                     ));
                 }
-                Err(Step::Again | Step::Held | Step::Park { .. } | Step::Pages { .. }) => {}
+                Err(Step::Again | Step::Park { .. } | Step::Pages { .. }) => {}
             }
             // The server may be waiting for a folder this request holds.
             self.let_go(unique);

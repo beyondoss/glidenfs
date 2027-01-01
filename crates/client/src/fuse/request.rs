@@ -49,7 +49,7 @@ pub enum On {
     /// A server that does not answer: the request is sent again.
     ServerSilent,
     /// The server to be done with a request it still runs: this call's, or one
-    /// of a killed program that changes the same file.
+    /// before it that changes the same file.
     ServerStillRunning,
     /// The session with the server, being made.
     Session,
@@ -125,8 +125,6 @@ struct About {
     /// A program waits in it for what it can do without: a kill answers it at
     /// once. Not what the kernel waits for on its own, nor FORGET, RELEASE.
     endable: bool,
-    /// It changes what a file holds or is.
-    changes: bool,
 }
 
 impl About {
@@ -151,7 +149,6 @@ impl About {
             opcode: header.opcode,
             node: header.nodeid,
             endable: !never,
-            changes: matches!(header.opcode, opcode::WRITE | opcode::SETATTR),
         }
     }
 }
@@ -226,10 +223,6 @@ pub(super) struct Noted {
 pub(super) struct Room {
     /// By `unique`.
     pub(super) live: HashMap<u64, Noted>,
-    /// Those of them that change a file, whose program was killed and answered
-    /// with a thread still at it: the request and the node. Other changes of
-    /// the node wait for these.
-    dead: Vec<(u64, u64)>,
     /// A look at the calls is to come.
     looking: bool,
 }
@@ -237,7 +230,6 @@ pub(super) struct Room {
 impl Room {
     fn remove(&mut self, unique: u64) -> Option<Noted> {
         let noted = self.live.remove(&unique)?;
-        self.dead.retain(|(dead, _)| *dead != unique);
         noted.seen.over(unique, noted.about);
         Some(noted)
     }
@@ -398,9 +390,9 @@ impl Shared {
         let Some(due) = noted.due.take() else {
             return;
         };
-        let (about, notes) = match &noted.live {
-            Live::Running(notes) => (noted.about, *notes),
-            Live::Waiting(slot) => (noted.about, slot.notes()),
+        let notes = match &noted.live {
+            Live::Running(notes) => *notes,
+            Live::Waiting(slot) => slot.notes(),
         };
         let running = matches!(noted.live, Live::Running(_));
         // Under the lock: the thread with the request cannot finish with it,
@@ -409,14 +401,13 @@ impl Shared {
         if !running && notes.bound.load(Ordering::Relaxed) != 0 {
             return;
         }
-        if running {
-            if about.changes {
-                room.dead.push((unique, about.node));
-            }
-        } else if let Some(Noted {
-            live: Live::Waiting(slot),
-            ..
-        }) = room.remove(unique)
+        // One a thread has stays: the thread is with the server's answer, and
+        // what the call holds of the file is held until then.
+        if !running
+            && let Some(Noted {
+                live: Live::Waiting(slot),
+                ..
+            }) = room.remove(unique)
         {
             slot.free();
         }
@@ -567,9 +558,6 @@ impl Shared {
             .answered
             .store(u8::from(due.is_none()), Ordering::Release);
         let live = Live::Waiting(kept);
-        // A killed program's call changes nothing once it waits here, and
-        // what would wait for it may be what it waits for itself.
-        room.dead.retain(|(dead, _)| *dead != unique);
         room.live.insert(
             unique,
             Noted {
@@ -689,16 +677,6 @@ impl Request {
         let room = self.shared.room();
         let noted = room.live.get(&self.header.unique);
         noted.is_some_and(|noted| noted.due.is_none())
-    }
-
-    /// Whether a change of this request's file, of a killed program, is still
-    /// at it: one made now could be overtaken by that one, and undone.
-    pub fn behind_the_dead(&self) -> bool {
-        let (unique, node) = (self.header.unique, self.header.nodeid);
-        let room = self.shared.room();
-        room.dead
-            .iter()
-            .any(|&(dead, of)| of == node && dead != unique)
     }
 
     /// A process that died held this request: it may have run, and have been

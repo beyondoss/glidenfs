@@ -84,9 +84,6 @@ enum Step {
     Park { seen: u64, on: On },
     /// The server says not now: make it again after a pause.
     Again,
-    /// A change of the same file, of a killed program, is still under way:
-    /// made now, this one could be undone by it. Again after a pause.
-    Held,
     /// The writes of `node` have to be answered, or the kernel to forget its
     /// pages, first; `grown` moves its length up. The call is made again after.
     Pages {
@@ -501,18 +498,6 @@ impl Mount {
             _ if dead => Ok(Reply::Fail(Errno::INTR)),
             Some(handled) => handled,
             None if self.unsynced(unique) => Ok(Reply::Fail(Errno::IO)),
-            // Not a write back: the kernel holds pages while it is out, which
-            // what it would wait for may need.
-            None if matches!(
-                call,
-                Call::Write {
-                    writeback: false,
-                    ..
-                } | Call::Setattr { .. }
-            ) && request.behind_the_dead() =>
-            {
-                Err(Step::Held)
-            }
             // [`cache::dropped`]: what is stored in mapped pages goes first.
             None => match dropped
                 .filter(|_| self.note(unique).forgotten.is_none() && self.opened_twice(asked.node))
@@ -651,19 +636,6 @@ impl Mount {
                         waiting,
                     }),
                     None => drop(waiting),
-                }
-            }
-            Step::Held => {
-                drop(asked);
-                let free = self.let_go(unique);
-                let tries = self.note(unique).tries;
-                self.remember(unique, |note| note.tries = tries.saturating_add(1));
-                request.waits_on(On::ServerStillRunning);
-                let Some(waiting) = request.wait() else {
-                    return self.answered(header);
-                };
-                if let Some(later) = self.later.get() {
-                    later.after(pause(tries), told, waiting, free);
                 }
             }
             Step::Again => {
