@@ -2493,6 +2493,19 @@ then a listing is the server's and no attribute read is kept
 (`holder::changing`). Only a conflict, or an object whose
 chain is not kept, goes to the table or to a thread that may wait.
 
+**What comes into a lent folder comes under its grant, so a RENAME or LINK into
+one waits for it, the holder's own too.** GRANT is given only over what no
+other client has open, locked or delegated, and a plain request could break
+that afterwards: another may have the file open or locked at the server. So the
+folder an object comes into is asked as such (`Access { arrives }`), and every
+grant over it is in the way, the asker's own included (`server::in_the_way`);
+such a request never goes by the copy. A holder gives back its grants over both
+ends before it sends one, so its own is found there only when it was given
+meanwhile, or when its RELEASE has not arrived yet (it goes on another
+connection). The request is then told to wait, the grant is recalled and the
+folder is not lent for `COOL_MS`. A file a holder makes is nobody else's yet,
+and a change in its log does not leave the grant.
+
 **A file with no known folder** has several names (hard links: a pnpm store,
 `cp -al`, `git clone --local`) or a folder no longer remembered (more than
 262,144 files, `parents::FILES`). A plain request on one, a GETATTR included,
