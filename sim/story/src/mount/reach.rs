@@ -3,7 +3,7 @@
 use super::{Event, MACHINES, Op, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SITUATIONS: [&str; 27] = [
+pub const SITUATIONS: [&str; 28] = [
     "client killed with a write unanswered",
     "client killed with a create unanswered",
     "client killed with a rename or link or unlink unanswered",
@@ -31,11 +31,15 @@ pub const SITUATIONS: [&str; 27] = [
     "a lent folder was asked back",
     "a lent folder went back for the machine's own call",
     "a lent folder was gone from the server when it went back",
+    "a file open here was moved or removed by others, and found so when its folder was lent again",
 ];
 
 /// What the client says of lent folders. No program can tell: a folder answers the same lent or not.
 pub fn heard(line: &str) -> Option<&'static str> {
     let said = line.strip_prefix("glidenfs-client: lent: ")?;
+    if said == "a file open here was moved or removed while its folder was not" {
+        return Some("a file open here was moved or removed by others, and found so when its folder was lent again");
+    }
     if said.contains("cause=own_outside_call") {
         return Some("a lent folder went back for the machine's own call");
     }

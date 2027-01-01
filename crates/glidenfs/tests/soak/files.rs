@@ -10,7 +10,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, Permissions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -299,11 +299,19 @@ impl Files {
     }
 
     /// After a write a fault let fail: every byte is as before or as asked.
+    ///
+    /// The kernel keeps the pages of a write back that failed, as asked, until
+    /// it has a reason to drop them, on any Linux file system. They are dropped
+    /// here, so that the model takes what the server has.
     fn settle_data(&mut self, name: &str, object: u32, want: &[u8]) -> io::Result<()> {
         let path = self.path(name);
-        let seen = self
-            .program
-            .step("settle data", || fs::read(&path).map_err(at(&path)))?;
+        let seen = self.program.step("settle data", || {
+            let mut file = File::open(&path).map_err(at(&path))?;
+            rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)?;
+            let mut seen = Vec::new();
+            file.read_to_end(&mut seen).map_err(at(&path))?;
+            Ok(seen)
+        })?;
         let Some(of) = self.model.objects.get_mut(&object) else {
             return Ok(());
         };

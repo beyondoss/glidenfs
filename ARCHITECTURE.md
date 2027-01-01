@@ -2073,6 +2073,15 @@ lapsed, not ended. A grant made to a lapsed owner makes it live again. The row
 of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
+**A restart that lends no more** (the export now squashes ids or forces one)
+keeps the saved grants and asks each back (`server::reload`): a holder answers
+alone until it hears so, and nobody else is served under its grant until it is
+back or its lease is over. Nothing new is lent. What the holder changed under
+the grant is applied with the ids it named.
+
+Nothing is lent while State still waits for a reclaim, whether or not the
+ownership table knows of the restart: a server with no table of its own would
+otherwise lend over an open or lock not yet given back.
 
 **A saved table is always read back.** The table holds at most 1,024 grants,
 2^20 folders in their chains together and 4,096 logs (a grant past either of
@@ -2184,6 +2193,17 @@ reply, the grant over the node is still held, the node was taken under it, and
 the holder has recorded the lend under every grant over a name of the node
 (none of them going back).
 
+**A name learnt under an earlier grant claims nothing.** While a folder was
+not lent, others may have moved a file this mount has open out of it, and a
+program goes on using the open without looking the name up. So before a node
+is answered for under a grant it was not taken under, every folder from the
+lent one down to it is listed again (`Mount::vouch`); a node the listings do
+not name goes to the server. That also goes for one whose folder is only in its
+record: a worker killed takes its names with it and leaves the records, so a
+successor's listing has no name to drop. Claimed by the old name, its change would be
+refused (`Reach::Refuse`) and end the log, and every open under the folder
+would answer EIO.
+
 **Nothing holds a lent folder while it waits for the server to be ready.** A
 request the server puts off ends its crossing and is made again as a new one,
 decided again: what it waits for may be a folder lent to the holder itself,
@@ -2267,9 +2287,15 @@ When the server knows no folder for a file it runs nothing and answers
 ([`host.rs`](crates/client/src/mount/own/host.rs)): by the names it knows and
 those later entries take, then by reading every folder it knows the file to be
 in. It does not ask for a listing of its own, which goes with a grant and with
-any node dropped from it. No answer from the server, or an answer of
-`Unplaced` again after it was found, waits and asks again. Only a file that is
-in none of those folders is given up: something removed it past the log. Its
+any node dropped from it. A file in none of them is asked for by its handle: one
+that still has a name is looked for in every folder, those lent to the holder
+first. After a restart of the machine only the log is left, which names the file
+by its handle and says no folder, and the holder knows no lent folder: it is
+found by that walk alone. No answer from the server, an answer of `Unplaced`
+again after it was found, or a walk that did not find it (it may have been moved
+past the walk) waits and looks again. Only a file with no name left is given up:
+something removed it past the log, or the log's own earlier changes did and
+nothing keeps it. Its
 change is sent as a change of nothing, so the rest of the log runs, and only
 that file is lost: its open files answer `EIO` at the next write, `fsync` or
 `close`, as after a lapsed lease. A write or `setattr` of a file that is gone is
@@ -2463,12 +2489,17 @@ index is taken back as if the file were in it.
   removes a last name taken. A plain request of the holder's that gives a name
   in a folder under a grant (in any folder, if the folder cannot be placed), or
   a folder its log moves during the walk, gives that index up for good.
+* **Changes beside a walk.** A rename or link is counted from before it reaches
+  the disk until it is in the index, and a walk does not end while one is
+  (`index::walk`): a complete index never lacks a name the disk has.
 * **Order.** An index rules a grant out only once its walk has ended, so the
   holder's first reach of a file cannot overlap a plain request admitted
   without recall: a file the index lacks is not under the folder.
 * **Checked.** What an index answers is [`parents::answer`](crates/kernels/src/ownership/parents.rs)
   (Verus), and the model takes every answer it can give with the folder's files
-  listed. That a complete index does list them is tested, not proven:
+  listed. That a walk does not end beside a change is modelled
+  ([`index_model.rs`](crates/kernels/tests/index_model.rs)). That a complete
+  index does list them is otherwise tested, not proven:
   walk steps with the log applied between a step's read and its end.
 * **What stays.** While such a request runs, no new folder is lent. Each asks
   the table, not the copy of the grants, while another owner holds one.
@@ -2499,6 +2530,13 @@ until a name in the folder moves or goes or the grant ends.
   holders whose folders are too large to index would wait for each other until
   their grants ended. A file with more names than one, one with no name left and
   one the mount knows no name of are not placed this way, and can still wait so.
+  While the server waits for reclaims, a page is taken at once
+  ([`grace::Request::Held`](crates/kernels/src/grace.rs), Verus): nothing is
+  lent in that time, so the grant stood before the restart and has kept every
+  other client out. It is not new state, and a file the server cannot place is
+  opened with the user's permission without waiting for other grants
+  (`adopts`). Were either to wait, a reclaim that waits for this grant and this
+  page would wait for each other until grace ran out.
   The holder then looks each file it handed over up by name, on a thread
   nothing waits for: a listing does not tell the server which folder a file is
   in, and beside an open file it cannot place it lends nobody anything.
@@ -2825,23 +2863,33 @@ told moved. Two faults of Linux's FUSE make an `O_APPEND` write different:
 * **Zeros at the server.** Told of a longer file, the kernel moves its length,
   drops its lock and only then zeroes the pages past the old one
   (`fuse_change_attributes`, `truncate_pagecache`), which runs late while a
-  page there is being read. An `O_APPEND` write that starts in between begins at
-  the new length, copies into a cached page and is zeroed there before the WRITE
-  is read, so the server appends zeros. So an `O_APPEND` open gets
-  `FOPEN_DIRECT_IO`: its writes are read from the program's memory. That also
-  keeps such a write from discarding the attributes other calls of this sandbox
-  are answered meanwhile (`FUSE_I_SIZE_UNSTABLE`), which left a reader short of
-  what another sandbox had appended and closed.
-* **Zeros to a reader, before Linux 6.6.** A direct write moves the kernel's
-  length and leaves the pages it holds there. So its answer waits until the
-  client has had them dropped (`NOTIFY_INVAL_INODE` from where the kernel
-  believed the end to be).
+  page there is being read. A write that starts in between, at or past the new
+  length, copies into a cached page and is zeroed there before the WRITE is
+  read, so the server gets zeros no program wrote. So a write-only open and an
+  `O_APPEND` one get `FOPEN_DIRECT_IO`: their writes are read from the
+  program's memory. That also keeps an appending write from discarding the
+  attributes other calls of this sandbox are answered meanwhile
+  (`FUSE_I_SIZE_UNSTABLE`), which left a reader short of what another sandbox
+  had appended and closed.
+* **A direct write leaves the pages it passed, before Linux 6.6.** A reader is
+  shown old bytes or zeros, so its answer waits until the client has had them
+  dropped (`NOTIFY_INVAL_INODE`). Nor are dirty mapped pages written back
+  before it: dropped afterwards, they would be written over it. So when the file
+  has another open, which a mapping may be of, the same drop is made before the
+  write is sent.
 
-The price: an appended file's own descriptor reads from the client, not the page
-cache, and before 6.6 it cannot be mapped shared (`ENODEV`). Still through the
-cache, and so still exposed to the first fault: `O_APPEND` set by `fcntl` after
-the open, `RWF_APPEND`, and a write without `O_APPEND` that extends a file while
-another sandbox grows it.
+The price: what such a descriptor reads comes from the client, not the page
+cache, and before 6.6 an appended one cannot be mapped shared (`ENODEV`). A
+read-write open without `O_APPEND` keeps the cache, or it could not be mapped.
+Its writes past the end of a file another sandbox grows are still exposed to the
+first fault, also once `fcntl` or `RWF_APPEND` has made them appends; only Linux
+can close that. Linux also tells a file system nothing of `RWF_APPEND`, so such a
+write lands where this sandbox believes the end to be.
+
+Keeping the kernel from truncating, by moving its length with `NOTIFY_STORE`
+before an attribute reply, does not work: the client cannot know the kernel's
+length, since the kernel drops replies older than its own writes, and a store
+that does not lengthen the file writes over what a program has there.
 
 **Telling the kernel to forget** can write dirty pages back, which sends WRITE
 to this same mount, so the thread that answers never does it. A mount drops

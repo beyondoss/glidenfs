@@ -87,6 +87,7 @@ use super::room::fits;
 use super::room::{Disk, Promise, Taken, cut_flush, topped};
 #[cfg(verus_keep_ghost)]
 use super::room::{capped, kept_by};
+use alloc::vec;
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
@@ -288,6 +289,9 @@ pub enum Event {
         /// The owner has locks or other state that was revoked and that it
         /// has not freed yet: it must hear of that before it answers alone.
         revoked: bool,
+        /// State still waits for a reclaim. A server with no table of its own
+        /// does not know of the restart otherwise.
+        grace: bool,
         /// A move or remove ended since `chain` and `held` were read: they
         /// may be where nothing is any more.
         stale: bool,
@@ -680,6 +684,27 @@ fn out(result: (Server, Reply)) -> (r: (Server, Out))
     (result.0, Out { reply: result.1, proceed: Vec::new() })
 }
 
+/// A table read back after a restart. Where the export no longer `lends`, no
+/// grant ends for that: each is asked back, as for a request over everything,
+/// and whoever else comes waits until it is back or its holder's lease is
+/// over. Its holder may be answering alone still.
+pub fn reload(s: Server, lends: bool) -> (result: Server)
+    requires
+        inv(s),
+    ensures
+        inv(result),
+{
+    let (s, _) = step(s, Event::Restarted, Millis(0));
+    if lends || s.grants.len() == 0 {
+        return s;
+    }
+    // A request of no owner's, of a file that may be anywhere.
+    let touched: Vec<Node> = vec![Vec::new()];
+    let everything = Event::Access { who: OwnerId(0), touched, moves: false, stale: false };
+    let (s, _) = step(s, everything, Millis(0));
+    s
+}
+
 /// Decide one event.
 pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     requires
@@ -802,8 +827,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     }
     let result = match event {
         Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
-        Event::Grant { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free } => {
-            let ask = Ask { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free };
+        Event::Grant { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free, grace } => {
+            let ask = Ask { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free, grace };
             let ghost asked = ask;
             let made = grant(s, ask, now);
             proof {

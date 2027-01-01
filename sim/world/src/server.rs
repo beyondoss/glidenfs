@@ -13,6 +13,9 @@ use std::time::Duration;
 /// `sim_server_run` of `server-node`.
 type Run = unsafe extern "C" fn(*const c_char, usize, *const AtomicBool, u32) -> i32;
 
+/// `sim_server_watch` of `server-node`.
+type Watch = unsafe extern "C" fn(glidenfs::watch::Watch);
+
 /// An empty volume with the identity key and epoch file a new one starts from.
 pub(crate) fn fresh_volume(root: &Path) -> io::Result<()> {
     let _ = std::fs::remove_dir_all(root);
@@ -33,7 +36,16 @@ pub(crate) struct Image(Run);
 pub(crate) fn load(lib: &Path, starts: usize) -> Result<Vec<Image>, String> {
     // SAFETY: that symbol has this signature.
     (0..starts)
-        .map(|n| Ok(Image(unsafe { std::mem::transmute::<*mut c_void, Run>(own_copy(lib, &format!("server-{n}"), &[c"sim_server_run"])?[0]) })))
+        .map(|n| {
+            let found = own_copy(lib, &format!("server-{n}"), &[c"sim_server_run", c"sim_server_watch"])?;
+            // SAFETY: those symbols have these signatures; the watcher's types are of one build.
+            let (run, watch) = unsafe {
+                (std::mem::transmute::<*mut c_void, Run>(found[0]), std::mem::transmute::<*mut c_void, Watch>(found[1]))
+            };
+            // SAFETY: as above.
+            unsafe { watch(crate::replay::server) };
+            Ok(Image(run))
+        })
         .collect()
 }
 

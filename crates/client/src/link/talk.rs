@@ -13,7 +13,12 @@ use super::{
     recover::{Recovering, Redoing, Step},
     rpc,
 };
-use crate::{log, owner::Owner, probe, tree::Handle};
+use crate::{
+    log,
+    owner::Owner,
+    probe::{self, Lent, Sent},
+    tree::Handle,
+};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
@@ -403,6 +408,7 @@ impl Talk {
 
     /// A connection was made: nothing is out on it.
     pub(super) fn connected(&mut self) {
+        probe::lent(&Lent::Connected);
         self.asked.clear();
         self.answered = self.xid;
         self.ready.clear();
@@ -458,6 +464,18 @@ impl Talk {
 
     /// The call just composed is out.
     fn put_out(&mut self, asked: Asked) {
+        probe::lent(&Lent::Sent(match &asked {
+            Asked::Hello(_) => Sent::Hello,
+            Asked::Find => Sent::Find,
+            Asked::Apply { number, .. } => Sent::Apply { number: *number },
+            Asked::Sync => Sent::Sync,
+            Asked::Adopt { number } => Sent::Adopt { number: *number },
+            Asked::Release { number } => Sent::Release { number: *number },
+            Asked::Renew { .. } => Sent::Renew,
+            Asked::Grant { .. } => Sent::Grant,
+            Asked::Sleep => Sent::Sleep,
+            Asked::Woke => Sent::Woke,
+        }));
         let call = Call {
             asked,
             sent: Instant::now(),
@@ -555,6 +573,14 @@ impl Talk {
             }
             Greeting::Said | Greeting::Dropped => return Ok(Turn::Send(out)),
             Greeting::Finding(_) | Greeting::Greeted(_) => {}
+        }
+        let said_reclaimed = |reclaimed| Lent::Turn {
+            owner: u128::from_be_bytes(self.identity.owner.0),
+            reclaimed,
+            given_up: self.purpose == Purpose::GivenUp,
+        };
+        if probe::watched() {
+            probe::lent(&said_reclaimed(host.reclaimed()));
         }
         if self.purpose == Purpose::GivenUp {
             // Nothing is borrowed for an id that is going.
@@ -882,6 +908,11 @@ impl Talk {
         }
         let adopting = self.on.adopting.get_or_insert_with(|| {
             let Adoption { opens, locks } = host.adoption(number);
+            probe::lent(&Lent::Adoption {
+                number,
+                opens: opens.len(),
+                locks: locks.len(),
+            });
             Adopting {
                 number,
                 opens: opens.into(),
@@ -1213,6 +1244,7 @@ impl Talk {
     }
 
     fn welcomed(&mut self, owner: &Owner, host: &dyn Host, hello: Hello) -> io::Result<()> {
+        probe::lent(&Lent::Greeted);
         match hello {
             Hello::Version(version) => {
                 self.ended = Some(Ended::Version(version));

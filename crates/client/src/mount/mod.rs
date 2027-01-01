@@ -72,8 +72,8 @@ enum Step {
     /// pages, first; `grown` moves its length up. The call is made again after.
     Pages {
         node: NodeId,
-        /// The first byte whose page the kernel drops.
-        from: u64,
+        /// The bytes whose pages the kernel drops.
+        range: (u64, u64),
         grown: Option<pages::Last>,
         then: rule::Forgotten,
         drop_pages: bool,
@@ -371,42 +371,54 @@ impl Mount {
         if write_back.is_some() {
             self.remember(unique, |note| note.write_back = write_back);
         }
-        // Where the kernel believes a direct `O_APPEND` write lands.
-        let appends_at = match &call {
+        // The bytes of a direct write whose pages the kernel drops.
+        let dropped = match &call {
             Call::Write {
                 offset,
-                append,
+                data,
                 direct,
                 ..
-            } => cache::dropped_from(*offset, *append, *direct),
+            } => cache::dropped(*offset, data.len(), *direct),
             _ => None,
         };
         // Before anything is sent: a PROCEED from here on is for this call too.
         let told = self.later.get().map(later::Later::told).unwrap_or_default();
         // Done already, and waited since for the kernel to drop pages.
-        let appended = appends_at.and_then(|_| self.note(unique).appended);
-        let done = appended.map(|written| Ok(Reply::Data(written.to_vec())));
+        let written = dropped.and_then(|_| self.note(unique).written);
+        let done = written.map(|answer| Ok(Reply::Data(answer.to_vec())));
         let handled = match done.or_else(|| self.replayed(&asked, &call)) {
             Some(handled) => handled,
             None if self.unsynced(unique) => Ok(Reply::Fail(Errno::IO)),
-            None => self.dispatch(&mut asked, call),
+            // [`cache::dropped`]: what is stored in mapped pages goes first.
+            None => match dropped
+                .filter(|_| self.note(unique).forgotten.is_none() && self.opened_twice(asked.node))
+            {
+                Some(range) => Err(Step::Pages {
+                    node: asked.node,
+                    range,
+                    grown: None,
+                    then: rule::Forgotten::Flushed,
+                    drop_pages: true,
+                }),
+                None => self.dispatch(&mut asked, call),
+            },
         };
         let step = match handled {
             Ok(reply) => Step::Done(reply),
             Err(step) => step,
         };
-        // [`cache::dropped_from`]: the pages go before the kernel hears of
-        // the write.
-        let step = match (step, appends_at) {
-            (Step::Done(Reply::Data(data)), Some(from)) if appended.is_none() => {
+        // [`cache::dropped`]: the pages go before the kernel hears of the
+        // write.
+        let step = match (step, dropped) {
+            (Step::Done(Reply::Data(data)), Some(range)) if written.is_none() => {
                 match data.first_chunk().copied() {
-                    Some(written) => {
-                        self.remember(unique, |note| note.appended = Some(written));
+                    Some(answer) => {
+                        self.remember(unique, |note| note.written = Some(answer));
                         Step::Pages {
                             node: asked.node,
-                            from,
+                            range,
                             grown: None,
-                            then: rule::Forgotten::Appended,
+                            then: rule::Forgotten::Wrote,
                             drop_pages: true,
                         }
                     }
@@ -440,7 +452,7 @@ impl Mount {
             }
             Step::Pages {
                 node,
-                from,
+                range,
                 grown,
                 then,
                 drop_pages,
@@ -459,7 +471,7 @@ impl Mount {
                 match self.pages.get() {
                     Some(pages) => pages.forget(pages::Forget {
                         node,
-                        from,
+                        range,
                         grown,
                         then,
                         drop_pages,

@@ -15,6 +15,9 @@ pub(crate) struct Adopting<'a> {
     pub(crate) running: &'a Running,
     pub(crate) credentials: &'a Credentials,
     pub(crate) client: ClientId,
+    /// The server still waits for reclaims: the page is admitted as what the
+    /// holder held before the restart.
+    pub(crate) held: bool,
 }
 
 /// A stateid as the wire carries it.
@@ -55,6 +58,7 @@ impl Volume {
             owner: open.to_be_bytes().to_vec(),
             share: Share { access, deny: 0 },
             reclaim: false,
+            held: by.held,
         };
         let mut args = if granted {
             Args::Adopt
@@ -92,6 +96,7 @@ impl Volume {
             length: range.length,
             write: range.write,
             reclaim: false,
+            held: by.held,
         };
         match files.run(op, no_work)? {
             Res::Stateid(id) => self.wire_id(id),

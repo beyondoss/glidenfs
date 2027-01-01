@@ -1,0 +1,17 @@
+An unplaced file handed back during grace waits for the other folder, whose holder reclaims a file that waits for this one.
+verus: refused
+binary: ownership_model scenarios::two_reclaim_with_indexes_late_or_given_up_in_time
+red: every waiter is served
+diff --git a/crates/kernels/src/ownership/mod.rs b/crates/kernels/src/ownership/mod.rs
+index 6ad3c56b..0c8086c2 100644
+--- a/crates/kernels/src/ownership/mod.rs
++++ b/crates/kernels/src/ownership/mod.rs
+@@ -182,7 +182,7 @@ pub fn adopts(kept: bool, covered: bool, placed: bool, reclaims: bool) -> (resul
+         Adopts::Granted
+     } else if placed {
+         Adopts::Elsewhere
+-    } else if reclaims {
++    } else if reclaims && false {
+         Adopts::Held
+     } else {
+         Adopts::Ask

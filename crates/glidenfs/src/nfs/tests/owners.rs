@@ -1251,29 +1251,38 @@ fn an_export_that_changes_ids_lends_nothing() -> Result<()> {
     Ok(())
 }
 
-/// A grant on disk from a policy that trusted the client ends at the restart
-/// under one that does not: its holder is told it has none, and plain clients
-/// go on. Nothing of it comes back with the old policy.
+/// A grant on disk from a policy that trusted the client is asked back at the
+/// restart under one that does not, and ends none: plain clients wait for it,
+/// nothing new is lent, and after the release they go on.
 #[test]
-fn a_policy_change_ends_what_was_lent() -> Result<()> {
+fn a_policy_change_asks_back_what_was_lent() -> Result<()> {
     for policy in untrusting() {
         let mut fixture = Fixture::new()?;
         let calls = Arc::new(Calls::default());
         let mut holder = owner(&fixture, &calls)?;
-        fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+        let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
         let private = fixture.root.with_extension("private");
         let changed = owners_under(&private, &fixture.root, &policy, solo()?)?;
         fixture.export.owners = Some(Box::new(changed));
         let mut again = fixture.client(1, b"holder")?;
         again.bindings.pusher = Some(Arc::new(Calls::default()));
-        let answer = fixture.hello(&mut again, OWNER, 1)?;
-        assert_eq!(answer, Answer::Done(wire::Hello::Unknown));
-        assert_eq!(fixture.grant(&mut again)?, None);
+        fixture.hello(&mut again, OWNER, 1)?;
         let mut plain = fixture.client(2, b"plain")?;
+        assert_eq!(fixture.look_into_lent(&mut plain)?, DELAY);
+        let release = wire::ReleaseArgs {
+            session: wire::SessionId(again.session),
+            grant,
+        };
+        let mut results = Output::default();
+        let released: Answer<wire::Released> = fixture.call(
+            &mut again,
+            procedure::RELEASE,
+            &encoded(&release)?,
+            &mut results,
+        )?;
+        assert!(matches!(released, Answer::Done(_)));
+        assert_eq!(fixture.grant(&mut again)?, None);
         assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
-        fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
-        let mut later = fixture.client(2, b"later")?;
-        assert_eq!(fixture.look_into_lent(&mut later)?, OK);
     }
     Ok(())
 }

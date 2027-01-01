@@ -7,6 +7,7 @@ use super::{
     route::{Named, Subject},
 };
 use crate::{
+    log,
     mount::{Served, rule},
     nfs,
     owner::State,
@@ -15,13 +16,13 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     GrantId, Node, NodeId, asks,
-    holder::{Event, Saved, changing, may_ask},
+    holder::{Event, Held, Saved, changing, may_ask},
     is_covered,
 };
 use glidenfs_wire::{attr::FileType, status::ACCESS};
 use rustix::io::Errno;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -139,7 +140,7 @@ impl Mount {
             drop(state);
             return Err(self.ask_again(asked.unique));
         }
-        state.tree.refill(folder)?;
+        let mut gone = state.tree.refill(folder)?;
         for (name, object) in found {
             let handle = crate::mount::handle(&object.handle)?;
             let node = state
@@ -156,7 +157,30 @@ impl Mount {
             }
         }
         state.tree.filled(folder, grant)?;
+        gone.retain(|node| state.tree.names_of(*node).all(|(at, _)| at != folder));
+        drop(state);
+        self.say_gone(&gone);
         Ok(true)
+    }
+
+    /// Say that a file open here is among `gone`, the nodes a folder lent
+    /// again no longer names: others moved or removed it while it was not. The
+    /// opens are read only if something is gone, once.
+    fn say_gone(&self, gone: &[NodeId]) {
+        if gone.is_empty() {
+            return;
+        }
+        let served = lock(&self.opens)
+            .values()
+            .map(|o| o.node)
+            .collect::<Vec<_>>();
+        let local = self.client.locals_of(|_| true).into_iter().map(|o| o.node);
+        let open: HashSet<NodeId> = served.into_iter().chain(local).collect();
+        if gone.iter().any(|node| open.contains(node)) {
+            log(format_args!(
+                "lent: a file open here was moved or removed while its folder was not"
+            ));
+        }
     }
 
     /// The lock of those who learn `folder`'s names: one at a time.
@@ -196,6 +220,57 @@ impl Mount {
     fn changing(&self, node: NodeId) -> bool {
         let state = self.owner.state();
         changing(state.owned.holder(), &rule::chain(&state, node))
+    }
+
+    /// List every folder from the lent one down to `node` under `grant`, so
+    /// that the folders it is claimed in are those the server has it in. A name learnt before
+    /// this grant may have been moved away while the folder was not ours: the
+    /// server refuses a change claimed by it, which ends the log. False: the
+    /// server has to answer.
+    pub(super) fn vouch(
+        &self,
+        asked: &Asked<'_, '_>,
+        node: NodeId,
+        grant: GrantId,
+    ) -> Result<bool, Step> {
+        let claimed = |mount: &Self| {
+            let state = mount.owner.state();
+            let names = mount.object_named(&state, node).names;
+            let grants = &state.owned.holder().grants;
+            // By the grant asked about, which may be going back; another
+            // name may be under another.
+            let folders = names
+                .iter()
+                .filter_map(|chain| {
+                    let covers = |g: &&Held| is_covered(&g.node, chain);
+                    let this = grants.iter().find(|g| g.number == grant && covers(g));
+                    let other = || grants.iter().find(|g| g.recalled.is_none() && covers(g));
+                    let under = this.or_else(other)?;
+                    let top = under.node.len().checked_sub(1)?;
+                    Some((under.number, chain.get(top..)?.to_vec()))
+                })
+                .collect::<Vec<_>>();
+            (names, folders)
+        };
+        let (names, paths) = claimed(self);
+        // Top down: each listing says whether the next is still there.
+        for (under, down) in paths {
+            for pair in down.windows(2) {
+                let &[folder, below] = pair else { continue };
+                if !self.fill(asked, folder, under)? {
+                    return Ok(false);
+                }
+                // A record outlives the worker that learnt its names, and a
+                // listing drops only names it had: what this one did not name
+                // is not in the folder, whatever the record says.
+                self.owner.state().tree.orphan(folder, below)?;
+            }
+        }
+        // Moved: looked at again by what the listings said.
+        if claimed(self).0 != names {
+            return Err(self.ask_again(asked.unique));
+        }
+        Ok(true)
     }
 
     /// The attributes of `node`, held under `grant`, are the server's and ours.

@@ -259,27 +259,6 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
     (h, Tell::NewOwner)
 }
 
-/// The lease ran out: the server may have given everything to others.
-pub(super) fn expired(h: Holder, at: Millis) -> (result: Holder)
-    requires
-        inv(h),
-    ensures
-        result.keeps == h.keeps,
-        !h.lost && result.lost ==> moved(h.crossings@, result.crossings@, h.base.0, None, u64::MAX),
-        !h.lost && result.lost && h.losses < u64::MAX ==> result.losses > h.losses,
-        result.losses >= h.losses,
-        inv(result),
-        result.base == h.base,
-        result.grants@.len() == 0,
-        result.locks == h.locks,
-        same_crossings(h.crossings@, result.crossings@),
-        h.lost ==> result.lost,
-{
-    let mut h = refused(h);
-    h.since = Millis(at.0.saturating_add(1));
-    h
-}
-
 /// Start again after a loss, once no program can be using what was lost.
 pub(super) fn cleared(h: Holder) -> (result: (Holder, Tell))
     requires

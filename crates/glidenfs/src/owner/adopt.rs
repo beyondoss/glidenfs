@@ -20,7 +20,7 @@ use crate::{
 use glidenfs_kernels::{
     admission::Principal,
     ownership::{
-        GrantId, Node, OwnerId, is_covered,
+        Adopts, GrantId, Node, OwnerId, adopts, is_covered,
         server::{Event, Reply},
     },
 };
@@ -140,6 +140,7 @@ impl Ownership {
             running: &running,
             credentials: &credentials,
             client: caller.client,
+            held: export.core.in_grace(),
         };
         let opens = {
             let log = self.log_of(caller.owner)?;
@@ -217,7 +218,8 @@ impl Ownership {
 
     /// The grant answers for what lies under it. A file that cannot be placed
     /// is opened only as this user could without a grant, and only while
-    /// nobody else is lent anything it might lie under; one that lies
+    /// nobody else is lent anything it might lie under, except while the
+    /// server waits for reclaims; one that lies
     /// elsewhere is another's.
     fn adopt_open(
         &self,
@@ -235,13 +237,18 @@ impl Ownership {
         };
         // A file with no name left is kept for the owner that removed it.
         let chain = export.volume.chain_of(&export.core, self, file)?;
-        let granted = made.keeps(file) || is_covered(node, &chain);
-        if !granted {
-            if !chain.is_empty() {
-                return Err(ACCESS);
-            }
-            self.nobody_else(export, (caller.owner, number), file)?;
+        let answer = adopts(
+            made.keeps(file),
+            is_covered(node, &chain),
+            !chain.is_empty(),
+            by.held,
+        );
+        match answer {
+            Adopts::Granted | Adopts::Held => {}
+            Adopts::Elsewhere => return Err(ACCESS),
+            Adopts::Ask => self.nobody_else(export, (caller.owner, number), file)?,
         }
+        let granted = answer == Adopts::Granted;
         let stateid = export
             .volume
             .adopt_open(by, file, open.id, open.access, granted)?;

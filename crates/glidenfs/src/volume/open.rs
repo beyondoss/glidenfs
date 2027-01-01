@@ -183,6 +183,7 @@ impl Files<'_> {
             owner: args.owner.to_vec(),
             share: args.share,
             reclaim,
+            held: false,
         };
         let mut request = if reclaim {
             Args::Reclaim

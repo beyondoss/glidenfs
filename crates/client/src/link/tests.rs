@@ -410,6 +410,7 @@ fn handle(
             let chain = vec![ROOT, NodeId(fileid)];
             let other = if fileid == 2 { 3 } else { 2 };
             let event = server::Event::Grant {
+                grace: false,
                 owner,
                 principal: Principal(principal),
                 boot,

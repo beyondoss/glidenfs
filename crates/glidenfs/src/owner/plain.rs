@@ -1,7 +1,7 @@
 //! Plain requests: what each has its hands on while it runs, and whether a
 //! grant is in its way.
 use super::*;
-use crate::sync::Held;
+use crate::{sync::Held, watch::Fact};
 
 /// What one running request has its hands on.
 pub(super) struct Claim {
@@ -82,6 +82,11 @@ impl Table {
                 read_at: pass.read_at,
                 takes,
             };
+            crate::watch::tell(&Fact::Running {
+                id,
+                node: &claim.node,
+                moves: claim.moves,
+            });
             self.running.insert(id, claim);
             pass.ids.push(id);
         }
@@ -145,6 +150,7 @@ impl Drop for Running<'_> {
         if !self.ids.is_empty()
             && let Ok(mut table) = lock(&self.owners.table)
         {
+            crate::watch::tell(&Fact::Over { ids: &self.ids });
             for id in &self.ids {
                 if table.running.remove(id).is_some_and(|claim| claim.renames) {
                     table.moved = table.moved.saturating_add(1);

@@ -16,7 +16,9 @@ use crate::{
     account::Account, core::ObjectId, export::Export, report::Counter, sync::lock, xdr::Result,
 };
 use glidenfs_kernels::ownership::{
-    GrantId, Node, OwnerId, Principal, is_covered,
+    GrantId, Node, OwnerId, Principal,
+    index::{Walk, Walked, walk, wants_step},
+    is_covered,
     parents::{Indexed, answer, index_room, passes, places},
     server::Grant,
 };
@@ -34,18 +36,6 @@ const FULL: usize = 8;
 /// About how many names one step of a walk reads.
 const SLICE: usize = 16_384;
 
-enum State {
-    /// The walk has not begun.
-    Fresh,
-    /// The folders still to read.
-    Waiting(Vec<ObjectId>),
-    /// A step of the walk is out: one at a time.
-    Reading,
-    Complete,
-    /// Given up: the grant is taken back as any other.
-    Over,
-}
-
 /// One step of a walk, taken out to be read without the lock.
 pub(crate) struct Step {
     grant: Grant,
@@ -56,23 +46,55 @@ pub(crate) struct Step {
 
 /// What a step read: the folders still to read and the inodes found. `None`
 /// for a folder of more names than an index holds.
-pub(crate) type Walked = Result<Option<(Vec<ObjectId>, Vec<u64>)>>;
+pub(crate) type Read = Result<Option<(Vec<ObjectId>, Vec<u64>)>>;
 
 struct Index {
     principal: Principal,
-    state: State,
+    state: Walk,
+    /// The folders still to read.
+    todo: Vec<ObjectId>,
     inodes: HashSet<u64>,
 }
 
 impl Index {
-    fn give_up(&mut self) {
-        self.state = State::Over;
-        self.inodes = HashSet::new();
+    fn hear(&mut self, what: Walked) {
+        self.hear_during(what, false);
+    }
+
+    /// `changing`: a change is between the disk and this index.
+    fn hear_during(&mut self, what: Walked, changing: bool) {
+        self.state = walk(self.state, what, changing);
+        if self.state == Walk::Over {
+            self.todo = Vec::new();
+            self.inodes = HashSet::new();
+        }
+    }
+}
+
+/// A change of a log that is not yet in its grant's index.
+pub(crate) struct Changing<'a> {
+    owners: &'a Ownership,
+    grant: u64,
+}
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        let Ok(mut table) = lock(&self.owners.table) else {
+            return;
+        };
+        if let Some(changing) = table.indexes.changing.get_mut(&self.grant) {
+            *changing = changing.saturating_sub(1);
+            if *changing == 0 {
+                table.indexes.changing.remove(&self.grant);
+            }
+        }
     }
 }
 
 pub(crate) struct Indexes {
     grants: HashMap<u64, Index>,
+    /// Changes of each grant's log now between the disk and its index.
+    changing: HashMap<u64, u32>,
     /// Who pays for the inodes, out of the machine's memory.
     account: Arc<Account>,
     /// The most inodes of one index; the budget of all is `FULL` of these.
@@ -88,6 +110,7 @@ impl Indexes {
         Self {
             account,
             grants: HashMap::new(),
+            changing: HashMap::new(),
             most: MOST,
             slice: SLICE,
             refused: Counter::new(),
@@ -128,7 +151,7 @@ impl Indexes {
         let Some(index) = self.grants.get_mut(&grant) else {
             return;
         };
-        if matches!(index.state, State::Over) {
+        if index.state == Walk::Over {
             return;
         }
         for &inode in inodes {
@@ -137,7 +160,7 @@ impl Indexes {
             }
             total = total.saturating_add(1);
             if room == 0 || index.inodes.len() >= self.most || !self.account.indexed(total) {
-                index.give_up();
+                index.hear(Walked::GivenUp);
                 self.refused
                     .bump("index_refused", &"a lent folder not indexed");
                 self.settle();
@@ -151,7 +174,7 @@ impl Indexes {
     fn of(&self, grant: GrantId, inodes: &[u64]) -> Indexed {
         match self.grants.get(&grant.0) {
             Some(index) => answer(
-                matches!(index.state, State::Complete),
+                index.state == Walk::Complete,
                 inodes.iter().any(|i| index.inodes.contains(i)),
             ),
             None => answer(false, false),
@@ -162,7 +185,7 @@ impl Indexes {
     #[cfg(test)]
     pub(crate) fn listed(&self, grant: u64) -> Option<(bool, HashSet<u64>)> {
         let index = self.grants.get(&grant)?;
-        Some((matches!(index.state, State::Complete), index.inodes.clone()))
+        Some((index.state == Walk::Complete, index.inodes.clone()))
     }
 }
 
@@ -212,6 +235,18 @@ impl Ownership {
         Ok(())
     }
 
+    /// The log is about to give a name under `grant` a new place: until what
+    /// this returns goes, its walk does not end.
+    pub(crate) fn index_changing(&self, grant: GrantId) -> Result<Changing<'_>> {
+        let mut table = lock(&self.table)?;
+        let changing = table.indexes.changing.entry(grant.0).or_default();
+        *changing = changing.saturating_add(1);
+        Ok(Changing {
+            owners: self,
+            grant: grant.0,
+        })
+    }
+
     /// The log took the inode's last name.
     pub(crate) fn index_remove(&self, grant: GrantId, inode: u64) -> Result<()> {
         if let Some(index) = lock(&self.table)?.indexes.grants.get_mut(&grant.0) {
@@ -222,10 +257,8 @@ impl Ownership {
 
     /// The log moved a folder: a walk under way may have passed where it went.
     pub(crate) fn index_folder_moved(&self, grant: GrantId) -> Result<()> {
-        if let Some(index) = lock(&self.table)?.indexes.grants.get_mut(&grant.0)
-            && matches!(index.state, State::Waiting(_) | State::Reading)
-        {
-            index.give_up();
+        if let Some(index) = lock(&self.table)?.indexes.grants.get_mut(&grant.0) {
+            index.hear(Walked::FolderMoved);
         }
         Ok(())
     }
@@ -246,7 +279,8 @@ impl Ownership {
         {
             let over = Index {
                 principal: grant.principal,
-                state: State::Over,
+                state: walk(Walk::Fresh, Walked::GivenUp, false),
+                todo: Vec::new(),
                 inodes: HashSet::new(),
             };
             indexes.grants.insert(grant.number.0, over);
@@ -267,7 +301,48 @@ impl Ownership {
             return Ok(());
         };
         let walked = self.walk_read(export, &mut step);
-        self.walk_end(&step, walked)
+        self.walk_end(&step, walked)?;
+        self.tell_whole(export, &step.grant)
+    }
+
+    /// If `grant`'s index is whole and somebody watches: what it lists, against
+    /// what a walk of the folder finds. It lists what it did before the walk
+    /// or does after it: the log may take a name or give one while the walk
+    /// reads. One given up meanwhile is not told.
+    fn tell_whole(&self, export: &Export, grant: &Grant) -> Result<()> {
+        if !crate::watch::watched() {
+            return Ok(());
+        }
+        let whole = || -> Result<Option<Vec<u64>>> {
+            Ok(
+                match lock(&self.table)?.indexes.grants.get(&grant.number.0) {
+                    Some(index) if index.state == Walk::Complete => {
+                        Some(index.inodes.iter().copied().collect())
+                    }
+                    _ => None,
+                },
+            )
+        };
+        let Some(mut listed) = whole()? else {
+            return Ok(());
+        };
+        let folder = export.volume.folder_at(&export.core, &grant.node)?;
+        let (mut todo, mut found) = (vec![folder], Vec::new());
+        let limits = (usize::MAX, MOST);
+        if export
+            .volume
+            .inodes_in(&export.core, &mut todo, limits, &mut found)?
+            && let Some(after) = whole()?
+        {
+            listed.extend(after);
+            crate::watch::tell(&crate::watch::Fact::Indexed {
+                owner: grant.owner.0,
+                node: &grant.node,
+                listed: &listed,
+                found: &found,
+            });
+        }
+        Ok(())
     }
 
     /// Take out the next step of the walk of `only`, or of any grant.
@@ -291,15 +366,15 @@ impl Ownership {
                 let index = indexes.grants.entry(grant.number.0);
                 let index = index.or_insert_with(|| Index {
                     principal: grant.principal,
-                    state: State::Fresh,
+                    state: Walk::Fresh,
+                    todo: Vec::new(),
                     inodes: HashSet::new(),
                 });
-                let todo = match &mut index.state {
-                    State::Fresh => None,
-                    State::Waiting(todo) => Some(std::mem::take(todo)),
-                    State::Reading | State::Complete | State::Over => continue,
-                };
-                index.state = State::Reading;
+                if !wants_step(index.state) {
+                    continue;
+                }
+                let todo = (index.state == Walk::Waiting).then(|| std::mem::take(&mut index.todo));
+                index.hear(Walked::Taken);
                 picked = Some((grant.clone(), todo));
                 break;
             }
@@ -314,20 +389,21 @@ impl Ownership {
     }
 
     /// Put what a step read in the index, and keep what is still to read.
-    pub(crate) fn walk_end(&self, step: &Step, walked: Walked) -> Result<()> {
+    pub(crate) fn walk_end(&self, step: &Step, walked: Read) -> Result<()> {
         let number = step.grant.number.0;
         let mut table = lock(&self.table)?;
+        let changing = table.indexes.changing.contains_key(&number);
         let Some(index) = table.indexes.grants.get_mut(&number) else {
             return Ok(());
         };
         // Given up meanwhile: what was read is nothing.
-        if !matches!(index.state, State::Reading) {
+        if index.state != Walk::Reading {
             return Ok(());
         }
         let (todo, found) = match walked {
             Ok(Some(walked)) => walked,
             Ok(None) => {
-                index.give_up();
+                index.hear(Walked::GivenUp);
                 table
                     .indexes
                     .refused
@@ -335,21 +411,23 @@ impl Ownership {
                 return Ok(());
             }
             Err(status) => {
-                index.give_up();
+                index.hear(Walked::GivenUp);
                 return Err(status);
             }
         };
-        index.state = if todo.is_empty() {
-            State::Complete
+        let what = if todo.is_empty() {
+            Walked::Ended
         } else {
-            State::Waiting(todo)
+            Walked::Left
         };
+        index.hear_during(what, changing);
+        index.todo = todo;
         table.indexes.add(number, &found);
         Ok(())
     }
 
     /// Read the next names of a step's folder, without the lock.
-    pub(crate) fn walk_read(&self, export: &Export, step: &mut Step) -> Walked {
+    pub(crate) fn walk_read(&self, export: &Export, step: &mut Step) -> Read {
         let (volume, core) = (&export.volume, &export.core);
         let mut found = Vec::new();
         let mut todo = match step.todo.take() {
