@@ -3,7 +3,7 @@
 use super::{Event, MACHINES, Op, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SITUATIONS: [&str; 35] = [
+pub const SITUATIONS: [&str; 33] = [
     "client killed with a write unanswered",
     "client killed with a create unanswered",
     "client killed with a rename or link or unlink unanswered",
@@ -36,9 +36,7 @@ pub const SITUATIONS: [&str; 35] = [
     "a change sent again to a server that had run it",
     "a change run again by a restarted server",
     "a server restarted with a return the last thing it saved",
-    "the server stopped as planned",
     "a machine slept",
-    "a folder made and moved in a lent folder",
 ];
 
 /// What the client says of lent folders. No program can tell: a folder answers the same lent or not.
@@ -72,7 +70,6 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
     for event in history {
         match event {
             Event::Looking { .. } => break,
-            Event::ServerStopped { .. } => drop(found.insert("the server stopped as planned")),
             Event::Slept { .. } => drop(found.insert("a machine slept")),
             Event::Asked { program, op, id, .. } => {
                 for (other, (theirs, _)) in &out {

@@ -33,9 +33,6 @@ pub enum What {
     KillServer { down_ms: u32 },
     /// The server is killed as it next answers that a lent folder went back.
     KillServerAtRelease { down_ms: u32 },
-    /// The server is stopped as a planned one is, and the next takes up what
-    /// it saved.
-    StopServer { down_ms: u32 },
     /// The machine's mount is told it is to sleep, and `ms` later that it woke.
     Sleep { machine: u8, ms: u32 },
     Link { machine: u8, state: LinkState, ms: u32 },
@@ -138,9 +135,6 @@ pub enum Event {
     Booted { machine: u8, at_us: u64 },
     ServerKilled { at_us: u64 },
     ServerStarted { at_us: u64 },
-    /// A planned stop that saved everything, and the start that took it up.
-    ServerStopped { at_us: u64 },
-    ServerResumed { at_us: u64 },
     /// The machine's mount said it has given everything back, and later woke.
     Slept { machine: u8, at_us: u64 },
     Link { machine: u8, state: LinkState, at_us: u64 },

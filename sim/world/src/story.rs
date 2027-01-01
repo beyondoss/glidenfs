@@ -84,7 +84,7 @@ pub(crate) fn tell(plan: &Plan, images: Vec<Image>) -> Result<(), String> {
     // A launcher drives the server where the plan stops one; elsewhere a kill can also land while it starts.
     let launched = plan.steps.iter().any(|s| matches!(s.what, What::Stop { .. }));
     let begin = |image, n: u32, words: &str| match launched {
-        true => Server::launch(image, simos::Proc(1000 + n), words, plan.lease_s, false),
+        true => Server::launch(image, simos::Proc(1000 + n), words, plan.lease_s),
         false => Ok(start(image, n, plan.lease_s, false)),
     };
     let mut server = Some(begin(images.next().ok_or("no image")?, 0, "")?);

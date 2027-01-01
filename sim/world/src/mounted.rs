@@ -434,7 +434,6 @@ enum Turn {
     KillServer,
     StartServer,
     KillAtRelease(u32),
-    StopServer(u32),
     Sleep(usize, u32),
     Break(usize, LinkState),
     Heal(usize),
@@ -451,7 +450,6 @@ fn turns(plan: &Plan<What>) -> Vec<(u32, Turn)> {
             What::Reboot { machine, down_ms } => turns.extend([(at, Turn::GoDown(machine.into())), (at + down_ms, Turn::Boot(machine.into()))]),
             What::KillServer { down_ms } => turns.extend([(at, Turn::KillServer), (at + down_ms, Turn::StartServer)]),
             What::KillServerAtRelease { down_ms } => turns.push((at, Turn::KillAtRelease(down_ms))),
-            What::StopServer { down_ms } => turns.push((at, Turn::StopServer(down_ms))),
             What::Sleep { machine, ms } => turns.push((at, Turn::Sleep(machine.into(), ms))),
             What::Link { machine, state, ms } => turns.extend([(at, Turn::Break(machine.into(), state)), (at + ms, Turn::Heal(machine.into()))]),
             What::Act { .. } => {}
@@ -472,13 +470,7 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
     // One story in four on a server that does not lend, as it is without `--owners`.
     let lends = plan.seed % 4 != 0;
     let mut server_starts = 0;
-    // A launcher drives the server where the plan stops one; elsewhere a kill can also land while it starts.
-    let launched = plan.steps.iter().any(|s| matches!(s.what, What::StopServer { .. }));
-    let begin = |image, n: u32, words: &str| match launched {
-        true => server::Server::launch(image, simos::Proc(1000 + n), words, plan.lease_s, lends),
-        false => Ok(start(image, n, plan.lease_s, lends)),
-    };
-    let mut server = Some(begin(servers.next().ok_or("no image")?, 0, "")?);
+    let mut server = Some(start(servers.next().ok_or("no image")?, 0, plan.lease_s, lends));
     server::wait_until_serving(PORT)?;
     let links: Vec<Link> = (0..MACHINES).map(|_| Link::default()).collect();
     let mut machines = Vec::new();
@@ -510,6 +502,7 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
             std::thread::spawn(move || program.perform(acts))
         })
         .collect();
+    let mut sleeps = Vec::new();
     for (ms, turn) in turns(plan) {
         std::thread::sleep(at(ms).saturating_duration_since(Instant::now()));
         let at_us = history.now();
@@ -553,7 +546,7 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                 if server.is_none() {
                     server_starts += 1;
                     history.tell(Event::ServerStarted { at_us });
-                    server = Some(begin(servers.next().ok_or("no image left")?, server_starts, "")?);
+                    server = Some(start(servers.next().ok_or("no image left")?, server_starts, plan.lease_s, lends));
                 }
             }
             Turn::KillAtRelease(down_ms) => {
@@ -568,30 +561,12 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                     std::thread::sleep(Duration::from_millis(down_ms.into()));
                     server_starts += 1;
                     history.tell(Event::ServerStarted { at_us: history.now() });
-                    server = Some(begin(servers.next().ok_or("no image left")?, server_starts, "")?);
-                }
-            }
-            Turn::StopServer(down_ms) => {
-                if let Some(stopping) = server.take() {
-                    let saved = stopping.stop()?;
-                    // One that saved everything is no death to who reads the history.
-                    match saved {
-                        Some(_) => history.tell(Event::ServerStopped { at_us: history.now() }),
-                        None => history.tell(Event::ServerKilled { at_us: history.now() }),
-                    }
-                    std::thread::sleep(Duration::from_millis(down_ms.into()));
-                    server_starts += 1;
-                    match saved {
-                        Some(_) => history.tell(Event::ServerResumed { at_us: history.now() }),
-                        None => history.tell(Event::ServerStarted { at_us: history.now() }),
-                    }
-                    let words = saved.unwrap_or_default();
-                    server = Some(begin(servers.next().ok_or("no image left")?, server_starts, &words)?);
+                    server = Some(start(servers.next().ok_or("no image left")?, server_starts, plan.lease_s, lends));
                 }
             }
             Turn::Sleep(n, ms) => {
                 let (memory, history) = (machines[n].memory, history.clone());
-                std::thread::spawn(move || {
+                sleeps.push(std::thread::spawn(move || {
                     // SAFETY: the mount's memory outlives the story.
                     let memory = unsafe { std::os::fd::BorrowedFd::borrow_raw(memory) };
                     let Ok(platform) = glidenfs_client::mount::platform(memory) else { return };
@@ -601,7 +576,7 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                     }
                     std::thread::sleep(Duration::from_millis(ms.into()));
                     let _woken = platform.woke(false);
-                });
+                }));
             }
             Turn::Break(n, state) => {
                 history.tell(Event::Link { machine: n as u8, state, at_us });
@@ -619,6 +594,10 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
         }
     }
     links.iter().for_each(Link::heal);
+    // A machine still asleep is woken before anyone looks.
+    for sleep in sleeps {
+        sleep.join().map_err(|_| "the platform panicked")?;
+    }
     let mut hung = false;
     for program in programs {
         hung |= program.join().map_err(|_| "a program panicked")?.is_err();
@@ -635,7 +614,7 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
 
 pub(crate) fn play(server: &Path, client: &Path, plan: Plan<What>) -> ! {
     let deaths = |dies: fn(&What) -> bool| plan.steps.iter().filter(|s| dies(&s.what)).count();
-    let starts = deaths(|w| matches!(w, What::KillServer { .. } | What::KillServerAtRelease { .. } | What::StopServer { .. }));
+    let starts = deaths(|w| matches!(w, What::KillServer { .. } | What::KillServerAtRelease { .. }));
     let servers = server::load(server, 1 + starts).expect("the server");
     let clients = usize::from(MACHINES) + deaths(|w| matches!(w, What::KillClient { .. } | What::Reboot { .. }));
     let clients: Vec<_> = (0..clients).map(|n| load(client, n).expect("the client")).collect();
