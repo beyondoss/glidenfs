@@ -358,7 +358,13 @@ clients, their sessions' CREATE_SESSION replay, stateids and lock ranges of an
 export at rest: nothing running or waiting, no record write, no grace period,
 nothing failed. An open whose file has no name left at the stop is saved
 revoked (one `stat` of each open's pin, no I/O): nobody else can ever open that
-file, so no record changes. `State::resume` loads it: a peer no longer admitted
+file, so no record changes. REMOVE and RENAME give none to a file a client has
+open: before its last name goes it gets a hidden one in the private folder of
+kept files, which it loses once nobody has it open, looked at once a second and,
+after a start, once grace is over (`volume/entry.rs`, `keep_open`). So a file
+deleted through the server and still open outlasts a planned stop; the revoked
+kind is one whose name went behind the server's back, or that could not be
+given one. `State::resume` loads it: a peer no longer admitted
 is not loaded, a revoked open and its lock states stay revoked, a courtesy
 client keeps its age, and no stateid `other` is given out again. Sessions and
 slots are not kept: the client gets BADSESSION and sends CREATE_SESSION on the

@@ -33,6 +33,9 @@ pub enum What {
     KillServer { down_ms: u32 },
     /// The server is killed as it next answers that a lent folder went back.
     KillServerAtRelease { down_ms: u32 },
+    /// The server is stopped as a planned one is, and the next takes up what
+    /// it saved.
+    StopServer { down_ms: u32 },
     Link { machine: u8, state: LinkState, ms: u32 },
 }
 
@@ -133,6 +136,9 @@ pub enum Event {
     Booted { machine: u8, at_us: u64 },
     ServerKilled { at_us: u64 },
     ServerStarted { at_us: u64 },
+    /// A planned stop that saved everything, and the start that took it up.
+    ServerStopped { at_us: u64 },
+    ServerResumed { at_us: u64 },
     Link { machine: u8, state: LinkState, at_us: u64 },
     /// The acts are over: what follows looks at everything, from each machine.
     Looking { at_us: u64 },

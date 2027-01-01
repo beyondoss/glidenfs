@@ -51,7 +51,10 @@ impl Call {
         let either = || [with(&|_| true), with(&|d| d.done(self.machine, self.program, self.id, self.op))].into_iter().flatten().collect();
         let Some(outcome) = self.outcome else { return either() };
         let failed = outcome == Outcome::Errno(EIO);
-        // What may not be done twice, and was out as who had it died, may have been done or not (ARCHITECTURE.md, "Client NFS").
+        // What may not be done twice, and was out as who had it died, may have been done or not. ARCHITECTURE.md, "Client NFS": "A call that
+        // changes something and must not run twice, out when the server died or sent before the client could know that it had, may answer EIO
+        // and have been done or not." A server stopped as planned has ended too, and keeps no session to answer the call again from. What it
+        // saved is held to all the rest: `after_kill` is not set by it, so an open outlives it whether or not its file has a name.
         let repeats =
             matches!(self.op, Op::Lookup { .. } | Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } | Op::Size { .. } | Op::List { .. });
         let append = matches!(self.op, Op::Write { open, .. } if disk.appends(open));
@@ -79,6 +82,7 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
     let mut calls: [Vec<Call>; CALLERS] = Default::default();
     let mut waiting: [Option<(u64, Op, usize, bool)>; CALLERS] = [None; CALLERS];
     let mut kills = Vec::new();
+    let mut stops = Vec::new();
     let mut client_kills = Vec::new();
     let mut boots = [0_u8; MACHINES as usize];
     // Calls that end when their machine, up again, has first been answered: the server then has nothing left of what it was before.
@@ -104,7 +108,7 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                     asked,
                     answered: at,
                     after_kill: !kills.is_empty(),
-                    in_kill: down || kills.iter().any(|k| *k > asked),
+                    in_kill: down || kills.iter().chain(&stops).any(|k| *k > asked),
                     unsure: 0,
                     in_client_kill: deaths > 0,
                     given_up: deaths >= GIVEN_UP,
@@ -135,6 +139,12 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                 }
                 boots[n] += 1;
             }
+            // A planned stop counts for the calls out over it alone.
+            Event::ServerStopped { .. } => {
+                stops.push(at);
+                gone = u64::MAX;
+            }
+            Event::ServerResumed { at_us } => gone = at_us + TOLD_US,
             Event::ServerKilled { .. } => {
                 kills.push(at);
                 gone = u64::MAX;

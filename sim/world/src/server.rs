@@ -139,8 +139,12 @@ impl Server {
     }
 
     /// The same, by way of the control socket: the volume is added with `words`, and serves when this returns.
-    pub(crate) fn launch(image: Image, proc: simos::Proc, words: &str, lease_s: u32) -> Result<Self, String> {
-        let mut server = Self::start(image, proc, &["--control", SOCKET, "--recovery"], lease_s);
+    pub(crate) fn launch(image: Image, proc: simos::Proc, words: &str, lease_s: u32, lends: bool) -> Result<Self, String> {
+        let mut args = vec!["--control", SOCKET, "--recovery"];
+        if lends {
+            args.push("--owners");
+        }
+        let mut server = Self::start(image, proc, &args, lease_s);
         let control = Control::connect()?;
         control.tell(&format!("ADD {NAME} volume 127.0.0.1{words} direct"))?;
         control.hear("READY ")?;
