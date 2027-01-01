@@ -2197,8 +2197,10 @@ the holder has recorded the lend under every grant over a name of the node
 not lent, others may have moved a file this mount has open out of it, and a
 program goes on using the open without looking the name up. So before a node
 is answered for under a grant it was not taken under, every folder from the
-lent one down to it is listed again (`Mount::vouch`); a node the listings no
-longer name goes to the server. Claimed by the old name, its change would be
+lent one down to it is listed again (`Mount::vouch`); a node the listings do
+not name goes to the server. That also goes for one whose folder is only in its
+record: a worker killed takes its names with it and leaves the records, so a
+successor's listing has no name to drop. Claimed by the old name, its change would be
 refused (`Reach::Refuse`) and end the log, and every open under the folder
 would answer EIO.
 
