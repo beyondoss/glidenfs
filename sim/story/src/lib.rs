@@ -17,18 +17,26 @@ use std::fmt::Debug;
 pub trait Story {
     type What: Copy + Debug + PartialEq + Sync + Send + serde::Serialize + serde::de::DeserializeOwned;
     type Event: Debug + PartialEq + serde::de::DeserializeOwned;
+    type Situation: Copy + Ord + std::fmt::Display + Send;
+    /// Whether a long sweep fails when a situation was never reached.
+    const FAILS_UNREACHED: bool;
+
     /// Every situation a sweep should reach.
-    const SITUATIONS: &'static [&'static str];
+    fn situations() -> Vec<Self::Situation>;
+    /// Why one may stay unreached, and which test has it then.
+    fn excused(_situation: Self::Situation) -> Option<&'static str> {
+        None
+    }
 
     fn plan(seed: u64) -> Plan<Self::What>;
     fn judge(history: &[Self::Event]) -> Result<(), Violation>;
-    fn reach(history: &[Self::Event]) -> BTreeSet<&'static str>;
+    fn reach(history: &[Self::Event]) -> BTreeSet<Self::Situation>;
     /// What was asked and answered, without when and in what order between askers, so that two plays can be compared.
     fn observed(history: &[Self::Event]) -> String {
         history.iter().map(|e| format!("{e:?}\n")).collect()
     }
     /// The one that a line of the product's own log tells of, where no program can see it.
-    fn heard(_line: &str) -> Option<&'static str> {
+    fn heard(_line: &str) -> Option<Self::Situation> {
         None
     }
     /// The act of a step, if it is one.
@@ -43,7 +51,12 @@ pub struct Wire;
 impl Story for Wire {
     type What = plan::What;
     type Event = history::Event;
-    const SITUATIONS: &'static [&'static str] = &reach::SITUATIONS;
+    type Situation = &'static str;
+    const FAILS_UNREACHED: bool = false;
+
+    fn situations() -> Vec<&'static str> {
+        reach::SITUATIONS.to_vec()
+    }
 
     fn plan(seed: u64) -> Plan {
         generate::plan(seed)

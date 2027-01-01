@@ -1,13 +1,14 @@
 //! Carry out a plan of programs on mounts: the server, two machines with the real client and a link each, and what fails.
 
+use crate::aim;
 use crate::history::History;
-use crate::kernel::{DIED, Handle, Kernel, NEVER, ROOT};
+use crate::kernel::{self, DIED, Handle, Kernel, NEVER, ROOT};
 use crate::server;
 use crate::story::{PORT, machine, start};
 use sim_link::Link;
-use sim_story::mount::{Act, BLOCKS, Event, FDS, FOLDERS, MACHINES, NAMES, Op, Outcome, PROGRAMS, What, Wake};
+use sim_story::mount::{Act, BLOCKS, Event, FDS, FOLDERS, Fault, MACHINES, NAMES, Op, Outcome, PROGRAMS, State, Wake, What};
 use sim_story::plan::{LinkState, Plan};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ const LINKS: u16 = 3000;
 const MOST: u64 = 200;
 
 /// `sim_client_watch` of `client-node`.
-type Watch = unsafe extern "C" fn(glidenfs_client::probe::Lending);
+type Watch = unsafe extern "C" fn(glidenfs_client::probe::Lending, glidenfs_client::probe::Watch);
 
 struct Image(LayOut, Run, Watch);
 
@@ -97,6 +98,7 @@ impl Machine {
 
     fn boot_again(&mut self, image: Image) -> Result<(), String> {
         crate::replay::woke(usize::from(self.number));
+        crate::replay::booted(usize::from(self.number));
         self.boots += 1;
         (self.kernel, self.device, self.memory) = Self::boot(self.number, self.boots, &image)?;
         self.serve(image);
@@ -114,8 +116,9 @@ impl Machine {
         self.starts += 1;
         self.runs = true;
         let (run, device, memory, number) = (image.1, self.device.as_raw_fd(), self.memory, self.number);
-        // SAFETY: the watcher's types are of one build.
-        unsafe { (image.2)(crate::replay::MACHINES[usize::from(number)]) };
+        let (lending, point) = crate::replay::MACHINES[usize::from(number)];
+        // SAFETY: the watchers' types are of one build.
+        unsafe { (image.2)(lending, point) };
         simos::spawn_in(self.proc(), move || {
             // SAFETY: the mount outlives the story.
             let ended = unsafe { run(device, memory, LINKS + u16::from(number), number) };
@@ -194,7 +197,9 @@ impl Program {
     ) -> Result<(u64, Result<T, i32>), End> {
         let (program, id) = (self.number, self.history.id());
         self.history.tell(Event::Asked { program, id, at_us: self.history.now(), op: op(id) });
+        kernel::sent();
         let answer = ask(&self.kernel, id);
+        let by = crate::replay::by(usize::from(program % MACHINES), &kernel::sent());
         let at_us = self.history.now();
         let outcome = match &answer {
             Ok(a) => told(a),
@@ -205,7 +210,7 @@ impl Program {
             Err(DIED) => return Err(End::Died),
             Err(e) => Outcome::Errno(*e),
         };
-        self.history.tell(Event::Answered { program, id, at_us, outcome });
+        self.history.tell(Event::Answered { program, id, at_us, outcome, by });
         Ok((id, answer))
     }
 
@@ -453,155 +458,140 @@ fn bytes(from: u8, to: u8) -> (u64, u64) {
 }
 
 enum Turn {
-    KillClient(usize),
+    Begin(usize, Fault),
+    /// Wait for the state; the number is the step's.
+    Arm(usize, usize, State, Fault),
+    Disarm(usize),
     StartClient(usize),
-    GoDown(usize),
     Boot(usize),
-    KillServer,
     StartServer,
-    KillAtRelease(u32),
-    StopServer(u32),
-    Sleep(usize, u32, Wake),
-    Snapshot(usize, bool),
-    Break(usize, LinkState),
     Heal(usize),
 }
 
-fn turns(plan: &Plan<What>) -> Vec<(u32, Turn)> {
-    let mut turns = Vec::new();
-    for s in &plan.steps {
-        let at = s.at_ms;
-        match s.what {
-            What::KillClient { machine, down_ms } => {
-                turns.extend([(at, Turn::KillClient(machine.into())), (at + down_ms, Turn::StartClient(machine.into()))])
-            }
-            What::Reboot { machine, down_ms } => turns.extend([(at, Turn::GoDown(machine.into())), (at + down_ms, Turn::Boot(machine.into()))]),
-            What::KillServer { down_ms } => turns.extend([(at, Turn::KillServer), (at + down_ms, Turn::StartServer)]),
-            What::KillServerAtRelease { down_ms } => turns.push((at, Turn::KillAtRelease(down_ms))),
-            What::StopServer { down_ms } => turns.push((at, Turn::StopServer(down_ms))),
-            What::Sleep { machine, ms, wake } => turns.push((at, Turn::Sleep(machine.into(), ms, wake))),
-            What::Snapshot { machine, told } => turns.push((at, Turn::Snapshot(machine.into(), told))),
-            What::Link { machine, state, ms } => turns.extend([(at, Turn::Break(machine.into(), state)), (at + ms, Turn::Heal(machine.into()))]),
-            What::Act { .. } => {}
-        }
-    }
-    turns.sort_by_key(|t| t.0);
-    turns
+/// The turns to come, by time and then by when each was added.
+#[derive(Default)]
+struct Turns {
+    queue: BTreeMap<(Instant, u64), Turn>,
+    added: u64,
 }
 
-fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> Result<(), String> {
-    let root = PathBuf::from("volume");
-    server::fresh_volume(&root).map_err(|e| format!("the volume: {e}"))?;
-    machine(&root)?;
-    // No program's write waits in a cache here: this kernel has none.
-    simos::machine_file("/proc/sys/vm/stat_refresh", String::new());
-    simos::machine_file("/proc/meminfo", "WritebackTmp:          0 kB\n".to_string());
-    let (mut servers, mut clients) = (servers.into_iter(), clients.into_iter());
-    // One story in four on a server that does not lend, as it is without `--owners`.
-    let lends = plan.seed % 4 != 0;
-    let mut server_starts = 0;
-    // A launcher drives the server where the plan stops one; elsewhere a kill can also land while it starts.
-    let launched = plan.steps.iter().any(|s| matches!(s.what, What::StopServer { .. }));
-    let begin = |image, n: u32, words: &str| match launched {
-        true => server::Server::launch(image, simos::Proc(1000 + n), words, plan.lease_s, lends),
-        false => Ok(start(image, n, plan.lease_s, lends)),
-    };
-    let mut server = Some(begin(servers.next().ok_or("no image")?, 0, "")?);
-    server::wait_until_serving(PORT)?;
-    let links: Vec<Link> = (0..MACHINES).map(|_| Link::default()).collect();
-    let mut machines = Vec::new();
-    for (n, link) in (0..MACHINES).zip(&links) {
-        link.serve(LINKS + u16::from(n), PORT).map_err(|e| format!("a link: {e}"))?;
-        let image = clients.next().ok_or("no image")?;
-        let mut machine = Machine::new(n, &image)?;
-        machine.serve(image);
-        machines.push(machine);
-    }
-    for n in 0..FOLDERS {
-        machines[0].kernel.mkdir(ROOT, &format!("d{n}")).map_err(|e| format!("a folder: {e}"))?;
+impl Turns {
+    fn add(&mut self, at: Instant, turn: Turn) {
+        self.added += 1;
+        self.queue.insert((at, self.added), turn);
     }
 
-    let history = History::new();
-    let begun = Instant::now();
-    let at = |ms: u32| begun + Duration::from_millis(u64::from(ms));
-    let programs: Vec<_> = (0..PROGRAMS)
-        .map(|n| {
-            let acts: Vec<_> = plan
-                .steps
-                .iter()
-                .filter_map(|s| match s.what {
-                    What::Act { program, act } if program == n => Some((at(s.at_ms), act)),
-                    _ => None,
-                })
-                .collect();
-            let program = Program::new(n, &machines[usize::from(n % MACHINES)], &history);
-            std::thread::spawn(move || program.perform(acts))
-        })
-        .collect();
-    let mut sleeps = Vec::new();
-    for (ms, turn) in turns(plan) {
-        std::thread::sleep(at(ms).saturating_duration_since(Instant::now()));
-        let at_us = history.now();
+    fn after(&mut self, ms: u32, turn: Turn) {
+        self.add(Instant::now() + Duration::from_millis(ms.into()), turn);
+    }
+}
+
+/// What a turn acts on.
+struct World<'a> {
+    history: History,
+    machines: Vec<Machine>,
+    links: Vec<Link>,
+    server: Option<server::Server>,
+    server_starts: u32,
+    /// Starts the server with what a stop saved.
+    start_server: Box<dyn Fn(server::Image, u32, &str) -> Result<server::Server, String> + 'a>,
+    servers: std::vec::IntoIter<server::Image>,
+    clients: std::vec::IntoIter<Image>,
+    sleeps: Vec<std::thread::JoinHandle<()>>,
+    turns: Turns,
+}
+
+impl World<'_> {
+    fn client(&mut self) -> Result<Image, String> {
+        self.clients.next().ok_or_else(|| "no image left".into())
+    }
+
+    fn start(&mut self, words: &str) -> Result<(), String> {
+        let image = self.servers.next().ok_or("no image left")?;
+        self.server = Some((self.start_server)(image, self.server_starts, words)?);
+        Ok(())
+    }
+
+    fn run(&mut self, turn: Turn) -> Result<(), String> {
+        let at_us = self.history.now();
         match turn {
-            Turn::KillClient(n) => {
-                let machine = &mut machines[n];
+            Turn::Begin(n, fault) => self.begin(n, fault, None)?,
+            Turn::Arm(id, n, state, fault) => aim::arm(id, n as u8, state, fault),
+            Turn::Disarm(id) => aim::disarm(id),
+            Turn::StartClient(n) => {
+                if !self.machines[n].runs && !self.machines[n].kernel.is_down() {
+                    self.history.tell(Event::ClientStarted { machine: n as u8, at_us });
+                    let image = self.client()?;
+                    self.machines[n].serve(image);
+                }
+            }
+            Turn::Boot(n) => {
+                if self.machines[n].kernel.is_down() {
+                    self.history.tell(Event::Booted { machine: n as u8, at_us });
+                    let image = self.client()?;
+                    self.machines[n].boot_again(image)?;
+                }
+            }
+            Turn::StartServer => {
+                if self.server.is_none() {
+                    self.server_starts += 1;
+                    self.history.tell(Event::ServerStarted { at_us });
+                    self.start("")?;
+                }
+            }
+            Turn::Heal(n) => {
+                self.history.tell(Event::Link { machine: n as u8, state: LinkState::Healthy, at_us });
+                self.links[n].heal();
+            }
+        }
+        Ok(())
+    }
+
+    /// `fault` begins, if there is something for it to do. `hit`: the state it was aimed at, and who waits for it to have begun.
+    fn begin(&mut self, n: usize, fault: Fault, hit: Option<aim::Hit>) -> Result<(), String> {
+        let facts = std::array::from_fn(|m| {
+            let mut facts = crate::replay::facts(m);
+            facts.calls_out = self.machines[m].kernel.unanswered() as u32;
+            facts
+        });
+        let at_us = self.history.now();
+        let said = Event::Fault { machine: n as u8, fault, state: hit.as_ref().map(|h| h.state), facts, at_us };
+        let history = self.history.clone();
+        match fault {
+            Fault::KillClient { down_ms } => {
+                let machine = &mut self.machines[n];
                 if std::mem::take(&mut machine.runs) {
+                    history.tell(said);
                     history.tell(Event::ClientKilled { machine: n as u8, waiting: machine.kernel.unanswered() as u32, at_us });
                     simos::kill(machine.proc());
+                    self.turns.after(down_ms, Turn::StartClient(n));
                 }
             }
-            Turn::StartClient(n) => {
-                if !machines[n].runs && !machines[n].kernel.is_down() {
-                    history.tell(Event::ClientStarted { machine: n as u8, at_us });
-                    machines[n].serve(clients.next().ok_or("no image left")?);
-                }
-            }
-            Turn::GoDown(n) => {
-                let machine = &mut machines[n];
+            Fault::Reboot { down_ms } => {
+                let machine = &mut self.machines[n];
                 if !machine.kernel.is_down() {
+                    history.tell(said);
                     if std::mem::take(&mut machine.runs) {
                         simos::kill(machine.proc());
                     }
                     history.tell(Event::WentDown { machine: n as u8, at_us });
                     machine.kernel.go_down();
+                    self.turns.after(down_ms, Turn::Boot(n));
                 }
             }
-            Turn::Boot(n) => {
-                if machines[n].kernel.is_down() {
-                    history.tell(Event::Booted { machine: n as u8, at_us });
-                    machines[n].boot_again(clients.next().ok_or("no image left")?)?;
-                }
-            }
-            Turn::KillServer => {
-                if server.take().is_some() {
+            Fault::KillServer { down_ms } => {
+                if self.server.take().is_some() {
+                    history.tell(said);
                     history.tell(Event::ServerKilled { at_us });
-                    simos::kill(simos::Proc(1000 + server_starts));
+                    simos::kill(simos::Proc(1000 + self.server_starts));
+                    self.turns.after(down_ms, Turn::StartServer);
                 }
             }
-            Turn::StartServer => {
-                if server.is_none() {
-                    server_starts += 1;
-                    history.tell(Event::ServerStarted { at_us });
-                    server = Some(begin(servers.next().ok_or("no image left")?, server_starts, "")?);
-                }
-            }
-            Turn::KillAtRelease(down_ms) => {
-                let before = crate::replay::releases();
-                let until = Instant::now() + Duration::from_secs(20);
-                while crate::replay::releases() == before && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                if server.take().is_some() {
-                    history.tell(Event::ServerKilled { at_us: history.now() });
-                    simos::kill(simos::Proc(1000 + server_starts));
-                    std::thread::sleep(Duration::from_millis(down_ms.into()));
-                    server_starts += 1;
-                    history.tell(Event::ServerStarted { at_us: history.now() });
-                    server = Some(begin(servers.next().ok_or("no image left")?, server_starts, "")?);
-                }
-            }
-            Turn::StopServer(down_ms) => {
-                if let Some(stopping) = server.take() {
+            Fault::StopServer { down_ms } => {
+                if let Some(stopping) = self.server.take() {
+                    history.tell(said);
+                    // A stop waits for the server's threads, one of which may wait for this.
+                    drop(hit);
                     let saved = stopping.stop()?;
                     // One that saved everything is no death to who reads the history.
                     match saved {
@@ -609,18 +599,18 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                         None => history.tell(Event::ServerKilled { at_us: history.now() }),
                     }
                     std::thread::sleep(Duration::from_millis(down_ms.into()));
-                    server_starts += 1;
+                    self.server_starts += 1;
                     match saved {
                         Some(_) => history.tell(Event::ServerResumed { at_us: history.now() }),
                         None => history.tell(Event::ServerStarted { at_us: history.now() }),
                     }
-                    let words = saved.unwrap_or_default();
-                    server = Some(begin(servers.next().ok_or("no image left")?, server_starts, &words)?);
+                    self.start(&saved.unwrap_or_default())?;
                 }
             }
-            Turn::Sleep(n, ms, wake) => {
-                let (memory, history) = (machines[n].memory, history.clone());
-                sleeps.push(std::thread::spawn(move || {
+            Fault::Sleep { ms, wake } => {
+                history.tell(said);
+                let memory = self.machines[n].memory;
+                self.sleeps.push(std::thread::spawn(move || {
                     // SAFETY: the mount's memory outlives the story.
                     let memory = unsafe { std::os::fd::BorrowedFd::borrow_raw(memory) };
                     let Ok(platform) = glidenfs_client::mount::platform(memory) else { return };
@@ -642,9 +632,10 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                     }
                 }));
             }
-            Turn::Snapshot(n, told) => {
-                let (memory, history) = (machines[n].memory, history.clone());
-                sleeps.push(std::thread::spawn(move || {
+            Fault::Snapshot { told } => {
+                history.tell(said);
+                let memory = self.machines[n].memory;
+                self.sleeps.push(std::thread::spawn(move || {
                     // SAFETY: the mount's memory outlives the story.
                     let memory = unsafe { std::os::fd::BorrowedFd::borrow_raw(memory) };
                     let Ok(platform) = glidenfs_client::mount::platform(memory) else { return };
@@ -655,21 +646,116 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                     }
                 }));
             }
-            Turn::Break(n, state) => {
+            Fault::Link { state, ms } => {
+                history.tell(said);
                 history.tell(Event::Link { machine: n as u8, state, at_us });
                 match state {
-                    LinkState::Healthy => links[n].heal(),
-                    LinkState::Cut => links[n].cut(),
-                    LinkState::Silent => links[n].silence(),
-                    LinkState::LoseReplies => links[n].lose_replies(),
+                    LinkState::Healthy => self.links[n].heal(),
+                    LinkState::Cut => self.links[n].cut(),
+                    LinkState::Silent => self.links[n].silence(),
+                    LinkState::LoseReplies => self.links[n].lose_replies(),
                 }
-            }
-            Turn::Heal(n) => {
-                history.tell(Event::Link { machine: n as u8, state: LinkState::Healthy, at_us });
-                links[n].heal();
+                self.turns.after(ms, Turn::Heal(n));
             }
         }
+        Ok(())
     }
+
+    /// Every turn in its time, and every aimed fault when its state is met.
+    fn turn(&mut self) -> Result<(), String> {
+        while let Some((&(at, _), _)) = self.turns.queue.first_key_value() {
+            if let Some(hit) = aim::wait(at) {
+                self.begin(hit.machine.into(), hit.fault, Some(hit))?;
+            } else if let Some((_, turn)) = self.turns.queue.pop_first() {
+                self.run(turn)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The faults a plan may begin.
+fn faults(plan: &Plan<What>) -> impl Iterator<Item = Fault> + '_ {
+    plan.steps.iter().filter_map(|s| match s.what {
+        What::Fault { fault, .. } | What::When { fault, .. } => Some(fault),
+        What::Act { .. } => None,
+    })
+}
+
+fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> Result<(), String> {
+    let root = PathBuf::from("volume");
+    server::fresh_volume(&root).map_err(|e| format!("the volume: {e}"))?;
+    machine(&root)?;
+    // No program's write waits in a cache here: this kernel has none.
+    simos::machine_file("/proc/sys/vm/stat_refresh", String::new());
+    simos::machine_file("/proc/meminfo", "WritebackTmp:          0 kB\n".to_string());
+    let (mut servers, mut clients) = (servers.into_iter(), clients.into_iter());
+    // One story in four on a server that does not lend, as it is without `--owners`.
+    let lends = plan.seed % 4 != 0;
+    // A launcher drives the server where the plan stops one; elsewhere a kill can also land while it starts.
+    let launched = faults(plan).any(|f| matches!(f, Fault::StopServer { .. }));
+    let begin = move |image, n: u32, words: &str| match launched {
+        true => server::Server::launch(image, simos::Proc(1000 + n), words, plan.lease_s, lends),
+        false => Ok(start(image, n, plan.lease_s, lends)),
+    };
+    let server = Some(begin(servers.next().ok_or("no image")?, 0, "")?);
+    server::wait_until_serving(PORT)?;
+    let links: Vec<Link> = (0..MACHINES).map(|_| Link::default()).collect();
+    let mut machines = Vec::new();
+    for (n, link) in (0..MACHINES).zip(&links) {
+        link.serve(LINKS + u16::from(n), PORT).map_err(|e| format!("a link: {e}"))?;
+        let image = clients.next().ok_or("no image")?;
+        let mut machine = Machine::new(n, &image)?;
+        machine.serve(image);
+        machines.push(machine);
+    }
+    for n in 0..FOLDERS {
+        machines[0].kernel.mkdir(ROOT, &format!("d{n}")).map_err(|e| format!("a folder: {e}"))?;
+    }
+
+    let history = History::new();
+    crate::replay::begin(&history);
+    let begun = Instant::now();
+    let at = |ms: u32| begun + Duration::from_millis(u64::from(ms));
+    let programs: Vec<_> = (0..PROGRAMS)
+        .map(|n| {
+            let acts: Vec<_> = plan
+                .steps
+                .iter()
+                .filter_map(|s| match s.what {
+                    What::Act { program, act } if program == n => Some((at(s.at_ms), act)),
+                    _ => None,
+                })
+                .collect();
+            let program = Program::new(n, &machines[usize::from(n % MACHINES)], &history);
+            std::thread::spawn(move || program.perform(acts))
+        })
+        .collect();
+    let mut turns = Turns::default();
+    for (id, s) in plan.steps.iter().enumerate() {
+        match s.what {
+            What::Fault { machine, fault } => turns.add(at(s.at_ms), Turn::Begin(machine.into(), fault)),
+            What::When { machine, state, fault, within_ms } => {
+                turns.add(at(s.at_ms), Turn::Arm(id, machine.into(), state, fault));
+                turns.add(at(s.at_ms + within_ms), Turn::Disarm(id));
+            }
+            What::Act { .. } => {}
+        }
+    }
+    let mut world = World {
+        history: history.clone(),
+        machines,
+        links,
+        server,
+        server_starts: 0,
+        start_server: Box::new(begin),
+        servers,
+        clients,
+        sleeps: Vec::new(),
+        turns,
+    };
+    world.turn()?;
+    let World { machines, links, server: _server, sleeps, .. } = world;
     links.iter().for_each(Link::heal);
     // A machine still asleep is woken before anyone looks.
     for sleep in sleeps {
@@ -690,10 +776,10 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
 }
 
 pub(crate) fn play(server: &Path, client: &Path, plan: Plan<What>) -> ! {
-    let deaths = |dies: fn(&What) -> bool| plan.steps.iter().filter(|s| dies(&s.what)).count();
-    let starts = deaths(|w| matches!(w, What::KillServer { .. } | What::KillServerAtRelease { .. } | What::StopServer { .. }));
+    let deaths = |dies: fn(Fault) -> bool| faults(&plan).filter(|f| dies(*f)).count();
+    let starts = deaths(|f| matches!(f, Fault::KillServer { .. } | Fault::StopServer { .. }));
     let servers = server::load(server, 1 + starts).expect("the server");
-    let clients = usize::from(MACHINES) + deaths(|w| matches!(w, What::KillClient { .. } | What::Reboot { .. }));
+    let clients = usize::from(MACHINES) + deaths(|f| matches!(f, Fault::KillClient { .. } | Fault::Reboot { .. }));
     let clients: Vec<_> = (0..clients).map(|n| load(client, n).expect("the client")).collect();
     let seed = plan.seed;
     let config = crate::schedule(seed);

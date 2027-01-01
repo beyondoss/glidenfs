@@ -38,6 +38,16 @@ pub(crate) const NEVER: i32 = i32::MIN;
 /// The machine went down, and who asked with it: no error number either.
 pub(crate) const DIED: i32 = i32::MIN + 1;
 
+thread_local! {
+    /// The `unique` of each request this thread has sent since [`sent`].
+    static SENT: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The requests this thread has sent since the last time.
+pub(crate) fn sent() -> Vec<u64> {
+    SENT.take()
+}
+
 /// The bytes of an answer, or its error number.
 pub(crate) type Answer = Result<Vec<u8>, i32>;
 
@@ -123,6 +133,7 @@ impl Kernel {
     /// Send a request. Its answer comes whenever it does.
     pub(crate) fn send(&self, opcode: u32, node: u64, body: &[&[u8]]) -> Receiver<Answer> {
         let unique = self.next.fetch_add(2, Ordering::Relaxed);
+        SENT.with_borrow_mut(|s| s.push(unique));
         let (tell, told) = channel();
         match self.waiting.lock().expect("no panic").as_mut() {
             Some(waiting) => drop(waiting.insert(unique, tell)),

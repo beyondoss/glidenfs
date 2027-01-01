@@ -1,0 +1,12 @@
+diff --git a/crates/client/src/mount/replay.rs b/crates/client/src/mount/replay.rs
+--- a/crates/client/src/mount/replay.rs
++++ b/crates/client/src/mount/replay.rs
+@@ -13,7 +13,7 @@ use rustix::io::Errno;
+ impl Mount {
+     /// The answer `asked` was not told, if an earlier worker logged its change.
+     pub(super) fn replayed(&self, asked: &Asked<'_, '_>, call: &Call<'_>) -> Option<Handled> {
+-        if !asked.request.recovered() {
++        if true {
+             return None;
+         }
+         let (stamp, lost) = {

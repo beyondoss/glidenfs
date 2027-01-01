@@ -58,14 +58,15 @@ pub unsafe extern "C" fn sim_client_run(fuse: i32, memory: i32, port: u16, machi
     }
 }
 
-/// Have `watch` hear what this copy's holder and owner link do.
+/// Have `watch` hear what this copy's holder and owner link do, and `point` each point of a change's way.
 ///
 /// # Safety
-/// `watch` is of the same build as this library.
+/// Both are of the same build as this library.
 #[unsafe(no_mangle)]
 #[allow(improper_ctypes_definitions, reason = "both ends are one build")]
-pub unsafe extern "C" fn sim_client_watch(watch: glidenfs_client::probe::Lending) {
+pub unsafe extern "C" fn sim_client_watch(watch: glidenfs_client::probe::Lending, point: glidenfs_client::probe::Watch) {
     glidenfs_client::probe::lending(watch);
+    glidenfs_client::probe::watch(point);
 }
 
 /// Write what this copy ran to `path`, in a build that counts it (`sim/exam/client.sh`). The world ends with `_exit`, which would lose it.

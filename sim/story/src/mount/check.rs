@@ -3,7 +3,7 @@
 //!   the answers but those a server or client that dies excuses, below (linearizability, Herlihy and Wing 1990; the search is Wing and Gong's, remembering where it has been as Lowe's does).
 
 use super::disk::{Disk, libc_errno::ESTALE};
-use super::{Event, MACHINES, NAMES, Op, Outcome, PROGRAMS};
+use super::{By, Event, MACHINES, NAMES, Op, Outcome, PROGRAMS};
 use crate::check::{Violation, broke};
 use std::collections::HashSet;
 
@@ -34,6 +34,8 @@ struct Call {
     in_copy: bool,
     /// The client on its machine was killed while it was out.
     in_client_kill: bool,
+    /// Asked while its machine had not been answered by a server started since the last one ended: the client could not know that it had.
+    untold: bool,
     /// So often that the client takes it for what kills it, and makes it no more.
     given_up: bool,
     /// The names a call out at the same time may make or remove: whether a listing has them is not said (POSIX, `readdir`), and one of a
@@ -47,9 +49,10 @@ impl Call {
     /// [`Op::Copied`], at `at`.
     fn lost_locks(program: u8, machine: u8, at: usize) -> Self {
         let (outcome, op) = (Some(Outcome::Ok), Op::Copied);
-        let quiet = (false, false, false, false, false, 0);
-        let (after_kill, in_kill, in_copy, in_client_kill, given_up, unsure) = quiet;
-        Self { program, id: 0, op, outcome, machine, asked: at, answered: usize::MAX, after_kill, in_kill, in_copy, in_client_kill, given_up, unsure }
+        let quiet = (false, false, false, false, false, false, 0);
+        let (after_kill, in_kill, in_copy, in_client_kill, untold, given_up, unsure) = quiet;
+        let answered = usize::MAX;
+        Self { program, id: 0, op, outcome, machine, asked: at, answered, after_kill, in_kill, in_copy, in_client_kill, untold, given_up, unsure }
     }
 
     /// The orders of this call that explain its answer: the disk after each.
@@ -73,7 +76,9 @@ impl Call {
         if failed && self.in_copy && !repeats {
             return either();
         }
-        if failed && (self.in_kill && (!repeats || append) || self.in_client_kill && append || self.given_up) {
+        // And a call out as its client died, sent on a session of a server that had ended: the successor cannot know whether it ran.
+        let stranded = self.in_client_kill && (append || !repeats && self.untold);
+        if failed && (self.in_kill && (!repeats || append) || stranded || self.given_up) {
             return either();
         }
         // A file that had no name does not survive the server, but through a clean stop. Closing it lets go of nothing.
@@ -107,7 +112,7 @@ fn kind(op: Op) -> String {
 
 pub fn judge(history: &[Event]) -> Result<(), Violation> {
     let mut calls: [Vec<Call>; CALLERS] = Default::default();
-    let mut waiting: [Option<(u64, Op, usize, bool)>; CALLERS] = [None; CALLERS];
+    let mut waiting: [Option<(u64, Op, usize, bool, bool)>; CALLERS] = [None; CALLERS];
     let mut kills = Vec::new();
     let mut stops = Vec::new();
     let mut copies = Vec::new();
@@ -119,11 +124,16 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
     let mut ending: [Vec<(u8, usize)>; MACHINES as usize] = Default::default();
     // Until when a call may be asked of the server that is gone.
     let mut gone = 0;
+    // When the last server ended, and which machines have not been answered by one since.
+    let mut ended = 0;
+    let mut untold = [false; MACHINES as usize];
     for (at, event) in history.iter().enumerate() {
         match *event {
-            Event::Asked { program, id, op, at_us } => waiting[usize::from(program)] = Some((id, op, at, at_us < gone)),
-            Event::Answered { program, id, outcome, .. } => {
-                let Some((asked_id, op, asked, down)) = waiting[usize::from(program)].take() else { continue };
+            Event::Asked { program, id, op, at_us } => {
+                waiting[usize::from(program)] = Some((id, op, at, at_us < gone, untold[usize::from(program % MACHINES)]));
+            }
+            Event::Answered { program, id, outcome, by, .. } => {
+                let Some((asked_id, op, asked, down, unheard)) = waiting[usize::from(program)].take() else { continue };
                 assert_eq!(asked_id, id, "a program has one call out");
                 let deaths = client_kills.iter().filter(|(machine, k)| *machine == program % MACHINES && *k > asked).count();
                 for (program, n) in ending[usize::from(program % MACHINES)].drain(..) {
@@ -142,8 +152,13 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                     in_copy: copies.iter().any(|&(machine, k)| machine == program % MACHINES && k > asked),
                     unsure: 0,
                     in_client_kill: deaths > 0,
+                    untold: unheard,
                     given_up: deaths >= GIVEN_UP,
                 });
+                // A change the server was asked for, answered: the client has a session of the server that is there.
+                if by == By::Server && outcome != Outcome::Errno(EIO) && asked > ended {
+                    untold[usize::from(program % MACHINES)] = false;
+                }
                 if std::mem::take(&mut copied[usize::from(program)]) {
                     let machine = program % MACHINES + MACHINES * boots[usize::from(program % MACHINES)];
                     calls[usize::from(program)].push(Call::lost_locks(program, machine, at));
@@ -164,7 +179,7 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                 let n = usize::from(machine);
                 for program in (0..PROGRAMS).filter(|p| p % MACHINES == machine) {
                     let theirs = &mut calls[usize::from(program)];
-                    let was = waiting[usize::from(program)].take().map(|(id, op, asked, _)| (id, op, asked, None));
+                    let was = waiting[usize::from(program)].take().map(|(id, op, asked, ..)| (id, op, asked, None));
                     for (id, op, asked, outcome) in was.into_iter().chain([(0, Op::Gone, at, Some(Outcome::Ok))]) {
                         ending[n].push((program, theirs.len()));
                         theirs.push(Call {
@@ -179,6 +194,7 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                             in_kill: false,
                             in_client_kill: false,
                             in_copy: false,
+                            untold: false,
                             given_up: false,
                             unsure: 0,
                         });
@@ -189,11 +205,13 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
             // A planned stop counts for the calls out over it alone.
             Event::ServerStopped { .. } => {
                 stops.push(at);
+                (ended, untold) = (at, [true; MACHINES as usize]);
                 gone = u64::MAX;
             }
             Event::ServerResumed { at_us } => gone = at_us + TOLD_US,
             Event::ServerKilled { .. } => {
                 kills.push(at);
+                (ended, untold) = (at, [true; MACHINES as usize]);
                 gone = u64::MAX;
             }
             Event::ServerStarted { at_us } => gone = at_us + TOLD_US,

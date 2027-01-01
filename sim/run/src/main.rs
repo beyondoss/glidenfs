@@ -100,7 +100,7 @@ fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::Wh
     match args.first().map(String::as_str) {
         Some("sweep") => {
             let found: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::default();
-            let reached: Mutex<BTreeMap<&str, u64>> = Mutex::default();
+            let reached: Mutex<BTreeMap<S::Situation, u64>> = Mutex::default();
             let marked: Mutex<BTreeMap<String, Vec<u64>>> = Mutex::default();
             let steps: Mutex<Steps> = Mutex::default();
             let replayed: Mutex<BTreeMap<String, u64>> = Mutex::default();
@@ -154,13 +154,29 @@ fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::Wh
             for (act, (drawn, idle)) in steps {
                 println!("    {act}: {idle} of {drawn}");
             }
-            let never: Vec<_> = S::SITUATIONS.iter().filter(|s| !reached.contains_key(*s)).collect();
-            println!("  NEVER REACHED: {never:?}");
+            let never: Vec<_> = S::situations().into_iter().filter(|s| !reached.contains_key(s)).collect();
+            println!("  NEVER REACHED: [{}]", never.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "));
             for (kind, n) in replayed.into_inner().expect("no panic") {
                 println!("  replayed {n:>9}: {kind}");
             }
-            for &s in S::SITUATIONS {
-                println!("  reached in {:>5}: {s}", reached.get(s).copied().unwrap_or(0));
+            for s in S::situations() {
+                println!("  reached in {:>5}: {s}", reached.get(&s).copied().unwrap_or(0));
+            }
+            // A shorter sweep is too small to say what cannot come up.
+            if S::FAILS_UNREACHED && number(2) >= 200 {
+                let mut missed = false;
+                for s in never {
+                    match S::excused(s) {
+                        Some(why) => println!("  excused: {s}: {why}"),
+                        None => {
+                            missed = true;
+                            println!("FAILED: never reached: {s}");
+                        }
+                    }
+                }
+                if missed {
+                    std::process::exit(1);
+                }
             }
         }
         Some("same") => {

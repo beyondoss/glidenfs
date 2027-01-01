@@ -6,6 +6,7 @@
 #[path = "../../../crates/glidenfs/tests/properties/wire.rs"]
 mod wire;
 
+mod aim;
 mod client;
 mod history;
 mod kernel;

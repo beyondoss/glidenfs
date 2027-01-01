@@ -1,6 +1,6 @@
 //! As [`crate::generate`]: swarms of kinds and faults, and moments at which programs meet on one file while something fails.
 
-use super::{Act, BLOCKS, FDS, FOLDERS, MACHINES, NAMES, PROGRAMS, What, Wake};
+use super::{Act, BLOCKS, FDS, FOLDERS, Fault, MACHINES, NAMES, PROGRAMS, Stage, State, Trouble, Wake, What};
 use crate::generate::Rng;
 use crate::plan::{LinkState, Plan, Step};
 
@@ -29,22 +29,73 @@ enum Kind {
 
 const KINDS: [Kind; 10] = [Kind::Folders, Kind::Data, Kind::Appends, Kind::Sizes, Kind::Locks, Kind::Closes, Kind::Renames, Kind::Unlinks, Kind::Links, Kind::Looks];
 
-#[derive(Clone, Copy, PartialEq)]
-enum Fault {
-    Client,
-    Server,
-    Cut,
-    Silent,
-    LoseReplies,
-    Reboot,
-    AtRelease,
-    Planned,
-    Sleep,
-    Copy,
-    Snapshot,
+/// Drawn at a time.
+const TROUBLES: [Trouble; 10] = [
+    Trouble::Planned,
+    Trouble::Sleep,
+    Trouble::Copy,
+    Trouble::Snapshot,
+    Trouble::Reboot,
+    Trouble::Client,
+    Trouble::Server,
+    Trouble::Cut,
+    Trouble::Silent,
+    Trouble::LoseReplies,
+];
+
+/// The states and faults that make sense together, drawn for `What::When`. A copy of a running machine is not among them: see `plan`.
+const PAIRS: [(State, Trouble); 27] = [
+    (State::Asked(Stage::Logged), Trouble::Client),
+    (State::Asked(Stage::Logged), Trouble::Reboot),
+    (State::Asked(Stage::Shown), Trouble::Client),
+    (State::Asked(Stage::Replying), Trouble::Client),
+    (State::Unsent, Trouble::Client),
+    (State::Unsent, Trouble::Reboot),
+    (State::Unsent, Trouble::Server),
+    (State::Unsent, Trouble::Cut),
+    (State::Unsent, Trouble::Sleep),
+    (State::Unsaved, Trouble::Server),
+    (State::Unsaved, Trouble::Planned),
+    (State::Unsaved, Trouble::Reboot),
+    (State::Unnamed, Trouble::Client),
+    (State::Unnamed, Trouble::Server),
+    (State::OwnLock, Trouble::Client),
+    (State::OwnLock, Trouble::Reboot),
+    (State::OwnLock, Trouble::Cut),
+    (State::OwnLock, Trouble::Copy),
+    (State::Lent, Trouble::Client),
+    (State::Lent, Trouble::Sleep),
+    (State::Recalled, Trouble::Client),
+    (State::Recalled, Trouble::Server),
+    (State::Recalled, Trouble::Silent),
+    (State::Ran, Trouble::Server),
+    (State::Ran, Trouble::LoseReplies),
+    (State::Ran, Trouble::Client),
+    (State::Releasing, Trouble::Server),
+];
+
+fn fault(trouble: Trouble, r: &mut Rng) -> Fault {
+    // Less than half a lease: nobody loses anything.
+    let longest = if r.one_in(4) { 40_000 } else { 3_000 };
+    let ms = 50 + r.below(longest);
+    match trouble {
+        Trouble::Client => Fault::KillClient { down_ms: r.pick(&[1, 20, 1_000]) },
+        Trouble::Reboot => Fault::Reboot { down_ms: r.pick(&[20, 1_000]) },
+        Trouble::Server => Fault::KillServer { down_ms: r.pick(&[5, 200, 2_000]) },
+        Trouble::Planned => Fault::StopServer { down_ms: r.pick(&[5, 200, 2_000]) },
+        Trouble::Sleep => Fault::Sleep { ms, wake: Wake::Same },
+        Trouble::Copy => Fault::Sleep { ms, wake: r.pick(&[Wake::Copy, Wake::CopyUntold]) },
+        Trouble::Snapshot => Fault::Snapshot { told: r.one_in(2) },
+        Trouble::Cut => Fault::Link { state: LinkState::Cut, ms },
+        Trouble::Silent => Fault::Link { state: LinkState::Silent, ms },
+        Trouble::LoseReplies => Fault::Link { state: LinkState::LoseReplies, ms },
+    }
 }
 
-const TROUBLES: [Fault; 11] = [Fault::AtRelease, Fault::Planned, Fault::Sleep, Fault::Copy, Fault::Snapshot, Fault::Reboot, Fault::Client, Fault::Server, Fault::Cut, Fault::Silent, Fault::LoseReplies];
+/// A fault of kind `trouble` that waits `within_ms` for `machine` to be in `state`.
+fn aimed(at_ms: u32, machine: u8, (state, trouble): (State, Trouble), within_ms: u32, r: &mut Rng) -> Step<What> {
+    Step { at_ms, what: What::When { machine, state, fault: fault(trouble, r), within_ms } }
+}
 
 /// What a program probably has at a descriptor.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -62,21 +113,21 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
     if kinds.is_empty() {
         kinds.push(Kind::Data);
     }
-    let troubles: Vec<Fault> = match profile.below(4) {
+    let troubles: Vec<Trouble> = match profile.below(4) {
         0 => Vec::new(),
         1 | 2 => vec![profile.pick(&TROUBLES)],
         _ => (0..2).map(|_| profile.pick(&TROUBLES)).collect(),
     };
     // A copy of a running machine loses what it had not sent, which no check here can tell (the product counts it a loss:
     // `holder/grants.rs`, `refused`). So its story has no other trouble, and the copy is taken when all has long been sent.
-    let troubles = if troubles.contains(&Fault::Snapshot) { vec![Fault::Snapshot] } else { troubles };
+    let troubles = if troubles.contains(&Trouble::Snapshot) { vec![Trouble::Snapshot] } else { troubles };
     // Each machine in a folder of its own, which it may be lent; or all in one.
     let apart = profile.one_in(2);
     let programs = 1 + profile.below(u32::from(PROGRAMS)) as u8;
     let mut has = [[Has::default(); FDS as usize]; PROGRAMS as usize];
     let mut steps = Vec::new();
     let mut at_ms = 100;
-    for _ in 0..2 + moments.below(4) {
+    for _ in 0..3 + moments.below(5) {
         // Mostly soon; now and then after a lease, or after what was lent may be lent again.
         at_ms += match moments.below(6) {
             0 if moments.one_in(2) => lease_s * 1_000 + 5_000 + moments.below(60_000),
@@ -144,42 +195,53 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
             }
         }
         let mut after = at_ms;
-        if let Some(&fault) = (!troubles.is_empty() && !faults.one_in(4)).then(|| faults.pick(&[0, 1])).and_then(|n: usize| troubles.get(n)) {
-            let at_ms = at_ms + faults.below(10);
+        if let Some(&trouble) = (!troubles.is_empty() && !faults.one_in(4)).then(|| faults.pick(&[0, 1])).and_then(|n: usize| troubles.get(n)) {
             let machine = faults.below(u32::from(MACHINES)) as u8;
-            // Less than half a lease: nobody loses anything.
-            let longest = if faults.one_in(4) { 40_000 } else { 3_000 };
-            let ms = 50 + faults.below(longest);
-            let what = match fault {
-                Fault::Client => What::KillClient { machine, down_ms: faults.pick(&[1, 20, 1_000]) },
-                Fault::Reboot => What::Reboot { machine, down_ms: faults.pick(&[20, 1_000]) },
-                Fault::Server => What::KillServer { down_ms: faults.pick(&[5, 200, 2_000]) },
-                Fault::AtRelease => What::KillServerAtRelease { down_ms: faults.pick(&[5, 200, 2_000]) },
-                Fault::Planned => What::StopServer { down_ms: faults.pick(&[5, 200, 2_000]) },
-                Fault::Sleep => What::Sleep { machine, ms, wake: Wake::Same },
-                Fault::Copy => What::Sleep { machine, ms, wake: faults.pick(&[Wake::Copy, Wake::CopyUntold]) },
-                Fault::Cut => What::Link { machine, state: LinkState::Cut, ms },
-                Fault::Silent => What::Link { machine, state: LinkState::Silent, ms },
-                Fault::LoseReplies => What::Link { machine, state: LinkState::LoseReplies, ms },
-                Fault::Snapshot => What::Snapshot { machine, told: faults.one_in(2) },
-            };
-            let at_ms = match fault {
-                Fault::Snapshot => {
-                    let quiet = at_ms + 3_000;
-                    // What follows starts after it.
-                    after = quiet;
-                    quiet
-                }
-                _ => at_ms,
-            };
+            let mut at_ms = at_ms + faults.below(10);
+            if trouble == Trouble::Snapshot {
+                at_ms += 3_000;
+                // What follows starts after it.
+                after = at_ms;
+            }
+            let drawn = fault(trouble, &mut faults);
+            let what = What::Fault { machine, fault: drawn };
             steps.push(Step { at_ms, what });
-            if fault == Fault::Reboot {
-                has.iter_mut().skip(machine.into()).step_by(MACHINES.into()).for_each(|h| *h = Default::default());
+            match drawn {
+                Fault::Reboot { .. } => {
+                    has.iter_mut().skip(machine.into()).step_by(MACHINES.into()).for_each(|h| *h = Default::default());
+                }
+                // A fault inside a fault: while the link is broken or the machine sleeps, another waits for its state.
+                Fault::Link { ms, .. } | Fault::Sleep { ms, .. } if faults.one_in(2) => {
+                    let inside: Vec<_> = PAIRS.into_iter().filter(|(_, t)| matches!(t, Trouble::Client | Trouble::Server)).collect();
+                    let pair = faults.pick(&inside);
+                    steps.push(aimed(at_ms, machine, pair, ms, &mut faults));
+                }
+                Fault::KillClient { .. }
+                | Fault::KillServer { .. }
+                | Fault::StopServer { .. }
+                | Fault::Sleep { .. }
+                | Fault::Snapshot { .. }
+                | Fault::Link { .. } => {}
             }
             // And its successor, which has not finished what it took up.
-            if matches!(fault, Fault::Client | Fault::Reboot) && faults.one_in(3) {
+            if matches!(drawn, Fault::KillClient { .. } | Fault::Reboot { .. }) && faults.one_in(3) {
                 steps.push(Step { at_ms: at_ms + 1_001 + faults.below(10), what });
             }
+        }
+        // And, on each machine of a story with trouble, at three moments in four one that waits for its state. Not with a copy of a running
+        // machine: see above.
+        for machine in 0..MACHINES {
+            if troubles.is_empty() || troubles.contains(&Trouble::Snapshot) || faults.one_in(4) {
+                continue;
+            }
+            // Few changes are locks: a story that takes them aims at them more often.
+            let pair = if kinds.contains(&Kind::Locks) && faults.one_in(4) {
+                faults.pick(&PAIRS.into_iter().filter(|(state, _)| *state == State::OwnLock).collect::<Vec<_>>())
+            } else {
+                faults.pick(&PAIRS)
+            };
+            let within = faults.pick(&[5_000, 30_000]);
+            steps.push(aimed(at_ms, machine, pair, within, &mut faults));
         }
         at_ms = after;
     }
