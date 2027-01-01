@@ -58,7 +58,8 @@ fn write_out(device: &Device, node: NodeId) -> io::Result<()> {
     syncer::write_back(device)?;
     syncer::written(|| {
         log(format_args!(
-            "a lock of {} waits: writes are still out",
+            "a lock of {} waits: writes are still out, of this mount or, before Linux 6.16, \
+             of any FUSE mount on this machine",
             node.0
         ));
     })
@@ -116,7 +117,8 @@ impl Pages {
         pool.run(move || {
             let waits = || {
                 log(format_args!(
-                    "lent: recall_waits_total={}: grant {} is not given back: writes are still out",
+                    "lent: recall_waits_total={}: grant {} is not given back: writes are still out, \
+                     of this mount or, before Linux 6.16, of any FUSE mount on this machine",
                     nfs::counted(&client.counts.recall_waits),
                     number.0
                 ));

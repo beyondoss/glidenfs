@@ -2870,7 +2870,21 @@ even in `/sys/fs/fuse/connections/N/waiting`. The kernel keeps the exact wait
 (its sync buckets, asked by `syncfs`) only for virtiofs. A guest kernel that
 sets `fc->sync_fs` for `fuse` would give it: `syncfs` then waits for this
 mount's writes and sends `FUSE_SYNCFS`, after which `WritebackTmp` need not be
-read. To get out of a wait held by a dead mount, abort it
+read.
+
+How long another mount's write holds a wait, when its volume is one this
+process serves and that volume's server is gone: one write is given up with EIO
+after the client's patience (120 s) and up to a `stall` more, and its program
+hears it at `fsync` or `close`. A `mounts` run with 60 s of patience and one
+dirty page saw a healthy unlock go after 72 s. **The whole wait has no bound.**
+Every WRITE gets its own patience (`nfs/io.rs`, `write_rounds`), nothing
+remembers that the server is gone, and the counter is 0 only when no write is
+out: writes behind the first ones wait in turn, and a program that goes on
+writing there holds every unlock on the machine for as long as it does. A
+server that answers every WRITE with "ask again" is waited for without end, as
+by a hard mount.
+
+To get out of a wait held by a dead mount, abort it
 (`/sys/fs/fuse/connections/N/abort`) or `umount -f` it.
 
 | Linux | What is waited for |
