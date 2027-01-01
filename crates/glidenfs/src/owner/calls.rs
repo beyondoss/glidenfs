@@ -275,6 +275,9 @@ impl Ownership {
         };
         let still = export.core.held_by_others(caller.client)?;
         let mut used: Vec<ObjectId> = used;
+        // Each file once: one of two opens may end while the GRANT reads.
+        used.sort_unstable();
+        used.dedup();
         used.retain(|id| still.contains(id));
         // One the GRANT did not read is placed now.
         let place = |id: &ObjectId| match read.iter().find(|(had, _)| had == id) {
