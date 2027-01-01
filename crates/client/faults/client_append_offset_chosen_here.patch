@@ -1,17 +1,26 @@
 An O_APPEND write asks the length first and writes there, over another sandbox's.
 lent: shared
 diff --git a/crates/client/src/mount/files.rs b/crates/client/src/mount/files.rs
-index 90c01f45..25d12cfd 100644
+index f92dc8e5..df1b1e74 100644
 --- a/crates/client/src/mount/files.rs
 +++ b/crates/client/src/mount/files.rs
-@@ -129,7 +129,9 @@ impl Mount {
+@@ -131,6 +131,7 @@ impl Mount {
+         if asked.request.recovered() && asked.request.was_in_flight() {
              return Err(nfs::Error::Indeterminate.into());
+         }
++        let handle = held(&self.owner.state(), asked.node)?;
+         // Counted before it looks: whoever ends the process waits for it.
+         self.appends.fetch_add(1, Ordering::SeqCst);
+         if self.ending.load(Ordering::SeqCst) {
+@@ -138,7 +139,10 @@ impl Mount {
+             return Err(Step::Leave);
          }
          asked.request.set_in_flight(true);
 -        let done = self.client.append(OpenId(file), data);
-+        let handle = held(&self.owner.state(), asked.node)?;
-+        let end = self.client.getattr(asked.caller.cred(), &handle.0)?.size;
-+        let done = self.client.write(OpenId(file), end, data).map(|()| data.len());
++        let done = self
++            .client
++            .getattr(asked.caller.cred(), &handle.0)
++            .and_then(|now| self.client.write(OpenId(file), now.size, data));
          if matches!(done, Err(nfs::Error::Later | nfs::Error::NotRun)) {
              asked.request.set_in_flight(false);
-         }
+             self.appends.fetch_sub(1, Ordering::SeqCst);
