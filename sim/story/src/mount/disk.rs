@@ -87,6 +87,8 @@ impl Disk {
             None => false,
         };
         match (op, outcome) {
+            // No name this disk keeps changes.
+            (Op::Fold { .. }, _) => true,
             (
                 Op::Open { node, .. } | Op::Size { open: None, node } | Op::Link { node, .. },
                 Outcome::Errno(libc_errno::ESTALE | libc_errno::ENOENT),

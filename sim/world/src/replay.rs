@@ -19,6 +19,7 @@ use glidenfs_kernels::ownership::{
     server::{Event, Reply, Server},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// What of a table a restart keeps (the server kernel's caller contract).
@@ -61,6 +62,13 @@ struct Host {
     applying: BTreeMap<u128, (u64, bool)>,
     /// The owners whose change under way makes a file.
     making: BTreeSet<u128>,
+    /// The furthest each owner had run, and had by the last restart.
+    ran: BTreeMap<u128, u64>,
+    ran_before: BTreeMap<u128, u64>,
+    /// The grants whose return was answered, and whether the last of those
+    /// was the last thing saved.
+    returned: BTreeSet<(u128, u64)>,
+    returned_last: bool,
     /// The furthest each owner was asked to be flushed, has had run, and has had saved.
     flushing: BTreeMap<u128, u64>,
     applied: BTreeMap<u128, u64>,
@@ -93,8 +101,17 @@ struct Check {
     host: Host,
     machines: [Machine; 2],
     steps: BTreeMap<String, u64>,
+    /// The situations a sweep counts that only both ends tell.
+    reached: BTreeSet<&'static str>,
     /// The first of each rule broken.
     broken: BTreeMap<&'static str, String>,
+}
+
+/// How many returns of a lent folder the server has answered.
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn releases() -> u64 {
+    RELEASES.load(Ordering::Relaxed)
 }
 
 static CHECK: Mutex<Option<Check>> = Mutex::new(None);
@@ -111,6 +128,9 @@ pub(crate) fn told() {
     let Some(check) = check.as_ref() else { return };
     for (rule, what) in &check.broken {
         eprintln!("replay: {rule}: {what}");
+    }
+    for reached in &check.reached {
+        eprintln!("replay-reach {reached}");
     }
     for (kind, n) in &check.steps {
         eprintln!("replay-steps {kind} {n}");
@@ -139,6 +159,7 @@ impl Check {
             Fact::Step { table, event } => self.step(table, event),
             Fact::Stepped { table, reply } => self.stepped(table, reply),
             Fact::Saved { table } => {
+                self.host.returned_last = false;
                 let now = durable(table);
                 let on_disk = &mut self.host.on_disk;
                 if let Some(at) = on_disk.iter().rposition(|d| *d == now) {
@@ -153,6 +174,12 @@ impl Check {
                 }
             }
             Fact::Loaded { table } => self.loaded(table),
+            Fact::Walking => drop(self.reached.insert("a lent folder indexed in more than one step")),
+            Fact::Released { owner, number } => {
+                RELEASES.fetch_add(1, Ordering::Relaxed);
+                self.host.returned.insert((owner, number));
+                self.host.returned_last = true;
+            }
             Fact::Running { id, node, moves } => {
                 self.count("server running".into());
                 self.host.running.insert(id, (node.clone(), moves));
@@ -177,6 +204,11 @@ impl Check {
             }
             Fact::Ran { owner, seq, makes } => {
                 self.count("server change carried out".into());
+                if self.host.ran_before.get(&owner).is_some_and(|ran| seq <= *ran) {
+                    self.reached.insert("a change run again by a restarted server");
+                }
+                let ran = self.host.ran.entry(owner).or_default();
+                *ran = (*ran).max(seq);
                 if makes {
                     self.host.making.insert(owner);
                 }
@@ -236,7 +268,7 @@ impl Check {
                     running: self.host.running.values().cloned().collect(),
                 };
                 if asked.running.iter().any(|(_, moves)| *moves) {
-                    self.count("server grant lists, while a folder moves".into());
+                    self.reached.insert("a folder moved while a grant was decided");
                 }
                 self.host.asked.insert(owner, asked);
             }
@@ -261,7 +293,7 @@ impl Check {
     fn stepped(&mut self, table: &Server, reply: &Reply) {
         let again = matches!(*reply, Reply::Position { .. } | Reply::Failed { .. });
         if again && self.host.event.as_ref().is_some_and(|(kind, _)| kind == "Change") {
-            self.count("server change not the next".into());
+            self.reached.insert("a change sent again to a server that had run it");
         }
         let host = &mut self.host;
         if let Some((kind, owner)) = host.event.take() {
@@ -314,6 +346,15 @@ impl Check {
         if lost {
             self.broke("restart-keeps-another-table", || format!("had {had:?}, loaded {table:?}"));
         }
+        let returned = &self.host.returned;
+        let back = rules::brought_back(table, |owner, number| returned.contains(&(owner.0, number.0)));
+        if let Some((owner, number)) = back {
+            self.broke("restart-brings-back-a-return", || format!("owner {:x} grant {}", owner.0, number.0));
+        }
+        if std::mem::take(&mut self.host.returned_last) {
+            self.reached.insert("a server restarted with a return the last thing it saved");
+        }
+        self.host.ran_before = self.host.ran.clone();
         if past {
             self.broke("restart-saved-what-never-ran", || format!("{table:?}"));
         }

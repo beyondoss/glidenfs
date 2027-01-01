@@ -112,7 +112,7 @@ impl Indexes {
             grants: HashMap::new(),
             changing: HashMap::new(),
             most: MOST,
-            slice: SLICE,
+            slice: crate::watch::walk_slice(SLICE),
             refused: Counter::new(),
         }
     }
@@ -421,6 +421,9 @@ impl Ownership {
             Walked::Left
         };
         index.hear_during(what, changing);
+        if !todo.is_empty() {
+            crate::watch::tell(&crate::watch::Fact::Walking);
+        }
         index.todo = todo;
         table.indexes.add(number, &found);
         Ok(())

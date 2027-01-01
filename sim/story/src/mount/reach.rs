@@ -3,7 +3,7 @@
 use super::{Event, MACHINES, Op, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SITUATIONS: [&str; 27] = [
+pub const SITUATIONS: [&str; 35] = [
     "client killed with a write unanswered",
     "client killed with a create unanswered",
     "client killed with a rename or link or unlink unanswered",
@@ -31,10 +31,22 @@ pub const SITUATIONS: [&str; 27] = [
     "a lent folder was asked back",
     "a lent folder went back for the machine's own call",
     "a lent folder was gone from the server when it went back",
+    "a folder moved while a grant was decided",
+    "a lent folder indexed in more than one step",
+    "a change sent again to a server that had run it",
+    "a change run again by a restarted server",
+    "a server restarted with a return the last thing it saved",
+    "the server stopped as planned",
+    "a machine slept",
+    "a folder made and moved in a lent folder",
 ];
 
 /// What the client says of lent folders. No program can tell: a folder answers the same lent or not.
 pub fn heard(line: &str) -> Option<&'static str> {
+    // What only the run of both ends can tell (`world/src/replay.rs`).
+    if let Some(reached) = line.strip_prefix("replay-reach ") {
+        return SITUATIONS.iter().copied().find(|s| *s == reached);
+    }
     let said = line.strip_prefix("glidenfs-client: lent: ")?;
     if said.contains("cause=own_outside_call") {
         return Some("a lent folder went back for the machine's own call");
@@ -60,6 +72,8 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
     for event in history {
         match event {
             Event::Looking { .. } => break,
+            Event::ServerStopped { .. } => drop(found.insert("the server stopped as planned")),
+            Event::Slept { .. } => drop(found.insert("a machine slept")),
             Event::Asked { program, op, id, .. } => {
                 for (other, (theirs, _)) in &out {
                     if other % MACHINES != program % MACHINES {

@@ -7,6 +7,7 @@ use glidenfs_kernels::ownership::{
     server::{Event, Reply, Server},
 };
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One thing done.
 #[allow(missing_docs, reason = "the fields are the table's own, by name")]
@@ -45,12 +46,30 @@ pub enum Fact<'a> {
         listed: &'a [u64],
         found: &'a [u64],
     },
+    /// A step of a walk left names for the next.
+    Walking,
+    /// The server answers a RELEASE of the grant: it is given back.
+    Released { owner: u128, number: u64 },
 }
 
 /// What is told of each [`Fact`].
 pub type Watch = fn(&Fact<'_>);
 
 static WATCH: OnceLock<Watch> = OnceLock::new();
+static SLICE: AtomicUsize = AtomicUsize::new(0);
+
+/// Read about `names` names in each step of a walk, so that a walk of a small
+/// folder takes more than one. Zero: as many as ever.
+pub fn set_walk_slice(names: usize) {
+    SLICE.store(names, Ordering::Release);
+}
+
+pub(crate) fn walk_slice(whole: usize) -> usize {
+    match SLICE.load(Ordering::Acquire) {
+        0 => whole,
+        names => names,
+    }
+}
 
 /// Tell `watch` every [`Fact`] from now on. Only the first call counts.
 pub fn watch(watch: Watch) {

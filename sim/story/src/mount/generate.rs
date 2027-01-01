@@ -22,9 +22,11 @@ enum Kind {
     Links,
     /// Lists and stats.
     Looks,
+    /// A folder inside a folder made, moved and removed.
+    Folders,
 }
 
-const KINDS: [Kind; 9] = [Kind::Data, Kind::Appends, Kind::Sizes, Kind::Locks, Kind::Closes, Kind::Renames, Kind::Unlinks, Kind::Links, Kind::Looks];
+const KINDS: [Kind; 10] = [Kind::Folders, Kind::Data, Kind::Appends, Kind::Sizes, Kind::Locks, Kind::Closes, Kind::Renames, Kind::Unlinks, Kind::Links, Kind::Looks];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -34,9 +36,12 @@ enum Fault {
     Silent,
     LoseReplies,
     Reboot,
+    AtRelease,
+    Planned,
+    Sleep,
 }
 
-const TROUBLES: [Fault; 6] = [Fault::Reboot, Fault::Client, Fault::Server, Fault::Cut, Fault::Silent, Fault::LoseReplies];
+const TROUBLES: [Fault; 9] = [Fault::AtRelease, Fault::Planned, Fault::Sleep, Fault::Reboot, Fault::Client, Fault::Server, Fault::Cut, Fault::Silent, Fault::LoseReplies];
 
 /// What a program probably has at a descriptor.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -92,6 +97,7 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
                     (Kind::Renames, _) if r.one_in(2) => Act::Rename { name, to: other },
                     (Kind::Unlinks, _) if r.one_in(2) => Act::Unlink { name },
                     (Kind::Links, _) if r.one_in(2) => Act::Link { name, to: other },
+                    (Kind::Folders, _) if r.one_in(2) => Act::Fold { folder },
                     (Kind::Looks, _) if r.one_in(3) => Act::List { folder },
                     (Kind::Looks, _) if r.one_in(2) => Act::Stat { name },
                     (_, None) => {
@@ -141,6 +147,9 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
                 Fault::Client => What::KillClient { machine, down_ms: faults.pick(&[1, 20, 1_000]) },
                 Fault::Reboot => What::Reboot { machine, down_ms: faults.pick(&[20, 1_000]) },
                 Fault::Server => What::KillServer { down_ms: faults.pick(&[5, 200, 2_000]) },
+                Fault::AtRelease => What::KillServerAtRelease { down_ms: faults.pick(&[5, 200, 2_000]) },
+                Fault::Planned => What::StopServer { down_ms: faults.pick(&[5, 200, 2_000]) },
+                Fault::Sleep => What::Sleep { machine, ms },
                 Fault::Cut => What::Link { machine, state: LinkState::Cut, ms },
                 Fault::Silent => What::Link { machine, state: LinkState::Silent, ms },
                 Fault::LoseReplies => What::Link { machine, state: LinkState::LoseReplies, ms },

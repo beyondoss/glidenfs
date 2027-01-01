@@ -486,9 +486,15 @@ impl Ownership {
         })?;
         self.apply(&export.core, effects)?;
         match reply {
-            Reply::Released { .. } => Ok(wire::Released {
-                changed: wire::List::new(changed).ok_or(SERVERFAULT)?,
-            }),
+            Reply::Released { .. } => {
+                crate::watch::tell(&crate::watch::Fact::Released {
+                    owner: caller.owner.0,
+                    number: number.0,
+                });
+                Ok(wire::Released {
+                    changed: wire::List::new(changed).ok_or(SERVERFAULT)?,
+                })
+            }
             _ => Err(DELAY),
         }
     }
