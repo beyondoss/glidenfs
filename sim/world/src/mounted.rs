@@ -434,7 +434,6 @@ enum Turn {
     KillServer,
     StartServer,
     KillAtRelease(u32),
-    Sleep(usize, u32),
     Break(usize, LinkState),
     Heal(usize),
 }
@@ -450,7 +449,6 @@ fn turns(plan: &Plan<What>) -> Vec<(u32, Turn)> {
             What::Reboot { machine, down_ms } => turns.extend([(at, Turn::GoDown(machine.into())), (at + down_ms, Turn::Boot(machine.into()))]),
             What::KillServer { down_ms } => turns.extend([(at, Turn::KillServer), (at + down_ms, Turn::StartServer)]),
             What::KillServerAtRelease { down_ms } => turns.push((at, Turn::KillAtRelease(down_ms))),
-            What::Sleep { machine, ms } => turns.push((at, Turn::Sleep(machine.into(), ms))),
             What::Link { machine, state, ms } => turns.extend([(at, Turn::Break(machine.into(), state)), (at + ms, Turn::Heal(machine.into()))]),
             What::Act { .. } => {}
         }
@@ -502,7 +500,6 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
             std::thread::spawn(move || program.perform(acts))
         })
         .collect();
-    let mut sleeps = Vec::new();
     for (ms, turn) in turns(plan) {
         std::thread::sleep(at(ms).saturating_duration_since(Instant::now()));
         let at_us = history.now();
@@ -564,20 +561,6 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
                     server = Some(start(servers.next().ok_or("no image left")?, server_starts, plan.lease_s, lends));
                 }
             }
-            Turn::Sleep(n, ms) => {
-                let (memory, history) = (machines[n].memory, history.clone());
-                sleeps.push(std::thread::spawn(move || {
-                    // SAFETY: the mount's memory outlives the story.
-                    let memory = unsafe { std::os::fd::BorrowedFd::borrow_raw(memory) };
-                    let Ok(platform) = glidenfs_client::mount::platform(memory) else { return };
-                    // No client to hear it, or no end to what it gives back: it did not sleep.
-                    if matches!(platform.prepare_sleep(Duration::from_secs(20)), Ok(true)) {
-                        history.tell(Event::Slept { machine: n as u8, at_us: history.now() });
-                    }
-                    std::thread::sleep(Duration::from_millis(ms.into()));
-                    let _woken = platform.woke(false);
-                }));
-            }
             Turn::Break(n, state) => {
                 history.tell(Event::Link { machine: n as u8, state, at_us });
                 match state {
@@ -594,10 +577,6 @@ fn tell(plan: &Plan<What>, servers: Vec<server::Image>, clients: Vec<Image>) -> 
         }
     }
     links.iter().for_each(Link::heal);
-    // A machine still asleep is woken before anyone looks.
-    for sleep in sleeps {
-        sleep.join().map_err(|_| "the platform panicked")?;
-    }
     let mut hung = false;
     for program in programs {
         hung |= program.join().map_err(|_| "a program panicked")?.is_err();
