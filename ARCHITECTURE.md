@@ -360,8 +360,9 @@ nothing failed. An open whose file has no name left at the stop is saved
 revoked (one `stat` of each open's pin, no I/O): nobody else can ever open that
 file, so no record changes. REMOVE and RENAME give none to a file a client has
 open: before its last name goes it gets a hidden one in the private folder of
-kept files, which it loses once nobody has it open, looked at once a second and,
-after a start, once grace is over (`volume/entry.rs`, `keep_open`). So a file
+kept files, which it loses at its last CLOSE, or else when a look once a second
+(after a start, once grace is over) finds nobody has it open (`volume/entry.rs`,
+`keep_open`). A client is told no link for the hidden name. So a file
 deleted through the server and still open outlasts a planned stop; the revoked
 kind is one whose name went behind the server's back, or that could not be
 given one. `State::resume` loads it: a peer no longer admitted
