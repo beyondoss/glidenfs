@@ -131,9 +131,15 @@ const SPEC: u64 = 1 << 16;
 
 /// How `device`'s mount is told of sleeps and copies.
 /// `memory` is the mount's memory file, which its service manager keeps.
-pub fn platform(memory: BorrowedFd<'_>) -> io::Result<Platform> {
+pub fn platform(memory: BorrowedFd<'_>, snapshots: &Snapshots) -> io::Result<Platform> {
     let memory = File::from(memory.try_clone_to_owned()?);
-    Platform::open(&memory, platform_at(Device::kept_base(FUSE)?))
+    let page = Platform::open(&memory, platform_at(Device::kept_base(FUSE)?))?;
+    // A mount whose page cannot be read says so as it starts.
+    let counter = match snapshots {
+        Snapshots::Never => Counter::Still,
+        Snapshots::Told(path) => VmClock::open(path).map_or(Counter::Unreadable, Counter::Page),
+    };
+    Ok(page.counting(counter))
 }
 
 fn counter(snapshots: &Snapshots) -> Counter {
@@ -269,7 +275,7 @@ fn finish(
     end: &Arc<End>,
 ) -> io::Result<Arc<Mount>> {
     let name = Kept::open(medium(device)?, GEOMETRY)?.mount()?;
-    let platform = platform(device.descriptors().1)?;
+    let platform = platform(device.descriptors().1, &settings.snapshots)?;
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
     let notifier = fuse::Notifier::new(device)?;
     let mount = Mount::new(client, owner_state, name, notifier, device, end)?;

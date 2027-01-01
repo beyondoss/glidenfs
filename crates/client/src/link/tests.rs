@@ -1968,6 +1968,74 @@ fn a_copy_restarted_while_lost_says_nothing_as_the_original() -> io::Result<()> 
     Ok(())
 }
 
+/// A VMClock page at `path` whose counter reads `generation`.
+fn vmclock_page(path: &Path, generation: u64) -> io::Result<()> {
+    let mut page = vec![0; crate::platform::PAGE];
+    for (at, bytes) in [
+        (0, 0x4b4c_4356_u32.to_le_bytes().to_vec()),
+        (8, 1_u16.to_le_bytes().to_vec()),
+        (24, (1_u64 << 8).to_le_bytes().to_vec()),
+        (104, generation.to_le_bytes().to_vec()),
+    ] {
+        let to = page.iter_mut().skip(at);
+        to.zip(bytes).for_each(|(to, from)| *to = from);
+    }
+    std::fs::write(path, page)
+}
+
+/// "The one that slept" is said at the first restore, and a copy is taken
+/// before the word is: at the second restore's counter it is no word.
+#[test]
+fn a_word_said_about_an_earlier_restore_is_not_taken() -> io::Result<()> {
+    use crate::platform::{Counter, Platform, VmClock, Word};
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "inherit", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+    a.writes(2, 2)?;
+    let memory = memfd()?;
+    std::os::unix::fs::FileExt::write_all_at(&memory, &memory_of(&a)?, 0)?;
+    let folder = scratch("inherit-copy", 1)?;
+    copy_folder(&a.folder, &folder)?;
+    let mut copy = Sandbox::over(&far, 1, 77, memory, folder, 2, BOOT)?;
+    copy.start();
+    until("the copy's sender has had a turn", || {
+        lock(&copy.link.talk).turns > 0
+    })?;
+
+    let page = copy.folder.join("vmclock");
+    vmclock_page(&page, 1)?;
+    let words = Disk::from(rustix::fs::memfd_create(
+        "words",
+        rustix::fs::MemfdFlags::CLOEXEC,
+    )?);
+    words.set_len(crate::platform::PAGE as u64)?;
+    let platform = Platform::open(&words, 0)?.counting(Counter::Page(VmClock::open(&page)?));
+    let link = Arc::clone(&copy.link);
+    let (_over, end) = {
+        let (over, told) = std::sync::mpsc::channel();
+        (told, crate::pool::End::new(move |why| drop(over.send(why))))
+    };
+    platform.listen(
+        &end,
+        || true,
+        move |word| match word {
+            Word::Woke { copy, about } => link.woke_about(copy, about).is_ok(),
+            Word::Sleep(_) => false,
+        },
+    )?;
+    assert!(platform.woke(false).is_err(), "the copy took the word");
+    assert_eq!(copy.owner.holder(|h| h.generation), 0);
+    assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
+    // Its own word is taken.
+    platform.woke(true)?;
+    let ended = copy.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
+    Ok(())
+}
+
 fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;

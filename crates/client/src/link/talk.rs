@@ -23,7 +23,7 @@ use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
         Clock, Due, Event, Room, Tell, Times, adopt_turn, hello_again, link_sends, log_end,
-        never_named, next_due, renewal, rolled_back, synced_events, welcome,
+        never_named, next_due, renewal, rolled_back, synced_events, welcome, word_stands,
     },
     room::Disk,
 };
@@ -405,7 +405,21 @@ impl Talk {
         self.sleep == Sleep::Heard && self.on.greeting.greeted() && self.nothing_lent()
     }
 
-    pub(super) fn woke(&mut self, owner: &Owner, host: &dyn Host, copy: bool) -> io::Result<()> {
+    pub(super) fn woke(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        copy: bool,
+        about: Option<u64>,
+    ) -> io::Result<()> {
+        // The holder takes the word at this reading of the clock: a restore
+        // after it is one nobody has spoken of.
+        let clock = host.clock();
+        if !word_stands(copy, about, clock.generation) {
+            return Err(io::Error::other(
+                "the platform's word was said about an earlier restore",
+            ));
+        }
         // On disk first: a process that starts after this one must not speak
         // as the original either.
         if copy {
@@ -416,7 +430,7 @@ impl Talk {
         if copy {
             host.copied();
         }
-        self.event(owner, host, Event::Woke { copy })
+        self.event_at(owner, Event::Woke { copy }, clock)
     }
 
     /// A connection was made: nothing is out on it.
@@ -438,11 +452,16 @@ impl Talk {
 
     /// Give the kernel an event and do what it says.
     pub(super) fn event(&mut self, owner: &Owner, host: &dyn Host, event: Event) -> io::Result<()> {
+        let clock = host.clock();
+        self.event_at(owner, event, clock)
+    }
+
+    fn event_at(&mut self, owner: &Owner, event: Event, clock: Clock) -> io::Result<()> {
         self.events += 1;
         if let Event::Stale { number } = &event {
             self.given.remove(number);
         }
-        match owner.event(event, host.clock())? {
+        match owner.event(event, clock)? {
             Tell::Done => {}
             Tell::Release { number } => {
                 self.releasing.insert(number);
@@ -671,7 +690,7 @@ impl Talk {
                         "owner link: restored or copied, and no word in {} s: taken for a copy",
                         WORD.as_secs()
                     ));
-                    self.woke(owner, host, true)?;
+                    self.woke(owner, host, true, None)?;
                 }
             }
             _ => {
@@ -1284,7 +1303,7 @@ impl Talk {
                     log(format_args!(
                         "owner link: told same, but the server is ahead: taken for a copy"
                     ));
-                    return self.woke(owner, host, true);
+                    return self.woke(owner, host, true, None);
                 }
                 // Before the position is taken: what another instance said of
                 // creates not yet durable is asked again.

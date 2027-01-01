@@ -526,8 +526,8 @@ impl Mount {
                 let Some(link) = link else { return false };
                 match word {
                     Word::Sleep(patience) => link.prepare_sleep(patience),
-                    Word::Woke { copy } => link
-                        .woke(copy)
+                    Word::Woke { copy, about } => link
+                        .woke_about(copy, about)
                         .inspect_err(|e| log(format_args!("the platform's word: {e}")))
                         .is_ok(),
                 }

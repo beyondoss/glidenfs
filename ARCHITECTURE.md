@@ -2764,7 +2764,17 @@ through [`Platform`](crates/client/src/platform.rs), which the process holding
 the mount takes before it supervises: `prepare_sleep(patience)` and
 `woke(copy)` write a word into a page of the memory file, on which a thread
 sleeps (a futex), one for up to 127 mounts. A word a dead process had not finished is its
-successor's, and a sleep stands, in every process and link, until `woke`. A
+successor's, and a sleep stands, in every process and link, until `woke`.
+"The one that slept" is said about one restore. A machine copied before it took
+the word finds it still in the page, so `woke` writes the counter's value beside
+the word, and `woke(false)` of any other value is no word: it returns an error,
+and the rules above apply, the 5 seconds with them
+([`word_stands`](crates/kernels/src/ownership/holder/life.rs), Verus). "A copy"
+counts whenever it is read. The process holding the mount and its workers share
+the page across an upgrade. A worker older than the value does not look at it. A
+holder older than it writes none, which the worker can tell from an earlier
+one's, and the worker takes that word as it did before: until both are new, a
+copy can still inherit it. A
 mount says it may sleep only when the server counts nothing as lent to it and no
 GRANT of its own is out: one answered beside the SLEEP is given back first. The
 server lends a sleeper nothing until WOKE, or a HELLO from a later boot number

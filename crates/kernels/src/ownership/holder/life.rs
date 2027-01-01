@@ -259,6 +259,21 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
     (h, Tell::NewOwner)
 }
 
+/// Whether the platform's word counts at the generation `now`. "The one that
+/// slept" is said about one restore, `about`, and of any other it says nothing:
+/// a machine copied before it took the word inherits it. "A copy" claims
+/// nothing and always counts. A word that names no restore is taken as said of
+/// this one.
+pub fn word_stands(copy: bool, about: Option<u64>, now: u64) -> (result: bool)
+    ensures
+        result <==> copy || about is None || about == Some(now),
+{
+    match about {
+        Some(about) => copy || about == now,
+        None => true,
+    }
+}
+
 /// Start again after a loss, once no program can be using what was lost.
 pub(super) fn cleared(h: Holder) -> (result: (Holder, Tell))
     requires
