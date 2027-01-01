@@ -34,6 +34,7 @@ mod hostile;
 mod launched;
 mod launcher;
 mod limited;
+mod measured;
 mod ports;
 mod random_handover;
 mod readonly;

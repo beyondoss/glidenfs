@@ -362,7 +362,7 @@ impl Mounts {
         let served: Vec<_> = match self.live.try_lock() {
             Ok(live) => live
                 .values()
-                .filter_map(|live| Some((live.name.clone(), Arc::clone(live.mount.get()?))))
+                .filter_map(|live| Some((live.id.clone(), Arc::clone(live.mount.get()?))))
                 .collect(),
             Err(_) => {
                 process.unread(Part::Mounts);
@@ -371,10 +371,12 @@ impl Mounts {
         };
         let measured: Vec<_> = served
             .iter()
-            .map(|(name, mount)| {
+            // By the device number, which `/proc/self/mountinfo` puts beside
+            // the path: no path is a label.
+            .map(|(device, mount)| {
                 let now = Now::default();
                 mount.measure(&now);
-                (format!("mount=\"{name}\""), Some(mount.stats()), now)
+                (format!("mount=\"{device}\""), Some(mount.stats()), now)
             })
             .collect();
         crate::metrics::text(&measured, &process)

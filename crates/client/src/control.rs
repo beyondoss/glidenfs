@@ -129,15 +129,19 @@ pub fn ask(socket: &Path, command: &Command) -> io::Result<()> {
     }
 }
 
-/// Ask the client serving at `socket` for its metrics and print them.
-pub fn metrics(socket: &Path) -> io::Result<()> {
+/// The metrics of the client serving at `socket`.
+pub fn metrics(socket: &Path) -> io::Result<String> {
     let line = connect(socket)?;
     sockopt::set_socket_timeout(&line, sockopt::Timeout::Recv, Some(ANSWER))?;
     sockopt::set_socket_timeout(&line, sockopt::Timeout::Send, Some(ANSWER))?;
     let page = unix::page()?;
     unix::send(&line, &message(word::METRICS, &[]), &[page.as_fd()])?;
     match read(&line)? {
-        (word::DONE, ..) => unix::print(page, &mut io::stdout().lock()),
+        (word::DONE, ..) => {
+            let mut text = Vec::new();
+            unix::print(page, &mut text)?;
+            String::from_utf8(text).map_err(io::Error::other)
+        }
         (_, why, _) => Err(io::Error::other(String::from_utf8_lossy(&why).into_owned())),
     }
 }
