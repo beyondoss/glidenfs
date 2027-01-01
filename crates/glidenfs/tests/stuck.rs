@@ -1,6 +1,7 @@
-//! A WRITE that does not end at the server: what every other call of the mount
-//! meets, and what the file holds once it does end. A real server and the
-//! client's process over a real mount. Needs root.
+//! A request that does not end at the server: what every other call of the
+//! mount meets, what the file holds once it does end, and what a program that
+//! is killed while it waits gets and leaves. A real server and the client's
+//! process over a real mount. Needs root.
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "fixture")]
 
@@ -12,13 +13,20 @@ mod server;
 
 use glidenfs::watch::Fact;
 use glidenfs_client::{mount, mounts, nfs::Route};
-use rustix::mount::{UnmountFlags, unmount};
+use rustix::{
+    fs::{FlockOperation, flock},
+    mount::{UnmountFlags, unmount},
+    net::{AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType},
+};
 use server::{Server, ShortLease};
 use std::{
     fs::{self, File, OpenOptions},
     io,
     net::SocketAddr,
-    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
+    os::{
+        fd::OwnedFd,
+        unix::fs::{FileExt, MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Condvar, Mutex, PoisonError, mpsc},
@@ -329,20 +337,23 @@ fn a_stuck_write_holds_up_no_other_call() -> io::Result<()> {
     }
 }
 
-/// The first request that carries these bytes, the WRITE of them, is held at
-/// the server until [`let_go`]: taken, and nothing yet claimed or touched for
-/// it. Held any later it keeps the file to itself, and whatever would overtake
-/// it waits.
+/// The first request that carries the bytes held for, as the WRITE of them, is
+/// held at the server until [`let_go`]: taken, and nothing yet claimed or
+/// touched for it. Held any later it keeps the file to itself, and whatever
+/// would overtake it waits.
 const HELD: &[u8] = b"older";
 
 #[derive(Default)]
 struct Hold {
+    /// The bytes looked for; nothing is held while there are none.
+    marker: Vec<u8>,
     taken: bool,
     released: bool,
     written: bool,
 }
 
 static HOLD: Mutex<Hold> = Mutex::new(Hold {
+    marker: Vec::new(),
     taken: false,
     released: false,
     written: false,
@@ -357,9 +368,13 @@ fn watch(fact: &Fact<'_>) {
     let Fact::Taken { record } = fact else {
         return;
     };
-    let carries = record.windows(HELD.len()).any(|at| at == HELD);
-    if !carries || std::mem::replace(&mut hold().taken, true) {
-        return;
+    {
+        let mut held = hold();
+        let marker = held.marker.as_slice();
+        let carries = !marker.is_empty() && record.windows(marker.len()).any(|at| at == marker);
+        if !carries || std::mem::replace(&mut held.taken, true) {
+            return;
+        }
     }
     let (mut held, _) = CHANGED
         .wait_timeout_while(hold(), LONGEST * 2, |held| !held.released)
@@ -370,6 +385,12 @@ fn watch(fact: &Fact<'_>) {
 fn let_go() {
     hold().released = true;
     CHANGED.notify_all();
+}
+
+/// Hold the next request that carries `marker`.
+fn hold_for(marker: &[u8]) {
+    glidenfs::watch::watch(watch);
+    hold().marker = marker.to_vec();
 }
 
 /// Lets the held WRITE go however the test ends.
@@ -385,7 +406,7 @@ impl Drop for Release {
 /// come back.
 fn held(test: &str) -> io::Result<()> {
     let dir = scratch("held")?;
-    glidenfs::watch::watch(watch);
+    hold_for(HELD);
     let server = ShortLease::new("stuck-held", 90)?;
     let at_server = server.root().join("v000/w");
     fs::write(&at_server, b"first")?;
@@ -452,6 +473,261 @@ fn a_held_write_never_lands_on_a_newer_one() -> io::Result<()> {
     match std::env::var(ROLE).as_deref() {
         Ok("client") => client(),
         Ok("parent") => held(test),
+        _ => as_root(test),
+    }
+}
+
+/// The longest a killed program may take to be gone.
+const GONE: Duration = Duration::from_secs(2);
+
+fn until(what: &str, mut held: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+    let began = Instant::now();
+    while !held()? {
+        check(|| format!("never: {what}"), began.elapsed() < LONGEST / 2)?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// Kill `program`, whose call is at the server, and say how long it took to be
+/// gone. One not gone in [`GONE`] fails once `release` has let it end.
+fn killed(
+    what: &str,
+    mut program: Child,
+    release: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let ended = program.try_wait()?;
+    check(
+        || format!("{what}: it did not wait: {ended:?}"),
+        ended.is_none(),
+    )?;
+    let began = Instant::now();
+    program.kill()?;
+    while program.try_wait()?.is_none() && began.elapsed() < GONE {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let gone = program.try_wait()?.is_some();
+    println!(
+        "STUCK killed {what}: gone: {gone}, after {:?}",
+        began.elapsed()
+    );
+    if !gone {
+        release()?;
+        program.wait()?;
+        println!(
+            "STUCK killed {what}: gone in all after {:?}",
+            began.elapsed()
+        );
+    }
+    check(|| format!("{what}: a killed program stays"), gone)
+}
+
+/// A program is killed while its write is at the server and another waits to
+/// write the same bytes: it is gone at once, and the other's bytes stay.
+fn killed_write(test: &str) -> io::Result<()> {
+    let dir = scratch("killed-write")?;
+    hold_for(HELD);
+    let server = ShortLease::new("stuck-killed-write", 90)?;
+    let at_server = server.root().join("v000/w");
+    fs::write(&at_server, b"first")?;
+    let mounted = Mounted::new(test, &dir, server.address())?;
+    let file = OpenOptions::new().write(true).open(mounted.at.join("w"))?;
+    let _release = Release;
+    // On the test's open, which stays: a close would have the server refuse
+    // the held WRITE for its stateid, and nothing could come back.
+    let older = Command::new("printf")
+        .arg(String::from_utf8_lossy(HELD).as_ref())
+        .stdout(file.try_clone()?)
+        .spawn()?;
+    until("the write is at the server", || Ok(hold().taken))?;
+    // Long enough for the client to have sent it again and heard that the
+    // server still runs it.
+    thread::sleep(STUCK);
+    let at = mounted.at.join("w");
+    let newer = thread::spawn(move || -> io::Result<File> {
+        let file = OpenOptions::new().write(true).open(at)?;
+        file.write_all_at(b"newer", 0)?;
+        file.sync_data()?;
+        Ok(file)
+    });
+    // In the kernel's queue for the file.
+    thread::sleep(Duration::from_millis(500));
+    killed("a write", older, || {
+        let_go();
+        Ok(())
+    })?;
+    thread::sleep(Duration::from_secs(3));
+    let overtook = newer.is_finished();
+    println!("STUCK killed write: a newer write ended with it still at the server: {overtook}");
+    let_go();
+    let _open = newer
+        .join()
+        .map_err(|_| io::Error::other("the writer panicked"))??;
+    until("the held WRITE went on", || Ok(hold().written))?;
+    thread::sleep(Duration::from_secs(2));
+    let holds = fs::read(&at_server)?;
+    check(
+        || {
+            format!(
+                "an older write came back: {:?}",
+                String::from_utf8_lossy(&holds)
+            )
+        },
+        holds == b"newer",
+    )
+}
+
+/// A program is killed while its `flock`, on an open it shares, is at the
+/// server: it is gone at once, and the lock the server then gives is given back.
+fn killed_lock(test: &str) -> io::Result<()> {
+    let dir = scratch("killed-lock")?;
+    // LOCK's offset and length of a whole file.
+    hold_for(&[[0; 8], [0xff; 8]].concat());
+    let server = ShortLease::new("stuck-killed-lock", 90)?;
+    fs::write(server.root().join("v000/w"), b"first")?;
+    let mounted = Mounted::new(test, &dir, server.address())?;
+    let file = OpenOptions::new().write(true).open(mounted.at.join("w"))?;
+    let _release = Release;
+    let locker = Command::new("flock")
+        .args(["-x", "1"])
+        .stdout(file.try_clone()?)
+        .spawn()?;
+    until("the lock is at the server", || Ok(hold().taken))?;
+    killed("a lock", locker, || {
+        let_go();
+        Ok(())
+    })?;
+    let_go();
+    until("the held LOCK went on", || Ok(hold().written))?;
+    let other = OpenOptions::new().write(true).open(mounted.at.join("w"))?;
+    // It is given, and then given back.
+    thread::sleep(Duration::from_secs(2));
+    until("a lock nobody holds is let go", || {
+        Ok(flock(&other, FlockOperation::NonBlockingLockExclusive).is_ok())
+    })
+}
+
+/// A server with a control socket, whose counts can be asked.
+struct Controlled {
+    child: Child,
+    socket: PathBuf,
+    address: SocketAddr,
+    /// The launcher's line to it, which it is served over.
+    _line: OwnedFd,
+}
+
+impl Controlled {
+    fn start(dir: &Path, root: &Path) -> io::Result<Self> {
+        server::provision(root)?;
+        let (socket, port) = (dir.join("server"), port::free_port()?);
+        let child = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
+            .arg("--control")
+            .arg(&socket)
+            .args(["--recovery", "--attested"])
+            .env("GLIDENFS_FIXTURE_AS_CLAIMED", "1")
+            .env("GLIDENFS_FIXTURE_IDS", server::IDS.to_string())
+            .spawn()?;
+        until("the server listens", || Ok(socket.exists()))?;
+        let line = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        rustix::net::connect(&line, &SocketAddrUnix::new(&socket)?)?;
+        let add = format!("ADD 127.0.0.1 {port} {} 127.0.0.1 direct", root.display());
+        rustix::net::send(&line, add.as_bytes(), SendFlags::empty())?;
+        let mut said = [0; 512];
+        loop {
+            let (len, _) = rustix::net::recv(&line, &mut said[..], RecvFlags::empty())?;
+            let said = String::from_utf8_lossy(said.get(..len).unwrap_or_default());
+            check(
+                || format!("the volume is not served: {said}"),
+                len > 0 && !said.starts_with("REFUSED") && !said.starts_with("DOWN"),
+            )?;
+            if said.starts_with("READY ") {
+                break;
+            }
+        }
+        Ok(Self {
+            child,
+            socket,
+            address: SocketAddr::from(([127, 0, 0, 1], port)),
+            _line: line,
+        })
+    }
+
+    /// The opens the server holds.
+    fn opens(&self) -> io::Result<u64> {
+        let out = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
+            .args(["metrics", "--control"])
+            .arg(&self.socket)
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("glidenfs_used{") && l.contains("what=\"opens\""));
+        line.and_then(|line| line.rsplit(' ').next())
+            .and_then(|count| count.parse().ok())
+            .ok_or_else(|| io::Error::other(format!("no count of opens in {text}")))
+    }
+}
+
+impl Drop for Controlled {
+    fn drop(&mut self) {
+        // Only the process this test started.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A program is killed while the server creates the file it opens: it is gone
+/// at once, and the open the server then gives is closed.
+fn killed_create(test: &str) -> io::Result<()> {
+    let dir = scratch("killed-create")?;
+    let volume = Volume::new(&dir)?;
+    let on = volume.root.join("v000");
+    let server = Controlled::start(&dir, &volume.root)?;
+    let mounted = Mounted::new(test, &dir, server.address)?;
+    // The client's session and root are made before the freeze.
+    fs::metadata(mounted.at.join("."))?;
+    check(|| "opens before any".into(), server.opens()? == 0)?;
+    let mut frozen = Frozen::new(&on)?;
+    let toucher = Command::new("touch").arg(mounted.at.join("made")).spawn()?;
+    thread::sleep(Duration::from_secs(2));
+    killed("a create", toucher, || frozen.thaw())?;
+    frozen.thaw()?;
+    until("the create went on", || Ok(on.join("made").exists()))?;
+    thread::sleep(Duration::from_secs(2));
+    until("no open is left at the server", || Ok(server.opens()? == 0))
+}
+
+#[test]
+fn a_killed_write_is_gone_and_never_lands_on_a_newer_one() -> io::Result<()> {
+    let test = "a_killed_write_is_gone_and_never_lands_on_a_newer_one";
+    match std::env::var(ROLE).as_deref() {
+        Ok("client") => client(),
+        Ok("parent") => killed_write(test),
+        _ => as_root(test),
+    }
+}
+
+#[test]
+fn a_killed_lock_leaves_no_lock() -> io::Result<()> {
+    let test = "a_killed_lock_leaves_no_lock";
+    match std::env::var(ROLE).as_deref() {
+        Ok("client") => client(),
+        Ok("parent") => killed_lock(test),
+        _ => as_root(test),
+    }
+}
+
+#[test]
+fn a_killed_create_leaves_no_open() -> io::Result<()> {
+    let test = "a_killed_create_leaves_no_open";
+    match std::env::var(ROLE).as_deref() {
+        Ok("client") => client(),
+        Ok("parent") => killed_create(test),
         _ => as_root(test),
     }
 }

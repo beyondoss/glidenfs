@@ -224,6 +224,16 @@ impl Client {
         of.into_iter().flat_map(|open| open.locks).collect()
     }
 
+    /// What `owner` holds under `open`.
+    pub fn held_under(&self, open: OpenId, owner: LockOwner) -> Vec<Range> {
+        let mut held = Vec::new();
+        self.store.with_open(open, &mut |now| {
+            let mine = now.locks.iter().filter(|locks| locks.owner == owner);
+            held = mine.flat_map(|locks| locks.held.clone()).collect();
+        });
+        held
+    }
+
     /// Forget an open the server never had, with its locks.
     pub fn local_close(&self, id: OpenId) {
         self.store.drop_open(id);

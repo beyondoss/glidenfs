@@ -118,7 +118,7 @@ impl Mount {
         }
         self.settle(asked.unique)?;
         let one = self.one_filler(folder);
-        let _one = lock(&one);
+        let _one = crate::wait::lock(&one, On::LentFolder);
         if self.owner.state().tree.is_filled(folder, grant) {
             return Ok(true);
         }

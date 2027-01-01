@@ -3,7 +3,7 @@
 //! and hands the reading on before it runs what it read
 //! ([`glidenfs_kernels::client_pool`]).
 use super::{
-    Config, Device, Filesystem, abi, opcode,
+    Config, Device, Filesystem, opcode,
     request::{Request, Shared, Spare},
     slots::{self, Slot},
 };
@@ -65,6 +65,7 @@ pub(crate) fn start(
         parked: Arc::new(memory.parked),
         spare: Mutex::new(Spare::new(memory.spare)),
         room: Mutex::default(),
+        readers: config.slots,
     });
     // Whoever reads was told there is something, and is not to wait if there
     // is not.
@@ -222,6 +223,16 @@ impl<F: Filesystem> Service<F> {
     }
 }
 
+/// Whether a request of `opcode` gives the program something it holds on to:
+/// an open, or a lock. One answered for a killed program is still taken up by a
+/// successor, to get it from the server and give it back.
+pub(super) fn grants(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        opcode::OPEN | opcode::CREATE | opcode::SETLK | opcode::SETLKW
+    )
+}
+
 struct Server<F> {
     shared: Arc<Shared>,
     filesystem: Arc<F>,
@@ -248,6 +259,15 @@ impl<F: Filesystem> Server<F> {
         }
         all.sort_by_key(unique);
         for slot in all {
+            // Answered, and nothing it asks can leave anything behind.
+            if let Some(header) = slot.header()
+                && slot.notes().answered.load(Ordering::Relaxed) != 0
+                && !grants(header.opcode)
+            {
+                slot.free();
+                self.filesystem.refused(header);
+                continue;
+            }
             let tries = slot.notes().tries.fetch_add(1, Ordering::Relaxed) + 1;
             if tries >= MOST_TRIES
                 && let Some(header) = slot.header()
@@ -256,9 +276,13 @@ impl<F: Filesystem> Server<F> {
                     "request {} (opcode {}) was in flight at {MOST_TRIES} deaths; answering EIO",
                     header.unique, header.opcode
                 ));
-                let failed = abi::error_of(Errno::IO);
-                self.shared.answer(slot, failed, &[]);
-                self.filesystem.refused(header);
+                if slot.notes().answered.load(Ordering::Relaxed) == 0 {
+                    self.shared.answer_unread(slot, Errno::IO);
+                    self.filesystem.gave_up(header);
+                } else {
+                    slot.free();
+                    self.filesystem.refused(header);
+                }
                 continue;
             }
             if let Some(header) = slot.header() {
@@ -286,7 +310,6 @@ impl<F: Filesystem> Server<F> {
         if target.is_some_and(|t| self.shared.interrupt(t)) {
             return slot.free();
         }
-        let again = abi::error_of(Errno::AGAIN);
-        self.shared.answer(slot, again, &[]);
+        self.shared.answer_unread(slot, Errno::AGAIN);
     }
 }

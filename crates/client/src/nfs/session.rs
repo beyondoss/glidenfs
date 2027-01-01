@@ -14,7 +14,12 @@ use super::{
     store::{Kept, KeptRef, SessionId, Unique},
     waiter,
 };
-use crate::{log, pool, sync::lock};
+use crate::{
+    fuse::On,
+    log, pool,
+    sync::lock,
+    wait::{self, Named},
+};
 use glidenfs_kernels::{
     client_call::{self as decide, Next, Seen, Step},
     opcode::OpCode,
@@ -144,14 +149,17 @@ impl Slots {
         Some(self.lease(slot))
     }
 
-    /// Wait for a slot. Only for a caller that holds none.
-    pub(super) fn wait(self: &Arc<Self>) -> Lease {
+    /// Wait for a slot, under the name `named`. Only for a caller that holds
+    /// none.
+    pub(super) fn wait(self: &Arc<Self>, named: On) -> Lease {
         let mut free = lock(&self.free);
+        let mut waits = None;
         loop {
             if let Some(slot) = free.slots.pop() {
                 drop(free);
                 return self.lease(slot);
             }
+            waits.get_or_insert_with(|| wait::on(named));
             free = self
                 .returned
                 .wait(free)
@@ -335,18 +343,18 @@ impl Backoff {
     }
 
     /// Pause, and say yes; or say that there is no more time.
-    pub(super) fn wait(&mut self) -> bool {
+    pub(super) fn wait(&mut self, waits: &mut Named) -> bool {
         if self.patience.out() {
             return false;
         }
-        self.put_off();
+        self.put_off(waits);
         true
     }
 
     /// Pause, however long it has been: a server that says to ask again is
     /// waited for, as by a hard mount.
-    pub(super) fn put_off(&mut self) {
-        std::thread::sleep(self.pause);
+    pub(super) fn put_off(&mut self, waits: &mut Named) {
+        waits.sleep(self.pause);
         self.pause = (self.pause * 2).min(LONGEST_PAUSE);
     }
 }
@@ -362,7 +370,7 @@ struct StillRunning {
 impl StillRunning {
     /// Pause before the request is sent again. The thread waits in place, so
     /// it gives up the place it has among calls taken up again.
-    fn wait(&mut self, client: &Client, sent: &Sent) {
+    fn wait(&mut self, client: &Client, sent: &Sent, waits: &mut Named) {
         pool::waits_in_place();
         let since = *self.since.get_or_insert_with(Instant::now);
         if !self.told && since.elapsed() >= waiter::LONG {
@@ -376,8 +384,15 @@ impl StillRunning {
             ));
         }
         self.pause = (self.pause * 2).clamp(PAUSE, LONGEST_STILL_RUNNING);
-        std::thread::sleep(self.pause);
+        waits.sleep(self.pause);
     }
+}
+
+/// `waits`, under the name `on` from now.
+fn waiting(waits: &mut Option<Named>, on: On) -> &mut Named {
+    let named = waits.get_or_insert_with(|| wait::on(on));
+    named.becomes(on);
+    named
 }
 
 /// The server's word on a request it did not get past SEQUENCE.
@@ -550,6 +565,8 @@ impl Client {
         let mut backoff = Backoff::new(self.patience);
         let mut broke = None;
         let mut still_running = StillRunning::default();
+        // What this request waits on once it is no longer just a reply.
+        let mut waits = None;
         loop {
             let received = match pending.sent.failure.take() {
                 Some(lost) => Err(lost),
@@ -611,7 +628,8 @@ impl Client {
                     // An answer to ask again is an answer: the time for none
                     // starts anew.
                     backoff.patience.renew();
-                    still_running.wait(self, sent);
+                    let waits = waiting(&mut waits, On::ServerStillRunning);
+                    still_running.wait(self, sent, waits);
                 }
                 Next::AgainLater => return Ok(Finished::Later(Unrun(()))),
                 Next::StepBack => self.resequence(sent, sent.step.back())?,
@@ -624,7 +642,8 @@ impl Client {
                     // A write back waits no longer for a server that
                     // another has already given up on.
                     let gone = pending.back && self.gone.load(Ordering::Acquire);
-                    if gone || !backoff.wait() {
+                    let waits = waiting(&mut waits, On::ServerSilent);
+                    if gone || !backoff.wait(waits) {
                         if pending.back {
                             self.gone.store(true, Ordering::Release);
                         }
@@ -665,7 +684,7 @@ impl Client {
         let mut backoff = Backoff::new(self.patience);
         loop {
             match call() {
-                Err(Error::Later) => backoff.put_off(),
+                Err(Error::Later) => backoff.put_off(&mut wait::on(On::ServerLater)),
                 done => return done,
             }
         }
@@ -687,7 +706,7 @@ impl Client {
         loop {
             let session = self.session()?;
             let ops = build()?;
-            let slot = self.slots.wait();
+            let slot = self.slots.wait(On::Slot);
             let mut pending = self.start(slot, session, ops, cred, Class::Repeatable, None)?;
             let finished = self.finish(&mut pending)?;
             drop(pending);

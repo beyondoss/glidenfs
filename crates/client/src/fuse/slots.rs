@@ -61,7 +61,7 @@ use std::{
 };
 
 /// The layout of the whole file. A successor that speaks another refuses.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MAGIC: [u8; 8] = *b"GNFSSLOT";
 /// Magic, version, slots, max_write.
 const PREFIX: usize = 20;
@@ -91,6 +91,11 @@ pub(super) struct Notes {
     /// It waits for this process to finish what it did for it: a signal that
     /// does not kill does not end the wait.
     pub(super) bound: AtomicU8,
+    /// The kernel has its answer: its program was killed.
+    pub(super) answered: AtomicU8,
+    /// What the thread that has it waits on, an [`super::On`]. Memory for an
+    /// operator: nothing is decided by it.
+    pub(super) on: AtomicU8,
 }
 
 /// Where each part of the file is.
@@ -225,13 +230,28 @@ fn claim(file: &OwnedFd) -> io::Result<OwnedFd> {
     Ok(own.into())
 }
 
+/// Whether the notes at `index` say their request is answered.
+fn answered(file: &OwnedFd, index: usize) -> io::Result<bool> {
+    let at = NOTES + index * size_of::<Notes>() + std::mem::offset_of!(Notes, answered);
+    let mut answered = [0];
+    rustix::io::pread(file, &mut answered, at as u64)?;
+    Ok(answered != [0])
+}
+
 /// The requests servers before this one took and did not answer.
 pub(super) fn held(file: &OwnedFd, config: Config) -> io::Result<Vec<u64>> {
     let layout = Layout::of(config)?;
     check(file.as_fd(), config)?;
     let mut all = Vec::new();
-    for (_, at) in layout.places(reached(file)?) {
-        all.extend(request_at(file, at)?.map(|h| h.unique));
+    for (index, at) in layout.places(reached(file)?) {
+        let Some(header) = request_at(file, at)? else {
+            continue;
+        };
+        // Nobody waits for one answered, unless it may have been given what
+        // has to be given back.
+        if !answered(file, index)? || super::server::grants(header.opcode) {
+            all.push(header.unique);
+        }
     }
     Ok(all)
 }
@@ -250,7 +270,10 @@ pub(super) fn abandon(
         let Some(header) = request_at(file, at)? else {
             continue;
         };
-        answer(header.unique)?;
+        // The kernel knows no answered one, and refuses a second answer.
+        if !answered(file, index)? {
+            answer(header.unique)?;
+        }
         rustix::io::pwrite(file, &0u32.to_ne_bytes(), at as u64)?;
         let notes = NOTES + index * size_of::<Notes>();
         rustix::io::pwrite(file, &[0; size_of::<Notes>()], notes as u64)?;
@@ -568,6 +591,7 @@ impl Slot {
         self.notes.interrupted.store(0, Ordering::Relaxed);
         self.notes.in_flight.store(0, Ordering::Relaxed);
         self.notes.bound.store(0, Ordering::Relaxed);
+        self.notes.answered.store(0, Ordering::Relaxed);
         if let Some(pool) = self.pool.take() {
             pool.put(self);
         }
