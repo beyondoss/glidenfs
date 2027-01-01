@@ -200,8 +200,9 @@ impl Ownership {
 
     /// A plain request of `client` is about to reach `reach`. It runs only if
     /// no grant is in the way, and is remembered in `pass` until it is
-    /// dropped. NFS4ERR_DELAY otherwise. `false`: a name was taken away since
-    /// it was read, and it must be read again.
+    /// dropped. NFS4ERR_DELAY otherwise. `false`: a name was taken away or a
+    /// folder moved since it was read, and it must be read again
+    /// (`parents::read_again`).
     pub(crate) fn access(
         &self,
         core: &Core,
@@ -246,7 +247,12 @@ impl Ownership {
         let now = self.now();
         let mut table = lock(&self.table)?;
         let who = Self::who(&table, client);
-        let stale = !reach.taking.is_empty() && table.moved != reach.seen;
+        let stale = read_again(
+            !reach.taking.is_empty(),
+            table.moved != reach.seen,
+            self.parents.folders_moved(),
+            pass.read_at,
+        );
         let (admitted, again, proceed) = table.ask(who, reach, (stale, None), now);
         if admitted {
             table.remember(pass, reach);

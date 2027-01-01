@@ -370,6 +370,20 @@ pub fn running_at(chain: Node, read_at: u64, now: u64, since: Since, own: bool) 
     }
 }
 
+/// Whether what a plain request was placed by is read again before anything
+/// is decided. `takes`: it takes a name away; `ended`: a request that took one
+/// has ended since it was read. `folders`: the latest change after which a
+/// folder may sit elsewhere; `read_at`: when its chains were about to be read.
+/// A folder moved since may have carried what the request reaches under a
+/// folder lent since: admitted on the chain read before, it would run there
+/// behind the holder's back, whether it takes a name or not.
+pub fn read_again(takes: bool, ended: bool, folders: u64, read_at: u64) -> (result: bool)
+    ensures
+        result == ((takes && ended) || folders > read_at),
+{
+    (takes && ended) || folders > read_at
+}
+
 /// Whether what a request claimed for a name it takes is still right, asked
 /// once the claim is made. `claimed`: the inode of the folder the name showed
 /// when the request was placed; `shows`: of the folder it shows now; `None`

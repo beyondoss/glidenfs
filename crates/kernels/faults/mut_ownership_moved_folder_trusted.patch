@@ -1,0 +1,15 @@
+A plain request runs on the chain it read though a folder has moved since.
+verus: refused
+binary: ownership_model scenarios::a_folder_carried_under_a_lent_one
+red: nothing forbidden happened
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -381,7 +381,7 @@
+     ensures
+         result == ((takes && ended) || folders > read_at),
+ {
+-    (takes && ended) || folders > read_at
++    takes && ended
+ }
+ 
+ /// Whether what a request claimed for a name it takes is still right, asked

@@ -160,6 +160,7 @@ impl World {
             Action::Try(indexes) => w.plain(s, indexes),
             Action::Swap => w.swap(s),
             Action::Vanish => w.vanished = true,
+            Action::Carry => w.carry(),
             Action::MoveAway(holder) => w.move_away(s, holder),
             Action::Renamed => w.renamed = true,
             Action::Moved => {
@@ -2091,6 +2092,34 @@ impl World {
         }
     }
 
+    /// Where `link` is: in `X`, or in `X` moved into `D`.
+    fn link_chain(carried: bool) -> Node {
+        let mut chain = At::Link.node();
+        if carried {
+            let below = chain.split_off(1);
+            chain = At::D.node();
+            chain.extend(below);
+        }
+        chain
+    }
+
+    /// Another client moves `X` into `D`: the server admits it only over
+    /// nothing lent, where it was or where it goes.
+    fn carry(&mut self) {
+        let admitted = [(At::X, true), (At::D, false)].map(|(at, moves)| {
+            self.serve(server::Event::Access {
+                who: oid(PLAIN),
+                touched: vec![at.node()],
+                moves,
+                stale: false,
+            }) == Reply::Admit
+        });
+        if admitted == [true, true] {
+            self.carried = true;
+            self.names_ended += 1;
+        }
+    }
+
     /// What a name shows now.
     fn shown(&self, at: At) -> At {
         if self.swapped && at == At::F {
@@ -2124,23 +2153,41 @@ impl World {
             }
             return;
         }
-        // Its name is read in one step, and asked about in the next.
-        let mut read = false;
-        let (at, stale) = match (s.raced && moves, self.placed) {
+        // Its name, or its file's folder, is read in one step and asked about
+        // in the next.
+        let (mut read, mut under_d) = (false, false);
+        let (at, stale) = match ((s.raced && moves) || s.carried, self.placed) {
             (false, _) => (at, false),
             (true, None) => {
-                self.placed = Some((self.swapped, self.names_ended));
+                let shown = if s.carried {
+                    self.carried
+                } else {
+                    self.swapped
+                };
+                self.placed = Some((shown, self.names_ended));
                 return;
             }
-            (true, Some((swapped, seen))) => {
+            (true, Some((shown, seen))) => {
                 self.placed = None;
-                read = swapped;
-                (if swapped { At::E } else { at }, seen != self.names_ended)
+                let (folders, read_at) = if s.carried {
+                    under_d = shown;
+                    (u64::from(self.carried), u64::from(shown))
+                } else {
+                    read = shown;
+                    (0, 0)
+                };
+                let at = if read { At::E } else { at };
+                let ended = seen != self.names_ended;
+                (at, parents::read_again(moves, ended, folders, read_at))
             }
         };
         // The server is only taken to know the name the request came by, if
         // it knows its folder at all.
-        let mut touched = vec![self.chain(s, at)];
+        let mut touched = vec![if s.carried {
+            Self::link_chain(under_d)
+        } else {
+            self.chain(s, at)
+        }];
         self.index_wanted |= touched[0].is_empty();
         // A folder is always placed; a file not known is asked where the
         // indexes say, by the kernel the server calls.
@@ -2194,6 +2241,10 @@ impl World {
             if hidden && !side.h.lost && !self.failed.contains(&self.owner(h)) {
                 self.broken = Some("a client was shown less than a holder had done");
             }
+        }
+        let now = Self::link_chain(self.carried);
+        if s.carried && self.server.grants.iter().any(|g| now.starts_with(&g.node)) {
+            self.broken = Some("a plain request ran under a lent folder");
         }
         // What was asked about is what is claimed, to be looked at again.
         if moves && s.raced {

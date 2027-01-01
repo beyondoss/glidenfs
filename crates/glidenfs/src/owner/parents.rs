@@ -133,6 +133,12 @@ impl Parents {
         running_at(chain.clone(), read_at, map.forgotten, since, own)
     }
 
+    /// The latest change after which a folder may sit elsewhere; poisoned,
+    /// any request's chain counts as read before it.
+    pub(crate) fn folders_moved(&self) -> u64 {
+        self.map.read().map_or(u64::MAX, |map| map.folders_moved)
+    }
+
     /// A folder may sit elsewhere than it did, and no one object's name is
     /// known to have changed.
     pub(crate) fn folder_moved(&self) {

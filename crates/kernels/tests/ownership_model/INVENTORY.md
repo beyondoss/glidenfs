@@ -48,6 +48,7 @@ other means. "no" means it is not modelled. Paths are under `crates/`.
 | Whether a holder may claim a change by the names it has | client/src/tree `is_fresh`, mount/own `vouched`, `vouch` | `made`, `MoveAway` | same: `may_claim`; each folder down to the file is one step (`walked`) |
 | Which folder of a node's record still counts once it is listed | client/src/tree `vouch` | `walked`, `Crash` | same: `parents::vouched`; the tree itself is other, see The walk down to an open file |
 | Whether an owner's change may run where the file is now | volume/entry.rs `placed` | `change` | same: `reach`; its `Look` answer and the holder's lookup after it are not modelled, only that nothing is refused |
+| Whether a plain request is read again before it is asked | owner/plain.rs `ask_table`, looks.rs `admit` | `plain`, `Carry` | same: `parents::read_again`; when a request stamps its own folder move (gate.rs, once admitted) is not modelled, the mount stories hold it; no real run holds a request in the gap |
 | A log for a new owner is paid for | calls.rs `grant` `owner_logs` | nothing | no: a resource limit, the answer is no grant |
 
 ## Client
@@ -136,7 +137,8 @@ a call told to wait leaves the room of its grants as it was).
 | `mut_ownership_set_aside_awaited` | `answered_again` | nothing forbidden happened | 1 |
 | `mut_ownership_sleep_outlives_boot` | `slept_then_booted` | never reaches "a mount booted over its sleep is lent a folder under its id" (no property breaks) | 6 |
 | `mut_ownership_sleep_outlives_boot` | `slept_then_mounted_again` | never reaches "a mount booted over its sleep is lent a folder under its id" (no property breaks) | 4 |
-| `mut_ownership_stale_move_answered` | `a_name_that_changes_under_a_move` | never reaches "a move reads its name again" (no property breaks) | 0 |
+| `mut_ownership_stale_move_answered` | `a_folder_carried_under_a_lent_one` | nothing forbidden happened | 1 |
+| `mut_ownership_moved_folder_trusted` | `a_folder_carried_under_a_lent_one` | nothing forbidden happened | 1 |
 | `mut_ownership_synced_before_room` | `short_room` | nothing forbidden happened | 0 |
 | `mut_ownership_taken_name_lent` | `a_name_that_changes_under_a_move` | nothing forbidden happened | 0 |
 | `mut_ownership_unplaced_admitted` | `unplaced` | nothing forbidden happened | 0 |
@@ -149,12 +151,10 @@ a call told to wait leaves the room of its grants as it was).
 | `own_renewed_before_gone` | `renewal_of_a_grant_gone` | nothing forbidden happened | 0 |
 | `own_welcome_compares_nothing` | `crash_and_a_lost_message` | never reaches "a HELLO's answer names a grant whose reply was lost" (no property breaks) | 23 |
 
-Three are caught only because a witness is never reached, no property breaking:
+Two are caught only because a witness is never reached, no property breaking:
 `mut_ownership_sleep_outlives_boot` (the folder is never lent to the booted
-mount), `own_welcome_compares_nothing` (no HELLO's answer names a grant whose
-reply was lost) and `mut_ownership_stale_move_answered` (the move never reads
-its name again). The model has no property for what a stale answer to a move
-would do.
+mount) and `own_welcome_compares_nothing` (no HELLO's answer names a grant
+whose reply was lost).
 
 ## The walk down to an open file
 
@@ -175,6 +175,7 @@ between any two. Each plant is red in each:
   under the lent folder, and a third folder for one record are not modelled.
 - The guest kernel knows the moved file from the start, opened or not.
 - A remount or reboot beside a move by another client.
-- The faults caught by a witness alone have no broken promise yet.
+- `mut_ownership_sleep_outlives_boot` and `own_welcome_compares_nothing` are
+  caught by a witness alone: no broken promise yet.
 - Four client fault patches no longer apply.
 - The 124 faults above.

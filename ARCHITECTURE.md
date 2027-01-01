@@ -2448,7 +2448,10 @@ folder whose name it takes is lent. A folder put under a name by what takes
 none away (a mkdir, an owner's log) may have been lent before the claim was
 made, so the names are looked at again once claimed, and the request is placed
 again if one shows another folder
-([`parents::claim_stands`](crates/kernels/src/ownership/parents.rs)). A request
+([`parents::claim_stands`](crates/kernels/src/ownership/parents.rs)). A folder
+moved since a request's chains were read may have carried what it reaches under
+a folder lent since, so such a request is placed again, whatever it does
+([`parents::read_again`](crates/kernels/src/ownership/parents.rs)). A request
 that moves nothing then asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
 whether anything is in the way (`server::clear`, proven to be what a step would
 answer) and takes no lock that another such request holds but to note itself as
