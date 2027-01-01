@@ -1,15 +1,13 @@
 A file kept for an open leaves the index with its name.
 server: nfs::tests::owners::indexed::the_index_keeps_up_with_the_log
-diff --git a/crates/glidenfs/src/volume/entry.rs b/crates/glidenfs/src/volume/entry.rs
 --- a/crates/glidenfs/src/volume/entry.rs
 +++ b/crates/glidenfs/src/volume/entry.rs
-@@ -422,7 +422,8 @@ impl Volume {
+@@ -431,7 +431,7 @@ impl Volume {
          if let Some((object, links, inode)) = taken {
              Self::unnamed(lent, object, Changed::Name(inode), *folder);
              // A kept file still has its hidden name.
--            let last = keep.is_none() && (directory || links == 1);
-+            let _ = keep;
-+            let last = directory || links == 1;
+-            let last = last_name(keep.is_some(), directory, links);
++            let last = last_name(false, directory, links);
              if last {
                  lent.owners.index_remove(lent.grant, inode)?;
              }
