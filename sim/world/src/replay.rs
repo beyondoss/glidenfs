@@ -94,6 +94,8 @@ struct Machine {
     release: BTreeSet<u64>,
     /// The opens and locks of the last ADOPT of each grant.
     adoption: BTreeMap<u64, usize>,
+    /// It has said it sleeps, and has not been told it woke.
+    asleep: bool,
 }
 
 #[derive(Default)]
@@ -112,6 +114,21 @@ static RELEASES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn releases() -> u64 {
     RELEASES.load(Ordering::Relaxed)
+}
+
+/// The mount of machine `m` said it has slept: the server has heard, and has none of its grants (ARCHITECTURE.md, "The server lends a sleeper
+/// nothing until WOKE").
+pub(crate) fn slept(m: usize) {
+    if let Some(check) = check().as_mut() {
+        check.slept(m);
+    }
+}
+
+/// The machine is about to be told it woke, or boots again.
+pub(crate) fn woke(m: usize) {
+    if let Some(check) = check().as_mut() {
+        check.machines[m].asleep = false;
+    }
 }
 
 static CHECK: Mutex<Option<Check>> = Mutex::new(None);
@@ -152,6 +169,17 @@ impl Check {
 
     fn broke(&mut self, rule: &'static str, what: impl FnOnce() -> String) {
         self.broken.entry(rule).or_insert_with(what);
+    }
+
+    fn slept(&mut self, m: usize) {
+        self.count("machine slept".into());
+        let machine = &mut self.machines[m];
+        machine.asleep = true;
+        let (Some(owner), Some(table)) = (machine.owner, self.host.table.as_ref()) else { return };
+        let held: Vec<u64> = table.grants.iter().filter(|g| g.owner.0 == owner).map(|g| g.number.0).collect();
+        if !held.is_empty() {
+            self.broke("slept-holding-a-grant", || format!("machine {m} owner {owner:x}: {held:?}"));
+        }
     }
 
     fn server(&mut self, fact: &Fact<'_>) {
@@ -298,7 +326,12 @@ impl Check {
         let host = &mut self.host;
         if let Some((kind, owner)) = host.event.take() {
             match *reply {
-                Reply::Granted { number, .. } => drop(host.unsaved_grants.insert((owner, number.0))),
+                Reply::Granted { number, .. } => {
+                    host.unsaved_grants.insert((owner, number.0));
+                    if self.machines.iter().any(|m| m.asleep && m.owner == Some(owner)) {
+                        self.broke("lent-to-a-sleeper", || format!("owner {owner:x} grant {}", number.0));
+                    }
+                }
                 Reply::Adopted { number } => drop(host.adopted.insert((owner, number.0))),
                 Reply::Renewed { number } => drop(host.renewed.insert((owner, number.0))),
                 Reply::Apply { seq } => drop(host.applying.insert(owner, (seq.0, false))),

@@ -39,9 +39,10 @@ enum Fault {
     Reboot,
     AtRelease,
     Planned,
+    Sleep,
 }
 
-const TROUBLES: [Fault; 8] = [Fault::AtRelease, Fault::Planned, Fault::Reboot, Fault::Client, Fault::Server, Fault::Cut, Fault::Silent, Fault::LoseReplies];
+const TROUBLES: [Fault; 9] = [Fault::AtRelease, Fault::Planned, Fault::Sleep, Fault::Reboot, Fault::Client, Fault::Server, Fault::Cut, Fault::Silent, Fault::LoseReplies];
 
 /// What a program probably has at a descriptor.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -149,6 +150,7 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
                 Fault::Server => What::KillServer { down_ms: faults.pick(&[5, 200, 2_000]) },
                 Fault::AtRelease => What::KillServerAtRelease { down_ms: faults.pick(&[5, 200, 2_000]) },
                 Fault::Planned => What::StopServer { down_ms: faults.pick(&[5, 200, 2_000]) },
+                Fault::Sleep => What::Sleep { machine, ms },
                 Fault::Cut => What::Link { machine, state: LinkState::Cut, ms },
                 Fault::Silent => What::Link { machine, state: LinkState::Silent, ms },
                 Fault::LoseReplies => What::Link { machine, state: LinkState::LoseReplies, ms },
