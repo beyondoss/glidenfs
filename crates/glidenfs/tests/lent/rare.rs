@@ -1545,6 +1545,10 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "left" => super::left::written(&dir.join("e").join("left")),
         "signalled" => super::signalled::program(dir),
         "backlog" => super::left::backlog(dir),
+        "stopped" => super::stopped::written(dir),
+        "stopped-idle" => super::stopped::idle(dir),
+        "stopped-entries" => super::stopped::entries(dir),
+        "stopped-bytes" => super::stopped::bytes(dir),
         "cut-off" => super::left::cut_off(&dir.join("e").join("cut-off")),
         "before-restarts" => {
             fs::create_dir(in_a("restarted")).and_then(|()| borrow(&in_a("restarted")))

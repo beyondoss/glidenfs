@@ -174,15 +174,15 @@ pub enum Failed {
 
 /// Have the mount of `device` served until it is unmounted or something
 /// fails, which `over` then hears. `serving` is called once what a program asks
-/// is about to be answered.
+/// is about to be answered. The mount is put in `leaving` once it is made.
 pub(crate) fn work(
     device: &Arc<Device>,
     settings: &Settings,
     serving: impl FnOnce(),
     over: &Arc<End>,
+    leaving: &Arc<OnceLock<Arc<Mount>>>,
 ) -> Result<(), Failed> {
-    let leaving = Arc::new(OnceLock::<Arc<Mount>>::new());
-    let (left, over) = (Arc::clone(&leaving), Arc::clone(over));
+    let (left, over) = (Arc::clone(leaving), Arc::clone(over));
     let end = End::new(move |why: io::Result<()>| {
         if why.is_ok()
             && let Some(mount) = left.get()

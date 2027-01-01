@@ -272,6 +272,7 @@ dependencies = [
  "glidenfs-kernels",
  "glidenfs-wire",
  "rustix",
+ "signal-hook",
 ]
 
 [[package]]
