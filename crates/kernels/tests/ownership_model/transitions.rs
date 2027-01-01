@@ -1906,7 +1906,8 @@ impl World {
     fn opened_here(&mut self, s: &Scenario, h: usize) {
         // A later mount has only what it looks up, and a program looks a file
         // up to open it: by a name that moved, only until it moves.
-        let found = s.opens_of[h]
+        let found = s
+            .opens_of(h)
             .filter(|_| s.moves_away.is_some() && self.holders[h].mount > 1)
             .map_or(0, links_to);
         let gone = (0..LINKS.len())
