@@ -49,7 +49,7 @@ impl Call {
         let (outcome, op) = (Some(Outcome::Ok), Op::Copied);
         let quiet = (false, false, false, false, false, 0);
         let (after_kill, in_kill, in_copy, in_client_kill, given_up, unsure) = quiet;
-        Self { program, id: 0, op, outcome, machine, asked: at, answered: at, after_kill, in_kill, in_copy, in_client_kill, given_up, unsure }
+        Self { program, id: 0, op, outcome, machine, asked: at, answered: usize::MAX, after_kill, in_kill, in_copy, in_client_kill, given_up, unsure }
     }
 
     /// The orders of this call that explain its answer: the disk after each.
