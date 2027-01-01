@@ -149,10 +149,12 @@ a call told to wait leaves the room of its grants as it was).
 | `own_renewed_before_gone` | `renewal_of_a_grant_gone` | nothing forbidden happened | 0 |
 | `own_welcome_compares_nothing` | `crash_and_a_lost_message` | never reaches "a HELLO's answer names a grant whose reply was lost" (no property breaks) | 23 |
 
-Caught only because a witness is never reached: `mut_ownership_sleep_outlives_boot`
-(the folder is never lent to the booted mount) and
-`mut_ownership_stale_move_answered` (the move never reads its name again). The
-model has no property for what a stale answer to a move would do.
+Three are caught only because a witness is never reached, no property breaking:
+`mut_ownership_sleep_outlives_boot` (the folder is never lent to the booted
+mount), `own_welcome_compares_nothing` (no HELLO's answer names a grant whose
+reply was lost) and `mut_ownership_stale_move_answered` (the move never reads
+its name again). The model has no property for what a stale answer to a move
+would do.
 
 ## Not covered
 
