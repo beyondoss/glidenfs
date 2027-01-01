@@ -4,7 +4,7 @@
 use glidenfs_kernels::ownership::{
     GrantId, Node, OwnerId,
     holder::{Due, link_sends},
-    server::Server,
+    server::{Log, Server},
 };
 
 /// Whether a link may send `due`, or with `None` a GRANT, a RELEASE or a
@@ -44,12 +44,16 @@ pub fn grant_lists(
     (reclaiming && !grace).then_some("no wait for reclaims is said while one lasts")
 }
 
-/// Whether the server may answer STALE for the grant: the table has it no more.
+/// Whether the server may answer STALE for the grant: the table has it no more,
+/// or its owner is being ended or is overdue, and is told nothing that lets it
+/// answer alone.
 pub fn stale_is_so(table: &Server, owner: OwnerId, number: GrantId) -> bool {
-    !table
+    let held = table
         .grants
         .iter()
-        .any(|grant| grant.owner == owner && grant.number == number)
+        .any(|grant| grant.owner == owner && grant.number == number);
+    let over = |log: &Log| log.owner == owner && (log.ending || log.fenced.is_some());
+    !held || table.logs.iter().any(over)
 }
 
 /// Whether a holder may be told its log has run, or is saved, up to `upto`:
