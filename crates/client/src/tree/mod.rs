@@ -19,6 +19,7 @@ use crate::{
     kept::{Kept, Records, Slot},
 };
 use effect::Role;
+use glidenfs_kernels::ownership::parents::may_claim;
 use glidenfs_kernels::ownership::{GrantId, Node as Chain, NodeId, Position, valid};
 use glidenfs_wire::{
     attr::{Attr, FileType, Time},
@@ -495,7 +496,7 @@ impl Tree {
     pub fn is_fresh(&self, node: NodeId, grant: GrantId) -> bool {
         self.nodes
             .get(&node)
-            .is_some_and(|k| k.fresh == Some(grant))
+            .is_some_and(|k| may_claim(k.fresh, grant))
     }
 
     /// The attributes of `node` are right under `grant`.

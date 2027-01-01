@@ -2073,6 +2073,15 @@ lapsed, not ended. A grant made to a lapsed owner makes it live again. The row
 of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
+**A restart that lends no more** (the export now squashes ids or forces one)
+keeps the saved grants and asks each back (`server::reload`): a holder answers
+alone until it hears so, and nobody else is served under its grant until it is
+back or its lease is over. Nothing new is lent. What the holder changed under
+the grant is applied with the ids it named.
+
+Nothing is lent while State still waits for a reclaim, whether or not the
+ownership table knows of the restart: a server with no table of its own would
+otherwise lend over an open or lock not yet given back.
 
 **A saved table is always read back.** The table holds at most 1,024 grants,
 2^20 folders in their chains together and 4,096 logs (a grant past either of
@@ -2472,12 +2481,17 @@ index is taken back as if the file were in it.
   removes a last name taken. A plain request of the holder's that gives a name
   in a folder under a grant (in any folder, if the folder cannot be placed), or
   a folder its log moves during the walk, gives that index up for good.
+* **Changes beside a walk.** A rename or link is counted from before it reaches
+  the disk until it is in the index, and a walk does not end while one is
+  (`index::walk`): a complete index never lacks a name the disk has.
 * **Order.** An index rules a grant out only once its walk has ended, so the
   holder's first reach of a file cannot overlap a plain request admitted
   without recall: a file the index lacks is not under the folder.
 * **Checked.** What an index answers is [`parents::answer`](crates/kernels/src/ownership/parents.rs)
   (Verus), and the model takes every answer it can give with the folder's files
-  listed. That a complete index does list them is tested, not proven:
+  listed. That a walk does not end beside a change is modelled
+  ([`index_model.rs`](crates/kernels/tests/index_model.rs)). That a complete
+  index does list them is otherwise tested, not proven:
   walk steps with the log applied between a step's read and its end.
 * **What stays.** While such a request runs, no new folder is lent. Each asks
   the table, not the copy of the grants, while another owner holds one.
@@ -2508,6 +2522,13 @@ until a name in the folder moves or goes or the grant ends.
   holders whose folders are too large to index would wait for each other until
   their grants ended. A file with more names than one, one with no name left and
   one the mount knows no name of are not placed this way, and can still wait so.
+  While the server waits for reclaims, a page is taken at once
+  ([`grace::Request::Held`](crates/kernels/src/grace.rs), Verus): nothing is
+  lent in that time, so the grant stood before the restart and has kept every
+  other client out. It is not new state, and a file the server cannot place is
+  opened with the user's permission without waiting for other grants
+  (`adopts`). Were either to wait, a reclaim that waits for this grant and this
+  page would wait for each other until grace ran out.
   The holder then looks each file it handed over up by name, on a thread
   nothing waits for: a listing does not tell the server which folder a file is
   in, and beside an open file it cannot place it lends nobody anything.

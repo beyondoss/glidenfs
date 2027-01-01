@@ -59,6 +59,7 @@ impl Files<'_> {
             length,
             write,
             reclaim,
+            held: false,
         };
         let op = match args.owner {
             args::LockOwner::Named(owner) => Op::LockTest {

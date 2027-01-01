@@ -261,6 +261,15 @@ impl Book {
     }
 }
 
+/// What a request for an open or a lock asks of grace.
+pub(crate) fn asked(reclaim: bool, held: bool) -> Request {
+    match (reclaim, held) {
+        (true, _) => Request::Reclaim,
+        (false, true) => Request::Held,
+        (false, false) => Request::New,
+    }
+}
+
 impl<T: Types> State<T> {
     /// Whether a confirmed, or confirming, client is `owner`'s.
     fn has_place(&self, owner: &Vec<u8>) -> bool {
@@ -295,9 +304,9 @@ impl<T: Types> State<T> {
 
     /// May `client` be given state now? `Ok(true)` when its record must first
     /// be made eligible (§8.4.3: on disk before the first new state).
-    fn grace_verdict(&self, client: ClientId, reclaim: bool, now: u64) -> Result<bool, Status> {
+    fn grace_verdict(&self, client: ClientId, request: Request, now: u64) -> Result<bool, Status> {
         let c = self.clients.get(client).ok_or(Status::StaleClientId)?;
-        let pending = reclaim
+        let pending = request == Request::Reclaim
             && now < self.book.deadline
             && self
                 .book
@@ -308,11 +317,6 @@ impl<T: Types> State<T> {
             complete: c.complete,
             pending,
             waiting: self.book.waiting(),
-        };
-        let request = if reclaim {
-            Request::Reclaim
-        } else {
-            Request::New
         };
         match grace::admit(who, request) {
             Admission::NoGrace => Err(Status::NoGrace),
@@ -331,7 +335,7 @@ impl<T: Types> State<T> {
     /// reclaim. For the OPEN claims a server refuses without asking State for
     /// anything (§18.16.3).
     pub fn grace_refusal(&self, now: u64, client: ClientId, reclaim: bool) -> Option<Status> {
-        self.grace_verdict(client, reclaim, now).err()
+        self.grace_verdict(client, asked(reclaim, false), now).err()
     }
 
     /// Whether a grant to `client` would first write its record. A server
@@ -339,7 +343,7 @@ impl<T: Types> State<T> {
     pub fn records_first(&self, now: u64, client: ClientId) -> bool {
         // `record_eligible` writes again while a record is on its way to disk.
         let writing = self.clients.get(client).is_some_and(|c| c.busy.is_some());
-        writing || matches!(self.grace_verdict(client, false, now), Ok(true))
+        writing || matches!(self.grace_verdict(client, Request::New, now), Ok(true))
     }
 
     /// What grace alone answers this request (§8.4.2.1), before anything else
@@ -348,9 +352,9 @@ impl<T: Types> State<T> {
         &self,
         now: u64,
         client: ClientId,
-        reclaim: bool,
+        request: Request,
     ) -> Option<Next<T>> {
-        self.grace_verdict(client, reclaim, now)
+        self.grace_verdict(client, request, now)
             .err()
             .map(Next::fail)
     }
@@ -364,15 +368,16 @@ impl<T: Types> State<T> {
         ctx: &mut Ctx<T>,
         key: Key,
         client: ClientId,
-        reclaim: bool,
+        request: Request,
     ) -> Option<Next<T>> {
         // A record being written is not yet what it will say: decide again
         // once it is.
-        if !reclaim && self.clients.get(client).is_some_and(|c| c.busy.is_some()) {
+        if request != Request::Reclaim && self.clients.get(client).is_some_and(|c| c.busy.is_some())
+        {
             self.release(ctx, key);
             return Some(self.write_record_first(ctx, key, client, Kind::Eligible));
         }
-        match self.grace_verdict(client, reclaim, ctx.now) {
+        match self.grace_verdict(client, request, ctx.now) {
             Err(status) => Some(Next::fail(status)),
             Ok(true) => {
                 self.release(ctx, key);
@@ -385,7 +390,7 @@ impl<T: Types> State<T> {
                 // With nothing held yet, this grant is what the record stands
                 // on: should it and every other such grant fail, the last one
                 // takes the record back.
-                if !reclaim
+                if request != Request::Reclaim
                     && !self.has_state(client)
                     && let Some(req) = self.requests.get_mut(key)
                 {

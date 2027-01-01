@@ -1,0 +1,17 @@
+A walk ends while a change is between the disk and the index.
+verus: refused
+binary: index_model a_complete_index_misses_no_name
+red: a complete index lists the file
+diff --git a/crates/kernels/src/ownership/index.rs b/crates/kernels/src/ownership/index.rs
+index dd60ff87..65eb0beb 100644
+--- a/crates/kernels/src/ownership/index.rs
++++ b/crates/kernels/src/ownership/index.rs
+@@ -73,7 +73,7 @@ pub fn walk(at: Walk, what: Walked, changing: bool) -> (result: Walk)
+             at
+         },
+         Walked::Ended => if matches!(at, Walk::Reading) {
+-            if changing {
++            if false {
+                 // One more step, which finds nothing and ends it.
+                 Walk::Waiting
+             } else {

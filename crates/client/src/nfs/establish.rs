@@ -14,7 +14,7 @@ use crate::log;
 use crate::sync::lock;
 use glidenfs_kernels::{
     opcode::OpCode,
-    reopen::{Refused, reclaim_refused},
+    reopen::{Refused, refused_at},
 };
 use glidenfs_wire::{
     status::{BAD_SESSION, COMPLETE_ALREADY, DELAY, OK, STALE_CLIENT},
@@ -516,15 +516,15 @@ impl Client {
             Err(e @ Error::Status { op, status }) => {
                 let locked = open.locks.iter().any(|owner| !owner.held.is_empty());
                 // A lock that would not come back is a loss, whatever it said.
-                match reclaim_refused(status.0, locked) {
-                    Refused::Reopen if op == OpCode::Open => {
+                match refused_at(status.0, op == OpCode::Open, locked) {
+                    Refused::Reopen => {
                         self.store.change_open(open.id, &mut |now| {
                             now.state = OpenState::Reopen;
                             // Their stateids went with the client.
                             now.locks.clear();
                         })?;
                     }
-                    Refused::Reopen | Refused::Lost => {
+                    Refused::Lost => {
                         self.mark_lost(open.id, format_args!("not reclaimed: {e}"));
                     }
                 }

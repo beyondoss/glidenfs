@@ -183,6 +183,9 @@ pub enum Op<T: Types> {
         share: Share,
         /// CLAIM_PREVIOUS.
         reclaim: bool,
+        /// The client's mount already holds this open under a lent folder
+        /// ([`Request::Held`](glidenfs_kernels::grace::Request::Held)).
+        held: bool,
     },
     /// CLOSE.
     Close {
@@ -214,6 +217,8 @@ pub enum Op<T: Types> {
         write: bool,
         /// A reclaim.
         reclaim: bool,
+        /// As [`Op::OpenFh`]'s.
+        held: bool,
     },
     /// LOCKT.
     LockTest {

@@ -314,6 +314,7 @@ impl Ownership {
                 revoked,
                 stale: table.moved != moved,
                 free,
+                grace: export.core.in_grace(),
             };
             let out = table.step(event, now);
             if let Reply::Refused(reason) = out.reply {

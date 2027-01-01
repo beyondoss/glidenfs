@@ -91,7 +91,7 @@ pub open spec fn refused_for(s: Server, ask: Ask, reason: Reason, now: Millis) -
                 is Some || s.logs@[i].unsaved || s.logs@[i].ending || s.logs@[i].fenced is Some
                 || !s.logs@[i].heard || s.logs@[i].boot != ask.boot),
         Reason::Moved => ask.stale,
-        Reason::Grace => s.grace,
+        Reason::Grace => s.grace || ask.grace,
         Reason::Share => holding(s.grants@, ask.principal) >= CLIENT_GRANTS || {
             let own = kept_by(s.grants@, s.rooms@, ask.principal);
             half_spent(ask.free, Disk { blocks: capped(own.0), inodes: capped(own.1) })
@@ -139,6 +139,9 @@ pub struct Ask {
     pub moving: Vec<Node>,
     pub taking: Vec<Node>,
     pub revoked: bool,
+    /// State still waits for somebody to reclaim: what it has yet to be given
+    /// back is in no list of what is used.
+    pub grace: bool,
     pub stale: bool,
     pub free: Disk,
 }
@@ -257,6 +260,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
             <= ask.free.inodes,
         result.1 matches Reply::Granted { number, depth, .. } ==> number.0 > s.last.0
             && result.0.last == number && live(result.0, ask.owner, number) && !s.grace
+            && !ask.grace
             && !ask.revoked && !asleep(s.sleeping@, ask.owner) && s.grants@.len() < MAX_GRANTS
             && !ask.stale && !passes(ask.taking@, ask.chain@) && 1 <= depth <= ask.chain@.len() && (forall|i: int|
             0 <= i < s.grants@.len() ==> !crate::ownership::overlapping(
@@ -311,7 +315,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         // A name is being taken in a folder on the way: what is asked for may
         // be what it names by now.
         Some(Reason::Moving)
-    } else if s.grace {
+    } else if s.grace || ask.grace {
         Some(Reason::Grace)
     } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS || client_spent(ask.free, own) {
         Some(Reason::Share)
