@@ -695,6 +695,86 @@ fn refused_writeback(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The platform's two commands of the real `glidenfs-client`, as a program
+/// that snapshots the machine runs them: their exit codes, and the mounts named
+/// on standard output.
+fn commanded(dir: &Path, stuck: &Server, other: &Server) -> io::Result<()> {
+    let program = Path::new(env!("CARGO_BIN_EXE_glidenfs")).with_file_name("glidenfs-client");
+    check(
+        || format!("build it first: cargo build -p glidenfs-client ({program:?})"),
+        program.exists(),
+    )?;
+    folders(dir, 2)?;
+    let socket = dir.join("control");
+    let mut process = Command::new(&program).arg("serve").arg(&socket).spawn()?;
+    until("listening", || socket.exists())?;
+    let run = |args: &[&str]| -> io::Result<(Option<i32>, String)> {
+        let (command, rest) = args.split_first().ok_or(io::ErrorKind::InvalidInput)?;
+        let done = Command::new(&program)
+            .arg(command)
+            .arg(&socket)
+            .args(rest)
+            .stderr(Stdio::inherit())
+            .output()?;
+        let out = String::from_utf8_lossy(&done.stdout).into_owned();
+        Ok((done.status.code(), out))
+    };
+    let expect = |args: &[&str], code: i32, out: &str| -> io::Result<()> {
+        let done = run(args)?;
+        check(
+            || format!("{args:?} ended {done:?}, not {code} with {out:?}"),
+            done == (Some(code), out.to_owned()),
+        )
+    };
+    let served = |name: &str| -> io::Result<()> {
+        (0..2).try_for_each(|n| {
+            let mut file = File::create(target(dir, n).join(name))?;
+            file.write_all(b"served")?;
+            file.sync_all()
+        })
+    };
+    for (n, server) in [(0, stuck), (1, other)] {
+        let at = target(dir, n);
+        let ring = dir.join(format!("ring{n}"));
+        let (at, ring) = (at.to_string_lossy(), ring.to_string_lossy());
+        let address = server.address().to_string();
+        expect(&["add", &at, &address, "v000", &ring], 0, "")?;
+    }
+    served("before")?;
+    // Asleep and woken as the one that slept, then as a copy.
+    for woke in ["same", "copy"] {
+        expect(&["prepare-sleep", "30"], 0, "")?;
+        expect(&["woke", woke], 0, "")?;
+        served(woke)?;
+    }
+    // One server says nothing: only its mount is named, within the time.
+    stuck.freeze(true)?;
+    let named = format!("{}\n", target(dir, 0).display());
+    let began = Instant::now();
+    let slept = expect(&["prepare-sleep", "3"], 1, &named);
+    let took = began.elapsed();
+    let woken = expect(&["woke", "same"], 0, "");
+    stuck.freeze(false)?;
+    slept?;
+    woken?;
+    check(
+        || format!("3 s were given and {took:?} taken"),
+        took < Duration::from_secs(25),
+    )?;
+    served("after")?;
+    // Nothing is said of any mount.
+    expect(&["woke", "perhaps"], 2, "")?;
+    expect(&["prepare-sleep", "soon"], 2, "")?;
+    for n in 0..2 {
+        expect(&["remove", &target(dir, n).to_string_lossy()], 0, "")?;
+    }
+    process.kill()?;
+    process.wait()?;
+    expect(&["woke", "copy"], 2, "")?;
+    println!("MOUNTS the platform's commands: all said yes, or the mount that did not was named");
+    Ok(())
+}
+
 fn parent() -> io::Result<()> {
     let server = Server::lending("mounts")?;
     let base = server.root().with_extension("mounts");
@@ -709,6 +789,7 @@ fn parent() -> io::Result<()> {
     upgraded(&each("upgrade")?, &server)?;
     let stuck = Server::lending("mounts-stuck")?;
     frozen(&each("frozen")?, &stuck, &server)?;
+    commanded(&each("commands")?, &stuck, &server)?;
     let cross = std::env::var_os(CROSS).is_some();
     // Servers that lend nothing: a lent file's write is answered from the log.
     let (stuck, other) = (Server::new("mounts-held")?, Server::new("mounts-by")?);

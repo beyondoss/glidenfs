@@ -140,27 +140,47 @@ server does not have yet, and a snapshot copies them. Only one machine may
 send them. The client tells its programs about changes it has to drop, but
 only the platform knows which machine is which.
 
-It speaks to a mount through [`Platform`](crates/client/src/platform.rs),
-which is a Rust API: `glidenfs-client` has no command for it yet.
+Tell every mount of a client process with its two commands, run as root or as
+the client's user:
 
-**Before a snapshot**, call `prepare_sleep` and wait for `true`. Then nothing
+```sh
+glidenfs-client prepare-sleep SOCKET 30   # before a snapshot; 30 is seconds
+glidenfs-client woke SOCKET same          # after a restore; or: copy
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Every mount said yes |
+| 1 | Some mount did not. Their mount points are on standard output, one to a line |
+| 2 | Nothing is known of any mount: a wrong command, no client at `SOCKET`, or no answer in time |
+
+Treat 1 and 2 after `prepare-sleep` as `false` below. The command speaks to the
+mounts the process has when it runs, so add none between it and the snapshot.
+A sleep stands until `woke`, also after a failed `prepare-sleep`: if you take
+no snapshot, run `woke SOCKET same`.
+
+A program that holds the mount itself uses
+[`Platform`](crates/client/src/platform.rs), whose `prepare_sleep` and `woke`
+the commands call. Give `mount::platform` the same `Snapshots` as the mount.
+
+**Before a snapshot**, run `prepare-sleep` and wait for exit 0. Then nothing
 is unsent and no folder is lent, so a copy has nothing to lose. After `false`
 the snapshot is still usable, but every copy drops the changes that were
 unsent, and the next `fsync` or `close` of those files fails with `EIO`.
 
-**After every restore**, call `woke` within 5 seconds:
+**After every restore**, run `woke` within 5 seconds:
 
-| What happened | Call |
+| What happened | Run |
 | --- | --- |
-| The machine never ran again after the snapshot, and this is the only machine started from it | `woke(false)` |
-| The original ran on, even briefly, and then died | `woke(true)` |
-| The original is still running | `woke(true)` |
-| Several machines start from one snapshot | `woke(true)` in each |
-| You do not know | `woke(true)` |
+| The machine never ran again after the snapshot, and this is the only machine started from it | `woke SOCKET same` |
+| The original ran on, even briefly, and then died | `woke SOCKET copy` |
+| The original is still running | `woke SOCKET copy` |
+| Several machines start from one snapshot | `woke SOCKET copy` in each |
+| You do not know | `woke SOCKET copy` |
 
-Call `woke(false)` only in the first row. A machine brought back from an older
+Say `same` only in the first row. A machine brought back from an older
 snapshot after its host was lost is the second row: it ran on after the
-snapshot. Told `woke(false)` there, the client takes itself for a copy when the
+snapshot. Told `same` there, the client takes itself for a copy when the
 server shows changes it never made, and says so in its log. It cannot see
 this of two machines that run at once from one address: they can lose changes
 that `fsync` reported as saved.

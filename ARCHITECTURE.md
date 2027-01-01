@@ -2851,6 +2851,9 @@ init that offers the same two words will do. The client says
 `SOCK_SEQPACKET` message a command and one an answer, as the server's is
 ([`unix.rs`](crates/wire/src/unix.rs)). `add`, `remove` and `unmount` (every mount) are idempotent, each
 on a thread of its own, so one that waits for its server holds up no other.
+`prepare-sleep` and `woke` say the platform's word to every mount at once, one
+word at a time for the process, and answer with the mounts that did not say
+yes. Exit codes: DEPLOYMENT.md, "Snapshot or fork a client machine".
 
 **Upgrade.** Under systemd a restart of the service is the upgrade: the new
 binary starts with what is stored. With no store,

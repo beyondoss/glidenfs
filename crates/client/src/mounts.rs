@@ -10,6 +10,7 @@ use crate::{
     log, mount,
     mount::{FUSE, Failed, Mount, Settings, Snapshots},
     nfs::Route,
+    platform::Platform,
     pool::{self, End},
     service::{self, Store},
     sync::lock,
@@ -221,6 +222,9 @@ pub struct Mounts {
     live: Mutex<HashMap<PathBuf, Live>>,
     /// Targets being mounted on.
     adding: Mutex<HashSet<PathBuf>>,
+    /// Held while the platform's word is said: a mount's page takes one thing
+    /// at a time.
+    saying: Mutex<()>,
     /// A byte for each mount thread that ends.
     ended: (UnixStream, UnixStream),
 }
@@ -277,6 +281,7 @@ impl Mounts {
             store: Arc::new(store),
             live: Mutex::default(),
             adding: Mutex::default(),
+            saying: Mutex::default(),
             ended,
         })
     }
@@ -484,6 +489,60 @@ impl Mounts {
         };
         lock(&self.live).insert(target, live);
         Ok(())
+    }
+
+    /// Have every mount send what it holds and borrow no more
+    /// ([`Platform::prepare_sleep`]): the targets of those that did not within
+    /// `patience`. A mount added afterwards has not heard of it.
+    pub fn prepare_sleep(&self, patience: Duration) -> io::Result<Vec<PathBuf>> {
+        self.say_all(|platform| platform.prepare_sleep(patience))
+    }
+
+    /// Tell every mount the machine resumed, as the one that slept or as a copy
+    /// ([`Platform::woke`]): the targets of those that did not take the word.
+    pub fn woke(&self, copy: bool) -> io::Result<Vec<PathBuf>> {
+        self.say_all(|platform| platform.woke(copy).map(|()| true))
+    }
+
+    /// `say` to every mount at once, and the targets of those that did not say
+    /// yes.
+    fn say_all(
+        &self,
+        say: impl Fn(&Platform) -> io::Result<bool> + Sync,
+    ) -> io::Result<Vec<PathBuf>> {
+        let _one = lock(&self.saying);
+        let mounts: Vec<(PathBuf, Arc<Device>, Snapshots)> = lock(&self.live)
+            .iter()
+            .map(|(target, live)| {
+                let snapshots = live.spec.settings.snapshots.clone();
+                (target.clone(), Arc::clone(&live.device), snapshots)
+            })
+            .collect();
+        let one = |(target, device, snapshots): &(PathBuf, Arc<Device>, Snapshots)| {
+            let said = mount::platform(device.descriptors().1, snapshots).and_then(|p| say(&p));
+            match said {
+                Ok(true) => None,
+                Ok(false) => Some(target.clone()),
+                Err(e) => {
+                    log(format_args!("{}: {e}", target.display()));
+                    Some(target.clone())
+                }
+            }
+        };
+        let one = &one;
+        thread::scope(|scope| {
+            let asked = mounts
+                .iter()
+                .map(|mount| thread::Builder::new().spawn_scoped(scope, move || one(mount)))
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut refused = Vec::new();
+            for answer in asked {
+                let answer = answer.join();
+                refused.extend(answer.map_err(|_| io::Error::other("a mount's word panicked"))?);
+            }
+            refused.sort();
+            Ok(refused)
+        })
     }
 
     /// Unmount `target`, send and give back what it holds, and forget it. One
