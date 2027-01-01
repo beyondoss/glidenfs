@@ -30,6 +30,8 @@ struct Call {
     /// The server was killed by the time it was answered; and the client had it down, or did not know it had been, for some of the time the call was out.
     after_kill: bool,
     in_kill: bool,
+    /// Its machine went on as a copy while it was out.
+    in_copy: bool,
     /// The client on its machine was killed while it was out.
     in_client_kill: bool,
     /// So often that the client takes it for what kills it, and makes it no more.
@@ -42,6 +44,14 @@ struct Call {
 const EIO: i32 = 5;
 
 impl Call {
+    /// [`Op::Copied`], at `at`.
+    fn lost_locks(program: u8, machine: u8, at: usize) -> Self {
+        let (outcome, op) = (Some(Outcome::Ok), Op::Copied);
+        let quiet = (false, false, false, false, false, 0);
+        let (after_kill, in_kill, in_copy, in_client_kill, given_up, unsure) = quiet;
+        Self { program, id: 0, op, outcome, machine, asked: at, answered: at, after_kill, in_kill, in_copy, in_client_kill, given_up, unsure }
+    }
+
     /// The orders of this call that explain its answer: the disk after each.
     fn after(&self, disk: &Disk) -> Vec<Disk> {
         let with = |done: &dyn Fn(&mut Disk) -> bool| {
@@ -58,12 +68,23 @@ impl Call {
         let repeats =
             matches!(self.op, Op::Lookup { .. } | Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } | Op::Size { .. } | Op::List { .. });
         let append = matches!(self.op, Op::Write { open, .. } if disk.appends(open));
+        // A copy's calls out over the snapshot, likewise. ARCHITECTURE.md: "A call out when the snapshot was taken is never sent on the
+        // original's session again [...]: one that may be made twice is made anew on the copy's session, and any other fails to its caller".
+        if failed && self.in_copy && !repeats {
+            return either();
+        }
         if failed && (self.in_kill && (!repeats || append) || self.in_client_kill && append || self.given_up) {
             return either();
         }
         // A file that had no name does not survive the server, but through a clean stop. Closing it lets go of nothing.
         let failed = failed || outcome == Outcome::Errno(ESTALE) && matches!(self.op, Op::Size { .. });
         if failed && self.after_kill && self.op.open().is_some_and(|open| disk.unnamed(open)) {
+            let lets_go = matches!(self.op, Op::Close { .. } | Op::Flush { .. });
+            return with(&|d| !lets_go || d.done(self.machine, self.program, self.id, self.op)).into_iter().collect();
+        }
+        // ARCHITECTURE.md, on a copy: "costs the locks and not the other opens [...] An open with a locked range is marked lost and counted:
+        // another may have been given the range."
+        if failed && self.op.open().is_some_and(|open| disk.lost(self.program, open)) {
             let lets_go = matches!(self.op, Op::Close { .. } | Op::Flush { .. });
             return with(&|d| !lets_go || d.done(self.machine, self.program, self.id, self.op)).into_iter().collect();
         }
@@ -83,6 +104,9 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
     let mut waiting: [Option<(u64, Op, usize, bool)>; CALLERS] = [None; CALLERS];
     let mut kills = Vec::new();
     let mut stops = Vec::new();
+    let mut copies = Vec::new();
+    // A program with a call out when its machine was copied loses its locks once that call is over.
+    let mut copied = [false; CALLERS];
     let mut client_kills = Vec::new();
     let mut boots = [0_u8; MACHINES as usize];
     // Calls that end when their machine, up again, has first been answered: the server then has nothing left of what it was before.
@@ -109,10 +133,26 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                     answered: at,
                     after_kill: !kills.is_empty(),
                     in_kill: down || kills.iter().chain(&stops).any(|k| *k > asked),
+                    in_copy: copies.iter().any(|&(machine, k)| machine == program % MACHINES && k > asked),
                     unsure: 0,
                     in_client_kill: deaths > 0,
                     given_up: deaths >= GIVEN_UP,
                 });
+                if std::mem::take(&mut copied[usize::from(program)]) {
+                    let machine = program % MACHINES + MACHINES * boots[usize::from(program % MACHINES)];
+                    calls[usize::from(program)].push(Call::lost_locks(program, machine, at));
+                }
+            }
+            Event::Copied { machine, .. } => {
+                copies.push((machine, at));
+                for program in (0..PROGRAMS).filter(|p| p % MACHINES == machine) {
+                    if waiting[usize::from(program)].is_some() {
+                        copied[usize::from(program)] = true;
+                    } else {
+                        let machine = machine + MACHINES * boots[usize::from(machine)];
+                        calls[usize::from(program)].push(Call::lost_locks(program, machine, at));
+                    }
+                }
             }
             Event::WentDown { machine, .. } => {
                 let n = usize::from(machine);
@@ -132,6 +172,7 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                             after_kill: false,
                             in_kill: false,
                             in_client_kill: false,
+                            in_copy: false,
                             given_up: false,
                             unsure: 0,
                         });

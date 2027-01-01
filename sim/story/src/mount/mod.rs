@@ -36,9 +36,20 @@ pub enum What {
     /// The server is stopped as a planned one is, and the next takes up what
     /// it saved.
     StopServer { down_ms: u32 },
-    /// The machine's mount is told it is to sleep, and `ms` later that it woke.
-    Sleep { machine: u8, ms: u32 },
+    /// The machine's mount is told it is to sleep, and `ms` later that it woke, as `wake` says.
+    Sleep { machine: u8, ms: u32, wake: Wake },
     Link { machine: u8, state: LinkState, ms: u32 },
+}
+
+/// What a machine that slept wakes as. It is copied only once its mount has said it slept.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Wake {
+    /// The one that slept.
+    Same,
+    /// A copy of it, restored from a snapshot, and the platform says so.
+    Copy,
+    /// A copy that nobody tells anything: it sees its generation counter move.
+    CopyUntold,
 }
 
 /// What a program does. `name` is `folder * NAMES + name in it`.
@@ -90,6 +101,8 @@ pub enum Op {
     Fold { folder: u8 },
     /// Never asked: the program died with its machine, and its locks go.
     Gone,
+    /// Never asked: the program goes on in a copy of its machine, and its locks are lost.
+    Copied,
 }
 
 impl Op {
@@ -143,6 +156,8 @@ pub enum Event {
     ServerResumed { at_us: u64 },
     /// The machine's mount said it has given everything back, and later woke.
     Slept { machine: u8, at_us: u64 },
+    /// What slept goes on as a copy from now.
+    Copied { machine: u8, at_us: u64 },
     Link { machine: u8, state: LinkState, at_us: u64 },
     /// The acts are over: what follows looks at everything, from each machine.
     Looking { at_us: u64 },
