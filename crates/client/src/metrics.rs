@@ -29,6 +29,11 @@ const ERRNOS: &[(Errno, &str)] = &names!(Errno:
     NOSYS NOTEMPTY NODATA RANGE OPNOTSUPP STALE DQUOT DEADLK
 );
 
+/// An operation's name, as the metrics and the log say it.
+pub(crate) fn op_name(opcode: u32) -> String {
+    named(OPS, Op(opcode).at())
+}
+
 /// The label of `at` in `table`, or `other` past it.
 fn named<T>(table: &[(T, &str)], at: usize) -> String {
     let name = table.get(at).map_or("other", |(_, name)| name);
@@ -92,15 +97,7 @@ impl Label for On {
     }
 
     fn value(at: usize) -> Option<String> {
-        [
-            "running",
-            "lent_folder",
-            "server_later",
-            "kernel_pages",
-            "log_unsent",
-        ]
-        .get(at)
-        .map(|&on| on.to_owned())
+        On::NAMES.get(at).map(|&on| on.to_owned())
     }
 }
 
@@ -151,6 +148,9 @@ glidenfs_wire::metrics! {
         pub(crate) errors: By<Op, By<Given, By<Side>>> =
             "glidenfs_client_errors_total",
             "Calls a program had answered with an error. from says who decided it: client, here, or server, passed on. noent from lookup is normal; stale, io or nospc are faults.";
+        pub(crate) unknown: By<Op> =
+            "glidenfs_client_unknown_outcome_total",
+            "Calls answered EIO though nobody knows whether they happened. Healthy is flat; each is in the log with its file.";
         pub(crate) calls: By<Op, By<At, Histogram>> =
             "glidenfs_client_call_seconds",
             "From a program's call being read to its answer. at=here never asked the server.";

@@ -1,7 +1,7 @@
 Any signal ends a waiting call: a program with a timer gets EINTR.
 lent: signalled
 diff --git a/crates/client/src/fuse/signals.rs b/crates/client/src/fuse/signals.rs
-index c35ff36a..7860fca2 100644
+index 2dfbc55e..e99f1636 100644
 --- a/crates/client/src/fuse/signals.rs
 +++ b/crates/client/src/fuse/signals.rs
 @@ -8,7 +8,7 @@ const KILL_BIT: u64 = 1 << 8;
@@ -12,4 +12,4 @@ index c35ff36a..7860fca2 100644
 +    opcode == opcode::SETLKW || being_killed(pid) || pid != 0
  }
  
- /// The kernel marks SIGKILL pending for every signal that ends a program
+ /// Whether the program of thread `pid` is seen to be killed, for one the

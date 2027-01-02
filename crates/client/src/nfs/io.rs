@@ -219,7 +219,7 @@ impl Client {
             let held = self.target(open)?;
             let ops = append_ops(&held, rest.get(..most).unwrap_or(rest))?;
             let session = self.session()?;
-            let slot = self.slots.wait();
+            let slot = self.slots.wait(crate::fuse::On::Slot);
             let mut pending = self.start(slot, session, ops, &held.cred, Class::Once, None)?;
             let finished = self.finish(&mut pending)?;
             drop(pending);
@@ -248,7 +248,7 @@ impl Client {
                 Finished::Later(_) | Finished::Again(_) => {}
             }
             // Every way here, the part just sent did not run.
-            if !backoff.wait() {
+            if !backoff.wait(&mut crate::wait::on(crate::fuse::On::ServerLater)) {
                 return match *appended {
                     0 => Err(Error::Unreachable(None)),
                     appended => Ok(appended),
@@ -305,7 +305,7 @@ impl Client {
         loop {
             while let Some(part) = parts.front() {
                 let slot = if out.is_empty() {
-                    Some(self.slots.wait())
+                    Some(self.slots.wait(crate::fuse::On::Slot))
                 } else {
                     // None to spare: the part waits for one of ours.
                     self.slots.spare()

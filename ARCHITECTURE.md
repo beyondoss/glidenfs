@@ -3021,6 +3021,47 @@ is parked: it holds no reader, slot or thread, and is made again, and decided
 again, when what it waits for may have come. One whose request the server still
 runs is not over, and waits on its thread and slot (Client NFS, below).
 
+### A killed program
+
+A program killed while its call is with us is answered EINTR at once and is
+gone, whatever the server is doing. The call itself goes on to its end: NFS
+has no way to stop one.
+
+* **Who notices** ([`fuse/request.rs`](crates/client/src/fuse/request.rs)). The
+  kernel says once that a program was signalled, and nothing when a kill
+  follows. So a timer of the pool looks at signalled calls in /proc. With every
+  reader busy no message is read at all, so calls over a second old are then
+  looked at unasked.
+* **Which calls.** Every one a program waits in, opens and locks included. Not
+  what the kernel sends on its own (a page written back, RELEASE, FORGET).
+* **Answered once.** The right to answer is a value (`Due`) that answering
+  takes, so no later path can answer again.
+* **Success is never told, nor an error nobody knows.** EINTR says only that
+  the call was cut off.
+* **What it then gets is given back**
+  ([`mount/killed.rs`](crates/client/src/mount/killed.rs)): an open is closed,
+  a node's count returned, a lock let go and what its owner held of those bytes
+  before taken again. The kernel is told to drop what the call changed.
+* **A later change does not pass it.** A change at the server holds back calls
+  about its file until it is done
+  ([`holder/call.rs`](crates/kernels/src/ownership/holder/call.rs), lent or
+  not), and a killed call is done only when the server is. So what is written
+  after the kill is not undone by what the dead program wrote.
+* **A successor** finds the answer noted in the memory file and does not take
+  the call up, but for OPEN, CREATE and a lock: those are made again to learn
+  what was got, and give it back. Not held: after a death of the client, a
+  later change may pass a killed program's write that the server still runs.
+
+### Every wait has a name
+
+`On` names what a call not yet answered waits on; what blocks takes the name
+([`wait.rs`](crates/client/src/wait.rs)), so the metrics say it of a running
+call and a parked one alike. A wait of 30 s is logged (`waits_long:`), and
+again when it ends. What the names mean is in
+[DEPLOYMENT.md](DEPLOYMENT.md#a-program-hangs). A call answered EIO though
+nobody knows whether it happened is counted (`unknown_outcome_total`) and
+logged with its file.
+
 **What the guest kernel may keep** is in
 [`cache.rs`](crates/client/src/cache.rs); `tests/cache` holds it against a real
 kernel. Pages outlive an open, and Linux drops them when the size or mtime it is
@@ -3329,8 +3370,9 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   then be undone by the first copy. The waiting thread gives up its place among
   the four that take up parked calls (`pool::waits_in_place`). Only a server
   that says nothing for the client's patience is given up on, and then whether
-  it ran or will run is unknown. A program waiting so cannot be killed until
-  the server answers.
+  it ran or will run is unknown. A program waiting so can still be killed: it
+  is answered, and the thread and slot stay ([A killed
+  program](#a-killed-program)).
 * **What must outlive a connection** (session, slot sequences, opens and locks)
   lives behind the caller's `Store`, and an open is changed only in one step
   (`change_open`). The client keeps no written data: every WRITE is stable.

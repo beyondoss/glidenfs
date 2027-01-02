@@ -11,6 +11,7 @@ use super::{
 };
 use crate::log;
 use crate::sync::lock;
+use crate::{fuse::On, wait};
 use glidenfs_kernels::client_call::Class;
 use glidenfs_kernels::{
     opcode::OpCode,
@@ -100,6 +101,7 @@ fn bare<T>(
     read: impl Fn(&mut Input<'_>) -> Result<T>,
 ) -> Result<T> {
     let mut patience = Patience::new(client.patience);
+    let mut waits = None;
     let mut request = Output::default();
     request.opaque(&[])?;
     request.words(&[1, 1, code.wire()]);
@@ -132,7 +134,9 @@ fn bare<T>(
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        waits
+            .get_or_insert_with(|| wait::on(On::Session))
+            .sleep(Duration::from_millis(100));
     }
 }
 
@@ -159,12 +163,15 @@ impl Client {
 
     fn worded_unless(&self, enough: impl Fn() -> bool) -> bool {
         let held = Instant::now();
+        let mut waits = None;
         while self.unworded.get().is_some_and(|unworded| unworded()) {
             // The link takes itself for a copy well within this.
             if enough() || held.elapsed() > UNWORDED {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            waits
+                .get_or_insert_with(|| wait::on(On::PlatformWord))
+                .sleep(Duration::from_millis(10));
         }
         true
     }
@@ -184,7 +191,7 @@ impl Client {
     /// session it then finds is one to begin again from.
     fn holding<T>(&self, f: impl Fn(&mut Option<Session>) -> Result<T>) -> Result<T> {
         loop {
-            let mut session = lock(&self.session);
+            let mut session = wait::lock(&self.session, On::Session);
             let done = f(&mut session);
             // Looked at before the lock goes: until then it cannot be over.
             if done.is_ok() || !self.stops() {
@@ -192,7 +199,7 @@ impl Client {
             }
             drop(session);
             while self.stops() {
-                std::thread::sleep(Duration::from_millis(1));
+                wait::on(On::Session).sleep(Duration::from_millis(1));
             }
         }
     }
@@ -263,7 +270,7 @@ impl Client {
     pub fn copied(&self, owner: Vec<u8>) -> Result<()> {
         self.stopping.store(true, Ordering::Release);
         self.channel.retire("this machine is a copy");
-        let mut session = lock(&self.session);
+        let mut session = wait::lock(&self.session, On::Session);
         *lock(&self.owner) = owner;
         log(format_args!(
             "copies_total={}: this machine is a copy: it goes on under a name of its own",
@@ -308,7 +315,7 @@ impl Client {
                     log(format_args!(
                         "the server went away while a session was made: {e}: once more"
                     ));
-                    std::thread::sleep(Duration::from_millis(100));
+                    wait::on(On::Session).sleep(Duration::from_millis(100));
                 }
                 done => return done,
             }
@@ -431,7 +438,7 @@ impl Client {
                 ));
             }
         }
-        let Some(session) = lock(&self.session).take() else {
+        let Some(session) = wait::lock(&self.session, On::Session).take() else {
             return Ok(());
         };
         // Gone already: the answer to an earlier send was lost.
@@ -465,12 +472,12 @@ impl Client {
                 return Err(Error::Unreachable(None));
             }
             let ops = build()?;
-            let slot = self.slots.wait();
+            let slot = self.slots.wait(On::Slot);
             let mut pending = self.start(slot, session, ops, cred, class, None)?;
             match self.finish(&mut pending)? {
                 Finished::Reply(answer) | Finished::Unasked(answer) => return Ok(answer),
-                Finished::Later(_) => backoff.put_off(),
-                Finished::Again(_) if backoff.wait() => {}
+                Finished::Later(_) => backoff.put_off(&mut wait::on(On::Session)),
+                Finished::Again(_) if backoff.wait(&mut wait::on(On::Session)) => {}
                 Finished::Again(_) => return Err(Error::Later),
                 Finished::Gone { .. } => {
                     return Err(Error::Status {
@@ -550,7 +557,7 @@ impl Client {
                 counted(&self.counts.renewal_errors)
             ));
         }
-        let limits = || lock(&self.session).and_then(|s| s.limits);
+        let limits = || wait::lock(&self.session, On::Session).and_then(|s| s.limits);
         // Not read yet by a process that took up a session half made.
         if limits().is_none()
             && let Err(e) = self.read_limits()
@@ -573,7 +580,7 @@ impl Client {
 
     /// The server's lease and transfer sizes, kept with the session.
     pub(super) fn set_limits(&self, limits: Limits) -> Result<()> {
-        let mut session = lock(&self.session);
+        let mut session = wait::lock(&self.session, On::Session);
         let made = session.as_mut().ok_or(Error::Unreachable(None))?;
         made.limits = Some(limits);
         self.store.set_session(*made)?;

@@ -164,7 +164,13 @@ impl Mount {
             }
             Answer::Wait => Err(Step::Park {
                 seen,
-                on: On::LentFolder,
+                // With nothing lent here, it is another call at the server
+                // that holds this one back.
+                on: if state.owned.holder().grants.is_empty() {
+                    On::ServerStillRunning
+                } else {
+                    On::LentFolder
+                },
             }),
             Answer::Local => Ok(Ruling::Owned),
         }

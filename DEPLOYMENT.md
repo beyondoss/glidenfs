@@ -142,22 +142,25 @@ Both also have `unread`.
 
 1. On the client, find the mount with a growing `oldest_call_seconds`. Its `on`
    label says what the call waits for. If no mount has one, the call is not
-   waiting in GlideNFS.
-2. `on="running"` with `connected 0`, or the command on the server does not
-   answer: the server or the network is down. Check
-   `systemctl status gnfs` and the route. Calls continue once it answers.
-3. `on="running"` with the server answering: read its
-   `oldest_request_seconds`. Growing, with `fsync_seconds` in seconds: the
-   server's disk. Check the kernel log there. Near zero on the server: the
-   network, and `rpc_seconds` shows it.
-4. `on="log_unsent"`: the call waits for changes made here to reach the
-   server, as `fsync` does. Check that `unsent_entries` falls, and `connected`.
-5. `on="lent_folder"` or `on="server_later"`: a lent folder holds it. If
-   `unsent_entries` or `unsent_bytes` is at its `limit`, treat it as
-   `log_unsent`. Otherwise see
-   [a folder does not come back](#a-folder-does-not-come-back).
-6. `on="kernel_pages"`: the guest kernel is writing pages out. Check
-   `unsent_entries` against its limit and `connected`.
+   waiting in GlideNFS. A wait of 30 s is also in the client's log
+   (`waits_long:`), with the program's thread.
+2. Follow the label:
+
+| `on` | The call waits for | Check |
+| --- | --- | --- |
+| `running` | nothing with a name: it is being worked on, here or at the server | the server's `oldest_request_seconds` and `fsync_seconds`; `rpc_seconds` |
+| `server_silent` | a server that does not answer | `connected`, `systemctl status gnfs`, the route. Calls continue once it answers |
+| `server_still_running` | a request the server has and has not finished, its own or an earlier one of the same file | the server's disk: its `oldest_request_seconds` and kernel log |
+| `server_later` | the server said not now | the server's `refused_total`; a folder [not coming back](#a-folder-does-not-come-back) |
+| `session` | the session with the server, being made | `connected`, `recoveries_total`, the client's log |
+| `slot` | one of the 32 places for a request at the server | what the other calls wait on: they hold the places |
+| `platform_word` | the platform's word after a [snapshot or fork](#snapshot-or-fork-a-client-machine) | the platform |
+| `kernel_pages` | the guest kernel, writing pages out | `unsent_entries` against its limit; `connected` |
+| `lent_folder` | a lent folder: a grant going back, or another mount's | [a folder does not come back](#a-folder-does-not-come-back) |
+| `log_unsent` | changes made here, to reach the server, as `fsync` does | that `unsent_entries` falls; `connected` |
+
+A program killed while it waits is gone at once. What it had sent still
+happens, or not, when the server gets to it.
 
 ### A program got an error
 
@@ -166,7 +169,9 @@ its `errors_total` has the same operation under `status`. `from="client"`: the
 client decided it, and its log says why. `noent` from `lookup` is a program
 asking for a missing file. A rising `lost_total` means the server refused
 changes made on this mount; programs got `EIO`, and the server's log names the
-change.
+change. A rising `unknown_outcome_total` means a program got `EIO` for a call
+that may have happened, or may yet: the client's log names the call and the
+file's inode.
 
 ### A folder does not come back
 

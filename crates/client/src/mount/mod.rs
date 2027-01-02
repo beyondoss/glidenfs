@@ -3,6 +3,7 @@
 mod attr;
 mod caller;
 mod files;
+mod killed;
 mod later;
 mod measure;
 mod names;
@@ -33,6 +34,7 @@ use crate::{
     ring,
     sync::lock,
     tree::{self, Handle, ROOT},
+    wait,
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId, holder::WriteBack};
 use glidenfs_wire::attr::Attr;
@@ -61,6 +63,11 @@ enum Reply {
     Fail(Errno),
     /// An error the server decided, passed on.
     Said(Errno),
+    /// EIO for a call nobody can say the outcome of.
+    Unknown,
+    /// EIO for a call given up on a server that does not answer: of a change,
+    /// nobody can say whether it was made.
+    Unanswered,
     /// The kernel expects nothing.
     Nothing,
 }
@@ -126,6 +133,8 @@ impl From<nfs::Error> for Step {
                 }
                 let errno = attr::error(&error);
                 match error {
+                    nfs::Error::Indeterminate => Self::Done(Reply::Unknown),
+                    nfs::Error::Unreachable(_) => Self::Done(Reply::Unanswered),
                     nfs::Error::Status { .. } => Self::Done(Reply::Said(errno)),
                     _ => Self::fail(errno),
                 }
@@ -219,6 +228,9 @@ pub struct Mount {
     platform: OnceLock<(Platform, bool, PathBuf)>,
     /// The calls not yet answered, to be counted.
     calls: OnceLock<fuse::Calls>,
+    /// What an open's owner held before a lock call of it, to be restored if
+    /// the lock is given to a killed program. By `unique`.
+    had: Mutex<HashMap<u64, Vec<nfs::Range>>>,
     /// Held, one for each folder, while its names are learnt.
     filling: Mutex<HashMap<NodeId, Arc<Mutex<()>>>>,
     /// When folders were last asked for.
@@ -263,6 +275,7 @@ impl Mount {
             looking: Mutex::default(),
             platform: OnceLock::new(),
             calls: OnceLock::new(),
+            had: Mutex::default(),
             filling: Mutex::default(),
             asked: Mutex::default(),
         });
@@ -377,6 +390,7 @@ impl Mount {
         let (error, from) = match reply {
             Reply::Fail(error) => (*error, Side::Client),
             Reply::Said(error) => (*error, Side::Server),
+            Reply::Unknown | Reply::Unanswered => (Errno::IO, Side::Client),
             Reply::Data(_) | Reply::Nothing => return,
         };
         let errno = stats.errors.of(op).and_then(|op| op.of(Given(error)));
@@ -385,14 +399,48 @@ impl Mount {
         }
     }
 
+    /// Count and say a call whose outcome nobody knows.
+    fn unknown(&self, header: Header) {
+        let stats = &self.client.stats;
+        stats.unknown.add(Op(header.opcode), 1);
+        let node = NodeId(header.nodeid);
+        let inode = self.owner.state().tree.number(node);
+        log(format_args!(
+            "unknown_outcome_total: request {} ({}) of inode {inode}: answered EIO; \
+             it may have happened, or may yet",
+            header.unique,
+            crate::metrics::op_name(header.opcode),
+        ));
+    }
+
     fn run(&self, mut request: Request) {
         let header = request.header();
         let unique = header.unique;
+        // What blocks below says so in this request's name.
+        let _serving = wait::serving(request.waiting_at());
         self.owner.serving(unique);
         let Some(call) = request.call() else {
             request.fail(Errno::NOSYS);
             return self.answered(header);
         };
+        // Before it is taken: what a killed program's lock is taken back to.
+        if let Call::Setlk {
+            handle,
+            owner,
+            lock: asked,
+            ..
+        } = call
+            && asked.kind != fuse::LockKind::Unlock
+            && !request.recovered()
+            && self.note(unique).forgotten != Some(rule::Forgotten::Locked)
+        {
+            let held = self
+                .client
+                .held_under(OpenId(handle), nfs::LockOwner(owner));
+            if !held.is_empty() {
+                lock(&self.had).entry(unique).or_insert(held);
+            }
+        }
         let ran = || self.ran(unique);
         let mut asked = Asked {
             node: NodeId(header.nodeid),
@@ -440,7 +488,14 @@ impl Mount {
         // Done already, and waited since for the kernel to drop pages.
         let written = dropped.and_then(|_| self.note(unique).written);
         let done = written.map(|answer| Ok(Reply::Data(answer.to_vec())));
+        // Resumed after its program was killed: nothing more is done for it,
+        // but for a lock that is had and now given back. A successor finds
+        // out what was got by making the call.
+        let dead = !request.recovered()
+            && request.answered()
+            && self.note(unique).forgotten != Some(rule::Forgotten::Locked);
         let handled = match done.or_else(|| self.replayed(&asked, &call)) {
+            _ if dead => Ok(Reply::Fail(Errno::INTR)),
             Some(handled) => handled,
             None if self.unsynced(unique) => Ok(Reply::Fail(Errno::IO)),
             // [`cache::dropped`]: what is stored in mapped pages goes first.
@@ -464,7 +519,10 @@ impl Mount {
         // [`cache::dropped`]: the pages go before the kernel hears of the
         // write.
         let step = match (step, dropped) {
-            (Step::Done(Reply::Data(data)), Some(range)) if written.is_none() => {
+            // The kernel drops every page of a killed program's write anyway.
+            (Step::Done(Reply::Data(data)), Some(range))
+                if written.is_none() && !request.answered() =>
+            {
                 match data.first_chunk().copied() {
                     Some(answer) => {
                         self.remember(unique, |note| note.written = Some(answer));
@@ -495,18 +553,51 @@ impl Mount {
                 let (once, at) = (asked.once, asked.at);
                 probe::at(Point::Replying, unique);
                 let began = request.began();
-                match &reply {
-                    Reply::Data(data) => {
-                        // The slots are held until the program has its answer.
-                        drop(call_and_keep(request, |r| r.reply(data), once));
+                // The slots are held until the program has its answer.
+                let told = match &reply {
+                    Reply::Data(data) => request.try_reply(data),
+                    Reply::Fail(error) | Reply::Said(error) => request.try_fail(*error),
+                    Reply::Unknown | Reply::Unanswered => request.try_fail(Errno::IO),
+                    Reply::Nothing => {
+                        request.done();
+                        Ok(())
                     }
-                    Reply::Fail(error) | Reply::Said(error) => {
-                        drop(call_and_keep(request, |r| r.fail(*error), once));
+                };
+                drop(once);
+                match told {
+                    Ok(()) => {
+                        // Only now: the program is not kept waiting for the
+                        // counting.
+                        self.record(header, began, &reply, at);
+                        let change = matches!(
+                            header.opcode,
+                            fuse::opcode::WRITE
+                                | fuse::opcode::SETATTR
+                                | fuse::opcode::CREATE
+                                | fuse::opcode::MKDIR
+                                | fuse::opcode::MKNOD
+                                | fuse::opcode::SYMLINK
+                                | fuse::opcode::LINK
+                                | fuse::opcode::UNLINK
+                                | fuse::opcode::RMDIR
+                                | fuse::opcode::RENAME
+                                | fuse::opcode::RENAME2
+                                | fuse::opcode::SETLK
+                                | fuse::opcode::SETLKW
+                        );
+                        if matches!(reply, Reply::Unknown)
+                            || (matches!(reply, Reply::Unanswered) && change)
+                        {
+                            self.unknown(header);
+                        }
+                        lock(&self.had).remove(&unique);
                     }
-                    Reply::Nothing => request.done(),
+                    // Its program was killed, and told so then.
+                    Err(request) => {
+                        self.record(header, began, &Reply::Fail(Errno::INTR), at);
+                        self.give_up(request, &reply);
+                    }
                 }
-                // Only now: the program is not kept waiting for the counting.
-                self.record(header, began, &reply, at);
                 probe::at(Point::Replied, unique);
                 self.answered(header);
                 self.clear_if_done();
@@ -629,6 +720,7 @@ impl Mount {
                 "what the server holds could not be let go: {e}"
             ));
         }
+        lock(&self.had).remove(&unique);
         let note = lock(&self.notes).remove(&unique);
         if note.is_some_and(|note| note.appended) {
             self.appends.fetch_sub(1, Ordering::SeqCst);
@@ -827,13 +919,6 @@ impl Mount {
     }
 }
 
-/// Answer, then let go of the slots: a successor that finds the request
-/// unanswered must find its server calls too.
-fn call_and_keep<T>(request: Request, answer: impl FnOnce(Request), held: T) -> T {
-    answer(request);
-    held
-}
-
 /// The server's handle: 16 bytes.
 fn handle(bytes: &[u8]) -> io::Result<Handle> {
     let why = "a file handle of another length than the server's";
@@ -876,6 +961,11 @@ impl fuse::Filesystem for Mount {
     }
 
     fn refused(&self, header: Header) {
+        self.answered(header);
+    }
+
+    fn gave_up(&self, header: Header) {
+        self.unknown(header);
         self.answered(header);
     }
 }

@@ -11,10 +11,18 @@ pub(crate) fn ends_wait(opcode: u32, pid: u32) -> bool {
     opcode == opcode::SETLKW || being_killed(pid)
 }
 
+/// Whether the program of thread `pid` is seen to be killed, for one the
+/// kernel said nothing of: one that cannot be looked at is left alone.
+pub(crate) fn killed(pid: u32) -> bool {
+    pid != 0
+        && std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .is_ok_and(|status| kill_in(&status))
+}
+
 /// The kernel marks SIGKILL pending for every signal that ends a program
 /// without a core. A program that cannot be looked at (pid 0 is one of another
 /// pid namespace; or it is gone) is let go, so that a kill always works.
-fn being_killed(pid: u32) -> bool {
+pub(super) fn being_killed(pid: u32) -> bool {
     if pid == 0 {
         return true;
     }
