@@ -247,7 +247,7 @@ pub(super) fn plan(seed: u64) -> Plan<What> {
         steps.push(Step { at_ms, what: What::Act { program, act: Act::Burst { folder } } });
     }
     let mut circles = Rng::of(seed, CIRCLES);
-    if circles.one_in(3) {
+    if circles.one_in(2) {
         steps.extend(circle(&mut circles, circle_machine(seed), at_ms + 1_000));
         at_ms += 8_000;
     }
