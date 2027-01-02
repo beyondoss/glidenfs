@@ -6,6 +6,7 @@
 #   verus: refused     the prover reports errors
 #   tests: a b         these kernel tests fail
 #   client: a b        these client library tests fail
+#   sim: a b           one of these written mount stories breaks (sim/go.sh; runs as root, needs GNFS_THROWAWAY=1)
 #   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
 #   lent: phase        this phase of the lent mount test fails (crates/glidenfs/tests/lent.rs)
 #   server: a b        these server tests fail
@@ -252,11 +253,11 @@ lacks() {
         echo "VERUS: cargo verus is not installed"
         return
     fi
-    if kinds 'sweep|gate|powercut|ownercut' && [ "${GNFS_THROWAWAY:-}" != 1 ]; then
+    if kinds 'sim|sweep|gate|powercut|ownercut' && [ "${GNFS_THROWAWAY:-}" != 1 ]; then
         echo "THROWAWAY: needs root on a machine that is thrown away (GNFS_THROWAWAY=1)"
         return
     fi
-    if kinds 'surface|server|binary|lent|sweep|gate|powercut|ownercut' && ! sudo -n true 2>/dev/null; then
+    if kinds 'sim|surface|server|binary|lent|sweep|gate|powercut|ownercut' && ! sudo -n true 2>/dev/null; then
         echo "SUDO: sudo -n does not work here"
         return
     fi
@@ -323,6 +324,18 @@ for name in $names; do
     if want client && [ -z "$check" ]; then
         bounded 1500 cargo test --locked -p glidenfs-client --lib --no-fail-fast -- $said
         failed "$said"
+    fi
+    if want sim && [ -z "$check" ]; then
+        stories=()
+        for story in $said; do stories+=("$PWD/$story"); done
+        bounded 1800 sim/go.sh mount script "${stories[@]}"
+        if ! grep -q '^STORY .*: BREAKS ' <<<"$out"; then
+            if grep -q '^STORY .*: keeps every promise' <<<"$out"; then
+                why+=" no story broke;"
+            else
+                norun+=" no story was played (exit $status): $(tail -3 <<<"$out" | tr '\n' ' ');"
+            fi
+        fi
     fi
     if want surface && [ -z "$check" ]; then
         bounded 1500 cargo test --locked -p glidenfs --test surface --no-fail-fast

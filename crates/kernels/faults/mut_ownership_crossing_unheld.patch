@@ -3,8 +3,8 @@ verus: refused
 tests: scenarios::borders
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -518,7 +518,7 @@
-         return (h, Answer::Wait);
+@@ -769,7 +769,7 @@
+         return (wants(h, upto), Answer::Wait);
      }
      let reads = matches!(asked.kind, Kind::Read);
 -    if blocked(&h.crossings, &asked.names, reads) {
