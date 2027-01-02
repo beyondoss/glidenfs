@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::copies
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -564,7 +564,7 @@
+@@ -759,7 +759,7 @@
      if h.lost {
          return (h, Answer::Server);
      }
@@ -11,4 +11,4 @@ tests: scenarios::copies
 +    if h.rejoining {
          return (h, Answer::Wait);
      }
-     let reads = matches!(asked.kind, Kind::Read);
+     // The wait asks for a sync, and is over when the server says durable:

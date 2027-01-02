@@ -1,0 +1,14 @@
+After a new boot a call is answered before the server holds the kept log.
+verus: refused
+tests: scenarios::guest_and_server
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -764,7 +764,7 @@
+     }
+     // The wait asks for a sync, and is over when the server says durable:
+     // what is only applied is lost with a server that crashes.
+-    if h.base.0 < h.carried.0 {
++    if h.base.0 < h.carried.0 && h.rejoining {
+         let upto = h.carried;
+         return (wants(h, upto), Answer::Wait);
+     }

@@ -1,0 +1,13 @@
+A new mount's record forgets what the boot before left the server to have.
+sim: sim/stories/mount/reboot-reads-unsent.json
+--- a/crates/client/src/holder/mod.rs
++++ b/crates/client/src/holder/mod.rs
+@@ -101,6 +101,8 @@
+         holder: &holder,
+         tell: Some(tell),
+     });
++    let mut holder = holder;
++    holder.carried = Position(0);
+     Ok(holder)
+ }
+ 

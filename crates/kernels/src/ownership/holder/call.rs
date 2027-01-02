@@ -417,6 +417,7 @@ fn spend(h: Holder, at: usize, cost: Room) -> (result: (Holder, bool))
         inv(h),
         at < h.grants@.len(),
     ensures
+        result.0.carried == h.carried,
         inv(result.0),
         result.1 == enough(h.grants@[at as int], cost),
         result.1 ==> result.0.grants@[at as int].opens == h.grants@[at as int].opens + cost.opens
@@ -471,6 +472,7 @@ fn give_up(h: Holder, names: &Vec<Node>, behind: bool, cause: Cause, now: Millis
     requires
         inv(h),
     ensures
+        result.0.carried == h.carried,
         inv(result.0),
         result.0 == (Holder { grants: result.0.grants, given: result.0.given, ..h }),
         same_held(result.0.grants@, h.grants@),
@@ -569,6 +571,7 @@ fn cross(h: Holder, id: CrossId, names: Vec<Node>, behind: bool, cause: Cause, n
         inv(h),
         !has_crossing(h.crossings@, id),
     ensures
+        result.0.carried == h.carried,
         result.0.losses == h.losses,
         inv(result.0),
         result.1 is Wait ==> result.0.crossings == h.crossings,
@@ -633,6 +636,7 @@ fn append(h: Holder, entry: Entry) -> (result: Holder)
         end(h) < u64::MAX,
         h.bytes + entry.bytes <= u64::MAX,
     ensures
+        result.carried == h.carried,
         result.losses == h.losses,
         inv(result),
         result.entries@ == h.entries@.push(entry),
@@ -659,6 +663,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
     requires
         inv(h),
     ensures
+        result.0.carried == h.carried,
         inv(result.0),
         result.0.base == h.base,
         result.0.lost == h.lost,
@@ -671,6 +676,11 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         // A request asked again gets what it had.
         !(asked.kind is Unlock) && has_crossing(h.crossings@, asked.id) ==> result.0 == h
             && result.1 is After,
+        // After a new boot nothing is answered, here or at the server, until
+        // the server holds what the disk kept: a file made before the boot
+        // would not be there yet.
+        !h.lost && !(asked.kind is Unlock) && !has_crossing(h.crossings@, asked.id) && h.base.0
+            < h.carried.0 ==> result.1 is Wait,
         // Under a grant that is being taken back, only what the guest kernel
         // still holds of what its programs wrote.
         result.1 is Local && !(asked.kind is Unlock) ==> !h.lost && !h.rejoining && !(
@@ -684,7 +694,8 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         // And such a write is not refused for the take back: with room for it
         // in the grant and the log, it is answered here.
         !(asked.write_back is Apart) && (asked.kind matches Kind::Change { bytes, keeps, .. } && !keeps
-            && h.bytes + bytes <= u64::MAX) && !h.lost && !h.rejoining && clock.generation
+            && h.bytes + bytes <= u64::MAX) && !h.lost && !h.rejoining && h.carried.0 <= h.base.0
+            && clock.generation
             == h.generation && clock.now.0 < h.until.0 && h.crossings@.len() == 0 && h.entries@.len()
             == 0 && end(h) < u64::MAX && asked.names@.len() == 1 && asked.links == 1
             && h.grants@.len() == 1 && covers(h.grants@[0].node@, asked.names@[0]@)
@@ -750,6 +761,12 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
     }
     if h.rejoining || clock.generation != h.generation {
         return (h, Answer::Wait);
+    }
+    // The wait asks for a sync, and is over when the server says durable:
+    // what is only applied is lost with a server that crashes.
+    if h.base.0 < h.carried.0 {
+        let upto = h.carried;
+        return (wants(h, upto), Answer::Wait);
     }
     let reads = matches!(asked.kind, Kind::Read);
     if blocked(&h.crossings, &asked.names, reads) {
