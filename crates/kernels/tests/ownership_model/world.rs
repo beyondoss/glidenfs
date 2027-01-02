@@ -1445,7 +1445,11 @@ impl World {
     /// held over is answered all the same.
     pub fn told_too_early(&self, h: usize) -> bool {
         let side = &self.holders[h];
-        let log = self.server.logs.iter().find(|l| l.owner == oid(self.owner(h)));
+        let log = self
+            .server
+            .logs
+            .iter()
+            .find(|l| l.owner == oid(self.owner(h)));
         if side.h.lost || log.map_or(0, |l| l.durable.0) >= side.carried {
             return false;
         }

@@ -1156,9 +1156,10 @@ impl Model for Owned {
             }),
             Property::always("one owner, and it has seen everything", exclusive),
             Property::always("what is lent is in no other's use", lent_apart),
-            Property::always("nothing is answered before the last boot's log", |_, w: &World| {
-                (0..w.holders.len()).all(|h| !w.told_too_early(h))
-            }),
+            Property::always(
+                "nothing is answered before the last boot's log",
+                |_, w: &World| (0..w.holders.len()).all(|h| !w.told_too_early(h)),
+            ),
             Property::sometimes(ARRIVAL_WAITED, |_, w: &World| w.arrival_waited),
             Property::always("saved is durable and in order", saved_and_ordered),
             Property::always("a running change is its owner's", running_owned),
