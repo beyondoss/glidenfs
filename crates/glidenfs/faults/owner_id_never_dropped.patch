@@ -1,7 +1,7 @@
 An id is kept past the window, so that what a server holds grows with a log.
 server: nfs::tests::owners::window::an_id_is_kept_a_window_and_no_longer
 diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
-index f3d6b20e..eafef48f 100644
+index 0203e954..216d189c 100644
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
 @@ -198,7 +198,6 @@ impl Ownership {
@@ -11,4 +11,4 @@ index f3d6b20e..eafef48f 100644
 -        made.applied(seq);
          if let Err(status) = &ran {
              super::refusal::report_failed(owner, folder.as_ref(), seq.0, &args.change, *status);
-         }
+             let stats = &self.account.stats;
