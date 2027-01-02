@@ -64,6 +64,74 @@ fn placeholder() -> Holder {
     )
 }
 
+/// The holder a mount begins with. No holder is kept, so the memory file is
+/// new: what the ring holds was written by a mount whose programs, grants and
+/// locks are gone. All of it is sent again; the server says where it had got
+/// to.
+fn after_guest(ring: &Ring, mut holder: Holder, clock: Clock) -> io::Result<Holder> {
+    let oldest = ring.stamps().next().map(|s| s.position);
+    let (Some(first), Some(kept)) = (oldest, ring.last()) else {
+        probe::lent(&Lent::Opened {
+            holder: &holder,
+            resumed: false,
+        });
+        return Ok(holder);
+    };
+    let base = Position(first.0.saturating_sub(1));
+    (holder.base, holder.applied, holder.written) = (base, base, base);
+    rebuild(ring, &mut holder)?;
+    probe::lent(&Lent::Opened {
+        holder: &holder,
+        resumed: false,
+    });
+    crate::log(format_args!(
+        "sending again what the last mount logged, positions {} to {}",
+        first.0, kept.0
+    ));
+    let event = Event::GuestRestarted {
+        kept,
+        boot: holder.boot,
+    };
+    probe::lent(&Lent::Event {
+        holder: &holder,
+        event: &event,
+    });
+    let (holder, tell) = holder::step(holder, event, clock);
+    probe::lent(&Lent::Stepped {
+        holder: &holder,
+        tell: Some(tell),
+    });
+    Ok(holder)
+}
+
+/// The kernel's log from the ring's: what lies past `base`.
+fn rebuild(ring: &Ring, holder: &mut Holder) -> io::Result<()> {
+    let base = holder.base;
+    let mut end = base;
+    for (stamp, bytes, keeps, takes) in ring.sizes().filter(|(s, ..)| s.position > base) {
+        if stamp.position.0 != end.0 + 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the ring does not continue the log",
+            ));
+        }
+        end = stamp.position;
+        holder.bytes += bytes;
+        holder.entries.push_back(holder::Entry {
+            number: stamp.grant,
+            bytes,
+            linked: stamp.linked,
+            keeps,
+            takes,
+        });
+    }
+    // What is in the ring is written. What the record says of the rest was
+    // kept before the entry it was about.
+    holder.written = end;
+    holder.applied = holder.applied.min(end);
+    Ok(())
+}
+
 /// One line for each grant begun to be given back, with how many there have
 /// been for that cause.
 fn say_given(before: Given, after: Given) {
@@ -82,13 +150,18 @@ fn say_given(before: Given, after: Given) {
 impl Owned {
     /// Take up what `kept` and `ring` hold of this boot, or begin with `fresh`
     /// if nothing was kept. After a worker's death the log ends with the last
-    /// whole entry.
+    /// whole entry. The record is made once it says all a successor needs: a
+    /// death before that leaves none, and the next worker begins as this one
+    /// did.
     pub fn open(kept: &Kept, ring: Ring, fresh: Holder, clock: Clock) -> io::Result<Self> {
         let (mut records, live) = kept.holder()?;
         let (slot, holder, resumed) = match live.into_iter().next() {
-            Some((slot, Held(holder))) => (slot, holder, true),
+            Some((slot, Held(mut holder))) => {
+                rebuild(&ring, &mut holder)?;
+                (slot, holder, true)
+            }
             None => {
-                let record = Held(fresh);
+                let record = Held(after_guest(&ring, fresh, clock)?);
                 let slot = records
                     .insert(&record)?
                     .ok_or_else(|| io::Error::other("no record for the holder"))?;
@@ -107,72 +180,13 @@ impl Owned {
             behind: 0,
         };
         if resumed {
-            owned.rebuild()?;
             probe::lent(&Lent::Opened {
                 holder: &owned.holder,
                 resumed,
             });
             owned.event(Event::WorkerRestarted, clock)?;
-        } else {
-            owned.after_guest(clock)?;
         }
         Ok(owned)
-    }
-
-    /// No holder is kept, so the memory file is new: what the ring holds was
-    /// written by a mount whose programs, grants and locks are gone. All of it
-    /// is sent again; the server says where it had got to.
-    fn after_guest(&mut self, clock: Clock) -> io::Result<()> {
-        let oldest = self.ring.stamps().next().map(|s| s.position);
-        let (Some(first), Some(kept)) = (oldest, self.ring.last()) else {
-            probe::lent(&Lent::Opened {
-                holder: &self.holder,
-                resumed: false,
-            });
-            return Ok(());
-        };
-        let base = Position(first.0.saturating_sub(1));
-        (self.holder.base, self.holder.applied, self.holder.written) = (base, base, base);
-        self.rebuild()?;
-        probe::lent(&Lent::Opened {
-            holder: &self.holder,
-            resumed: false,
-        });
-        crate::log(format_args!(
-            "sending again what the last mount logged, positions {} to {}",
-            first.0, kept.0
-        ));
-        let boot = self.holder.boot;
-        self.event(Event::GuestRestarted { kept, boot }, clock)?;
-        Ok(())
-    }
-
-    /// The kernel's log from the ring's: what lies past `base`.
-    fn rebuild(&mut self) -> io::Result<()> {
-        let base = self.holder.base;
-        let mut end = base;
-        for (stamp, bytes, keeps, takes) in self.ring.sizes().filter(|(s, ..)| s.position > base) {
-            if stamp.position.0 != end.0 + 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the ring does not continue the log",
-                ));
-            }
-            end = stamp.position;
-            self.holder.bytes += bytes;
-            self.holder.entries.push_back(holder::Entry {
-                number: stamp.grant,
-                bytes,
-                linked: stamp.linked,
-                keeps,
-                takes,
-            });
-        }
-        // What is in the ring is written. What the record says of the rest was
-        // kept before the entry it was about.
-        self.holder.written = end;
-        self.holder.applied = self.holder.applied.min(end);
-        Ok(())
     }
 
     fn keep(&mut self) -> io::Result<()> {

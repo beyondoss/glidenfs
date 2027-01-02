@@ -2187,6 +2187,10 @@ the records of requests the FUSE memory no longer holds and keeps the others
 (`Event::Unanswered`); a new guest boot drops them all. One still waiting for
 changes the server does not hold when they are lost never goes: EIO.
 
+**The holder's record is made whole.** A new mount takes up the ring before it
+keeps the record, which is one write: a death before it leaves no record, and the
+next worker takes the ring up again.
+
 **What a mount says of a lent folder.** A name that is not among a folder's
 names is absent only while all of them are known. A file the guest kernel's
 FORGET drops keeps its node and name while its folder is lent and listed: they go
