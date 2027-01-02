@@ -33,6 +33,10 @@ pub trait Story {
     }
     /// The act of a step, if it is one.
     fn act(step: &Step<Self::What>) -> Option<String>;
+    /// Whether the story of `seed` is on a server that lends folders.
+    fn lends(_seed: u64) -> bool {
+        false
+    }
     /// The act that found nothing to act on, if the event tells of one.
     fn skipped(event: &Self::Event) -> Option<&str>;
 }

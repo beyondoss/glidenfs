@@ -100,7 +100,8 @@ fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::Wh
     match args.first().map(String::as_str) {
         Some("sweep") => {
             let found: Mutex<BTreeMap<(String, String), Vec<(u64, String)>>> = Mutex::default();
-            let reached: Mutex<BTreeMap<&str, u64>> = Mutex::default();
+            // By how many stories, and how many of them on a server that does not lend.
+            let reached: Mutex<BTreeMap<&str, (u64, u64)>> = Mutex::default();
             let marked: Mutex<BTreeMap<String, Vec<u64>>> = Mutex::default();
             let steps: Mutex<Steps> = Mutex::default();
             let replayed: Mutex<BTreeMap<String, u64>> = Mutex::default();
@@ -125,7 +126,9 @@ fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::Wh
                 for s in
                     S::reach(&told.history).into_iter().chain(told.stderr.lines().filter_map(S::heard)).collect::<std::collections::BTreeSet<_>>()
                 {
-                    *reached.entry(s).or_default() += 1;
+                    let of = reached.entry(s).or_default();
+                    of.0 += 1;
+                    of.1 += u64::from(!S::lends(seed));
                 }
                 if let Some(v) = &told.violation {
                     keep::<S>(&plan, &told);
@@ -160,7 +163,8 @@ fn run<S: Story>(args: &[String], world: &World<S>, fit: impl Fn(&mut Plan<S::Wh
                 println!("  replayed {n:>9}: {kind}");
             }
             for &s in S::SITUATIONS {
-                println!("  reached in {:>5}: {s}", reached.get(s).copied().unwrap_or(0));
+                let (all, unlent) = reached.get(s).copied().unwrap_or_default();
+                println!("  reached in {all:>5}, {unlent:>4} unlent: {s}");
             }
         }
         Some("same") => {

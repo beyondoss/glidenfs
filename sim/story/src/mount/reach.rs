@@ -1,9 +1,31 @@
 //! The situations a sweep should reach. One it never reaches is a hole in the stories.
 
-use super::{Event, MACHINES, Op, Outcome};
+use super::{By, Event, MACHINES, Op, Outcome, Set};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SITUATIONS: [&str; 36] = [
+pub const SITUATIONS: [&str; 58] = [
+    "who holds a lock was asked",
+    "a lock in the way was named",
+    "a flock",
+    "a lock of an open file description",
+    "a program that holds a lock waited for another",
+    "a circle of waits refused",
+    "a folder synced",
+    "an owner or group set",
+    "a mode or a time set",
+    "a caller with no id in the volume refused",
+    "a name no folder holds refused",
+    "a symlink made",
+    "a symlink read",
+    "a special file made",
+    "a device refused",
+    "statfs asked",
+    "opened by handle",
+    "a handle asked of a mount made again",
+    "a write far past the end",
+    "a write of several pages",
+    "a burst of changes",
+    "a signal to a program with a call out",
     "client killed with a write unanswered",
     "client killed with a create unanswered",
     "client killed with a rename or link or unlink unanswered",
@@ -63,6 +85,34 @@ pub fn heard(line: &str) -> Option<&'static str> {
     }
 }
 
+/// The act of programs that a call answered so shows.
+fn acted(op: Op, outcome: Outcome) -> Option<&'static str> {
+    let ok = outcome == Outcome::Ok;
+    let refused = matches!(outcome, Outcome::Errno(_));
+    Some(match op {
+        Op::TestLock { .. } if matches!(outcome, Outcome::Held { .. }) => "a lock in the way was named",
+        Op::TestLock { .. } if ok => "who holds a lock was asked",
+        Op::Lock { by: By::Flock, .. } if ok => "a flock",
+        Op::Lock { by: By::Open, .. } if ok => "a lock of an open file description",
+        Op::Lock { .. } if outcome == Outcome::Errno(super::disk::libc_errno::EDEADLK) => "a circle of waits refused",
+        Op::FsyncFolder { .. } if ok => "a folder synced",
+        Op::SetAttr { set: Set::Owner(_) | Set::Group(_), .. } if ok => "an owner or group set",
+        Op::SetAttr { set: Set::Mode(_) | Set::Times(_), .. } if ok => "a mode or a time set",
+        Op::Outsider { .. } if refused => "a caller with no id in the volume refused",
+        Op::Refused { .. } if refused => "a name no folder holds refused",
+        Op::Symlink { .. } if ok => "a symlink made",
+        Op::Readlink { .. } if !refused => "a symlink read",
+        Op::Mknod { .. } if ok => "a special file made",
+        Op::Mknod { .. } if outcome == Outcome::Errno(super::disk::libc_errno::EPERM) => "a device refused",
+        Op::Statfs if ok => "statfs asked",
+        Op::ByHandle { .. } if ok => "opened by handle",
+        Op::Write { block, .. } if ok && block >= super::FAR => "a write far past the end",
+        Op::Write { blocks, .. } if ok && blocks > 1 => "a write of several pages",
+        Op::Burst { .. } if ok => "a burst of changes",
+        _ => return None,
+    })
+}
+
 pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
     let mut found = BTreeSet::new();
     let mut out: BTreeMap<u8, (Op, u64)> = BTreeMap::new();
@@ -71,10 +121,14 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
     let mut locks: BTreeSet<u64> = BTreeSet::new();
     let mut wrote: BTreeMap<u64, u8> = BTreeMap::new();
     let mut unnamed = false;
+    let mut holders: BTreeSet<u8> = BTreeSet::new();
+    let mut booted: BTreeSet<u8> = BTreeSet::new();
     let append = |appends: &BTreeSet<u64>, op: &Op| matches!(op, Op::Write { open, .. } if appends.contains(open));
     for event in history {
         match event {
             Event::Looking { .. } => break,
+            Event::Booted { machine, .. } => drop(booted.insert(*machine)),
+            Event::Signalled { program, .. } if out.contains_key(program) => drop(found.insert("a signal to a program with a call out")),
             Event::ServerStopped { .. } => drop(found.insert("the server stopped as planned")),
             Event::Slept { .. } => drop(found.insert("a machine slept")),
             Event::Copied { slept: true, .. } => drop(found.insert("a machine went on as a copy")),
@@ -90,6 +144,9 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
                         _ => {}
                     }
                 }
+                if matches!(op, Op::Lock { wait: true, .. }) && holders.contains(program) {
+                    found.insert("a program that holds a lock waited for another");
+                }
                 match op {
                     Op::Open { append: true, .. } | Op::Create { append: true, .. } => drop(appends.insert(*id)),
                     Op::Write { tag, .. } => drop(wrote.insert(*tag, program % MACHINES)),
@@ -99,6 +156,15 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
             }
             Event::Answered { program, id, outcome, .. } => {
                 let Some((op, _)) = out.remove(program) else { continue };
+                if let Some(acted) = acted(op, *outcome) {
+                    found.insert(acted);
+                }
+                if matches!(op, Op::ByHandle { .. }) && booted.contains(&(program % MACHINES)) {
+                    found.insert("a handle asked of a mount made again");
+                }
+                if matches!((op, outcome), (Op::Lock { .. }, Outcome::Ok)) {
+                    holders.insert(*program);
+                }
                 match (op, outcome) {
                     (Op::Open { .. }, Outcome::Ok) | (Op::Create { .. }, Outcome::Node(_)) => drop(opens.insert(*id, *program)),
                     (Op::Create { exclusive: true, .. }, Outcome::Errno(_)) => drop(found.insert("an exclusive create refused")),
@@ -109,7 +175,7 @@ pub fn reach(history: &[Event]) -> BTreeSet<&'static str> {
                     (Op::Read { .. }, Outcome::Value(tag)) if wrote.get(tag).is_some_and(|m| *m != program % MACHINES) => {
                         found.insert("a file read on a machine that did not write it");
                     }
-                    (Op::Size { open, .. }, Outcome::Size { links, .. }) => {
+                    (Op::Size { open, .. }, Outcome::Attr { links, .. }) => {
                         if *links == 0 && open.is_some() {
                             unnamed = true;
                         }

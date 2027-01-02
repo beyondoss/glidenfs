@@ -48,7 +48,8 @@ fn hash_files(at: &Path, into: &mut std::hash::DefaultHasher) {
             "end".hash(into);
         } else if meta.is_symlink() {
             std::fs::read_link(&path).ok().hash(into);
-        } else {
+        } else if meta.is_file() {
+            // Never a special file: a FIFO's open waits for a writer.
             std::fs::read(&path).ok().hash(into);
         }
     }
@@ -83,6 +84,8 @@ impl<S: Story> World<S> {
             .env("RUST_BACKTRACE", "0")
             // Programs' own ids, as in service: the fixture's one identity for all is a policy under which no folder is lent.
             .envs((self.libraries.len() > 1).then_some(("GLIDENFS_FIXTURE_AS_CLAIMED", "1")))
+            // A volume with few user and group ids, so that stories meet the ends of them.
+            .envs((self.libraries.len() > 1).then(|| ("GLIDENFS_FIXTURE_IDS", sim_story::mount::IDS.to_string())))
             .envs(std::env::var_os("SIM_TRACE").map(|t| ("SIM_TRACE", t)))
             .envs(std::env::var_os("SIM_COVER").map(|t| ("SIM_COVER", t)))
             .stdin(Stdio::piped())
