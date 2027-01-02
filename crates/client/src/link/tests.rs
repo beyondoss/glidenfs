@@ -14,7 +14,7 @@ use crate::{
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes, left_of};
 use glidenfs_kernels::ownership::{
     Boot, CrossId, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
-    holder::{Answer as Said, Call, Event, Holder, Kind},
+    holder::{Answer as Said, Call, Event, Holder, Kind, Saved, log_end, saved},
     server::{self, Reply, Server},
     window::{WINDOW, keeps},
 };
@@ -80,6 +80,8 @@ struct Table {
     made: Vec<(KernelOwner, u64, Made)>,
     /// FINDs served.
     finds: usize,
+    /// The file of each write and create run, by the id made here.
+    wrote: Vec<u64>,
 }
 
 struct Far {
@@ -118,6 +120,7 @@ impl Far {
                 hellos: 0,
                 made: Vec::new(),
                 finds: 0,
+                wrote: Vec::new(),
             }),
             faults,
             origin: Instant::now(),
@@ -488,6 +491,14 @@ fn handle(
             let upto = match step(&mut table, event, at) {
                 Reply::Apply { seq } => {
                     table.ran.push((owner, seq.0));
+                    if let wire::Change::Write {
+                        file: Object::Created { id },
+                        ..
+                    }
+                    | wire::Change::Create { id, .. } = apply.change
+                    {
+                        table.wrote.push(id.0);
+                    }
                     if let wire::Change::Create { id, .. } = apply.change {
                         table.made.push((owner, seq.0, id));
                     }
@@ -765,6 +776,13 @@ fn memfd() -> io::Result<Disk> {
 }
 
 impl Sandbox {
+    /// "The one that slept", said now.
+    fn same(&self) -> Woken {
+        Woken::Same {
+            at: self.link.host.clock().generation,
+        }
+    }
+
     fn over(
         far: &Arc<Far>,
         number: u128,
@@ -1247,7 +1265,7 @@ fn sleep_gives_everything_back_and_waking_goes_on() -> io::Result<()> {
     assert_eq!(far.ran(1), [1, 2, 3, 4, 5]);
     assert!(lock(&far.table).server.grants.is_empty());
     a.worker.generation.store(1, Ordering::Release);
-    a.link.woke(false)?;
+    a.link.woke(a.same())?;
     a.ask(2)?;
     a.writes(2, 1)?;
     a.durable(6)?;
@@ -1650,6 +1668,17 @@ fn create(
 /// Log `change` of the object `node` under the grant of `lent`: whether it was
 /// answered here.
 fn logs(a: &Sandbox, lent: u64, name: u64, node: NodeId, change: wire::Change<'_>) -> bool {
+    matches!(asks(a, lent, name, node, change), Ok(Said::Local))
+}
+
+/// What a change of the object `node` under the grant of `lent` is answered.
+fn asks(
+    a: &Sandbox,
+    lent: u64,
+    name: u64,
+    node: NodeId,
+    change: wire::Change<'_>,
+) -> io::Result<Said> {
     let asked = Call {
         id: CrossId(name),
         names: vec![vec![ROOT, NodeId(lent), node]],
@@ -1673,11 +1702,8 @@ fn logs(a: &Sandbox, lent: u64, name: u64, node: NodeId, change: wire::Change<'_
         change,
     };
     let clock = a.worker.clock();
-    matches!(
-        a.owner
-            .call(&mut a.owner.state(), asked, Some(draft), clock),
-        Ok(Said::Local)
-    )
+    a.owner
+        .call(&mut a.owner.state(), asked, Some(draft), clock)
 }
 
 /// A mount lent a folder of its own, ready to create.
@@ -1703,11 +1729,8 @@ fn a_copy_writes_nothing() -> io::Result<()> {
     a.link.stop();
     drop(a.running.take().map(std::thread::JoinHandle::join));
     a.writes(2, 3)?;
+    let bytes = memory_of(&a)?;
     let copy_memory = memfd()?;
-    let mut bytes = Vec::new();
-    let mut original = a.memory.try_clone()?;
-    io::Seek::rewind(&mut original)?;
-    original.read_to_end(&mut bytes)?;
     std::os::unix::fs::FileExt::write_all_at(&copy_memory, &bytes, 0)?;
     let folder = scratch("copied", 1)?;
     copy_folder(&a.folder, &folder)?;
@@ -1720,7 +1743,7 @@ fn a_copy_writes_nothing() -> io::Result<()> {
     // Nothing was composed, so nothing was written.
     assert_eq!(lock(&copy.link.talk).calls(), 0);
     assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
-    copy.link.woke(true)?;
+    copy.link.woke(Woken::Copy)?;
     let ended = copy.running.take().map(std::thread::JoinHandle::join);
     assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
     assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
@@ -1736,6 +1759,287 @@ fn a_copy_writes_nothing() -> io::Result<()> {
     let ended = cold.running.take().map(std::thread::JoinHandle::join);
     assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
     assert_eq!(far.ran(1), Vec::<u64>::new());
+    Ok(())
+}
+
+/// Every byte of the memory file of `a`.
+fn memory_of(a: &Sandbox) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut memory = a.memory.try_clone()?;
+    io::Seek::rewind(&mut memory)?;
+    memory.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A snapshot with two changes unsent. The original runs on, sends three more
+/// and dies. The copy is told it is the one that slept, makes five changes of
+/// its own, the second a create if `creates`, and calls fsync: whatever it
+/// calls safe has run at the server.
+fn restored_behind_the_server(name: &str, creates: bool) -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = creating(&far, name, 1, 2)?;
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+    a.writes(2, 2)?;
+    let memory = memfd()?;
+    std::os::unix::fs::FileExt::write_all_at(&memory, &memory_of(&a)?, 0)?;
+    let folder = scratch(&format!("{name}-restored"), 1)?;
+    copy_folder(&a.folder, &folder)?;
+
+    a.waits_first(talk::SILENCE);
+    a.start();
+    for file in 102..105 {
+        until("a write of the original", || {
+            matches!(a.write(2, file), Ok(Said::Local))
+        })?;
+    }
+    a.durable(5)?;
+    assert_eq!(far.ran(1), [1, 2, 3, 4, 5]);
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+
+    let mut copy = Sandbox::over(&far, 1, 1, memory, folder, 1, BOOT)?;
+    copy.link.woke(copy.same())?;
+    copy.start();
+    let mut answered = Vec::new();
+    for file in 200..205 {
+        let create = creates && file == 201;
+        let (id, local) = answered_here(&copy, file, create)?;
+        if local {
+            answered.push(id);
+        }
+    }
+    let end = copy.owner.holder(log_end);
+    copy.owner
+        .event(Event::Wanted { upto: end }, copy.worker.clock())?;
+    let mut fsync = Saved::NotYet;
+    until("the fsync returns", || {
+        fsync = copy.owner.holder(|h| saved(h, end));
+        fsync != Saved::NotYet
+    })?;
+    if fsync == Saved::Yes {
+        let wrote = lock(&far.table).wrote.clone();
+        let missing: Vec<_> = answered.iter().filter(|id| !wrote.contains(id)).collect();
+        assert!(
+            missing.is_empty(),
+            "fsync said yes, and these never ran: {missing:?}"
+        );
+    }
+    // The server is ahead of it: it is a copy, whatever it was told.
+    assert!(copy.owner.holder(|h| h.lost), "the copy kept the id");
+    let ended = copy.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
+    assert_eq!(far.ran(1), [1, 2, 3, 4, 5]);
+    Ok(())
+}
+
+/// Make the change of `file`, once it is answered: the id of what it changed,
+/// and whether here. `false`: it is the server's to make.
+fn answered_here(a: &Sandbox, file: u64, create: bool) -> io::Result<(u64, bool)> {
+    let mut said = (file, false);
+    until("an answer", || {
+        let answer = if create {
+            let id = a.owner.state().next_made();
+            let text = file.to_string();
+            let change = wire::Change::Create {
+                parent: Object::Held {
+                    handle: Bytes(&[1; 16]),
+                },
+                name: Bytes(text.as_bytes()),
+                id: Made(id.0),
+                new: wire::New::File {},
+                mode: 0o700,
+                uid: 0,
+                gid: 0,
+            };
+            said.0 = id.0;
+            asks(a, 2, file, id, change)
+        } else {
+            a.write(2, file)
+        };
+        said.1 = matches!(answer, Ok(Said::Local));
+        said.1 || matches!(answer, Ok(Said::Server))
+    })?;
+    Ok(said)
+}
+
+#[test]
+fn a_restore_the_original_ran_past_is_a_copy_whatever_it_is_told() -> io::Result<()> {
+    restored_behind_the_server("outrun", false)
+}
+
+#[test]
+fn a_restore_the_original_ran_past_creates_nothing_under_the_old_id() -> io::Result<()> {
+    restored_behind_the_server("outrun-create", true)
+}
+
+/// An original with two changes unsent, and a copy of it at the same address
+/// that has been told so and has lost them.
+fn copied_at_one_address(far: &Arc<Far>, name: &str) -> io::Result<(Sandbox, Sandbox)> {
+    let mut a = Sandbox::new(far, name, 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+    a.writes(2, 2)?;
+    let memory = memfd()?;
+    std::os::unix::fs::FileExt::write_all_at(&memory, &memory_of(&a)?, 0)?;
+    let folder = scratch(&format!("{name}-copy"), 1)?;
+    copy_folder(&a.folder, &folder)?;
+    let mut copy = Sandbox::over(far, 1, 1, memory, folder, 1, BOOT)?;
+    copy.link.woke(Woken::Copy)?;
+    copy.start();
+    let ended = copy.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
+    assert!(copy.owner.holder(|h| h.lost));
+    // The original runs on, connected again.
+    a.waits_first(talk::SILENCE);
+    a.start();
+    let hellos = lock(&far.table).hellos;
+    until("the original is back", || lock(&far.table).hellos > hellos)?;
+    Ok((a, copy))
+}
+
+/// Another process over the memory and the folder of `copy`, as after an
+/// upgrade, which borrows as a mount does (`Mount::lend`): an id set aside is
+/// said first. Runs until that link is over.
+fn next_process(far: &Arc<Far>, mut copy: Sandbox) -> io::Result<Sandbox> {
+    let folder = std::mem::take(&mut copy.folder);
+    let memory = copy.memory.try_clone()?;
+    drop(copy);
+    let owner = crate::ring::identity(&folder, KernelOwner(1))?;
+    let mut next = Sandbox::over(far, owner.0, 1, memory, folder, 1, BOOT)?;
+    if let Some(spent) = next.owner.spent()? {
+        next.number = spent.0;
+        next.waits_first(talk::SILENCE);
+        next.link.renew();
+    }
+    next.start();
+    until("the next process's link is over", || {
+        next.running.as_ref().is_some_and(|r| r.is_finished())
+    })?;
+    let ended = next.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))), "{ended:?}");
+    Ok(next)
+}
+
+/// The grants the server has of the original.
+fn originals(far: &Far) -> usize {
+    let table = lock(&far.table);
+    let of = table.server.grants.iter();
+    of.filter(|g| g.owner == KernelOwner(1)).count()
+}
+
+/// A copy sets its lost log aside, and its client is then restarted: the id it
+/// lost under is the original's, and nothing of it is given back.
+#[test]
+fn a_restarted_copy_gives_back_nothing_of_the_originals() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let (a, copy) = copied_at_one_address(&far, "disown")?;
+    assert!(copy.owner.clear()?);
+    // It reads its folder again, and has a link under an id of its own.
+    let folder = copy.folder.clone();
+    let owner = copy.owner.id();
+    assert_ne!(owner, KernelOwner(1));
+    let spent = copy.owner.spent()?;
+    if let Some(spent) = spent {
+        let mut again = copy;
+        again.number = spent.0;
+        again.waits_first(talk::SILENCE);
+        again.link.renew();
+        again.start();
+        until("its link is over", || {
+            again.running.as_ref().is_some_and(|r| r.is_finished())
+        })?;
+        let ended = again.running.take().map(std::thread::JoinHandle::join);
+        assert!(matches!(ended, Some(Ok(Ended::NewOwner))), "{ended:?}");
+        assert_eq!(originals(&far), 1, "the original's folder was given back");
+    }
+    assert_eq!(spent, None, "{}", folder.display());
+    assert_eq!(originals(&far), 1);
+    drop(a);
+    Ok(())
+}
+
+/// A copy's client dies while a program still has a lost file open, so that
+/// the id on its disk is still the original's: the next one says nothing under
+/// it.
+#[test]
+fn a_copy_restarted_while_lost_says_nothing_as_the_original() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let (a, copy) = copied_at_one_address(&far, "lost-disown")?;
+    let next = next_process(&far, copy)?;
+    assert_eq!(originals(&far), 1, "the original's folder was given back");
+    assert_eq!(next.wire.heard.load(Ordering::SeqCst), 0);
+    drop(a);
+    Ok(())
+}
+
+/// A VMClock page at `path` whose counter reads `generation`.
+fn vmclock_page(path: &Path, generation: u64) -> io::Result<()> {
+    let mut page = vec![0; crate::platform::PAGE];
+    for (at, bytes) in [
+        (0, 0x4b4c_4356_u32.to_le_bytes().to_vec()),
+        (8, 1_u16.to_le_bytes().to_vec()),
+        (24, (1_u64 << 8).to_le_bytes().to_vec()),
+        (104, generation.to_le_bytes().to_vec()),
+    ] {
+        let to = page.iter_mut().skip(at);
+        to.zip(bytes).for_each(|(to, from)| *to = from);
+    }
+    std::fs::write(path, page)
+}
+
+/// "The one that slept" is said at the first restore, and a copy is taken
+/// before the word is: at the second restore's counter it is no word.
+#[test]
+fn a_word_said_about_an_earlier_restore_is_not_taken() -> io::Result<()> {
+    use crate::platform::{Counter, Platform, VmClock, Word};
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "inherit", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+    a.writes(2, 2)?;
+    let memory = memfd()?;
+    std::os::unix::fs::FileExt::write_all_at(&memory, &memory_of(&a)?, 0)?;
+    let folder = scratch("inherit-copy", 1)?;
+    copy_folder(&a.folder, &folder)?;
+    let mut copy = Sandbox::over(&far, 1, 77, memory, folder, 2, BOOT)?;
+    copy.start();
+    until("the copy's sender has had a turn", || {
+        lock(&copy.link.talk).turns > 0
+    })?;
+
+    let page = copy.folder.join("vmclock");
+    vmclock_page(&page, 1)?;
+    let words = Disk::from(rustix::fs::memfd_create(
+        "words",
+        rustix::fs::MemfdFlags::CLOEXEC,
+    )?);
+    words.set_len(crate::platform::PAGE as u64)?;
+    let platform = Platform::open(&words, 0, Counter::Page(VmClock::open(&page)?))?;
+    let link = Arc::clone(&copy.link);
+    let (_over, end) = {
+        let (over, told) = std::sync::mpsc::channel();
+        (told, crate::pool::End::new(move |why| drop(over.send(why))))
+    };
+    platform.listen(
+        &end,
+        || true,
+        move |word| match word {
+            Word::Woke(word) => link.woke(word).is_ok(),
+            Word::Sleep(_) => false,
+        },
+    )?;
+    assert!(platform.woke(false).is_err(), "the copy took the word");
+    assert_eq!(copy.owner.holder(|h| h.generation), 0);
+    assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
+    // Its own word is taken.
+    platform.woke(true)?;
+    let ended = copy.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
     Ok(())
 }
 

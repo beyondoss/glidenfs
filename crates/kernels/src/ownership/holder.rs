@@ -108,7 +108,9 @@ pub use answers::{gone_there, has_grant, unheard_of};
 pub use answers::{hello_again, renewal, synced_events, welcome};
 pub use call::{Answer, CROSSINGS, Call, Kind, WriteBack, call, changing};
 pub use due::{Due, Why, adopt_turn, connect_reclaims, due, link_sends, next_due};
-pub use keep::{heard, leaves, never_named, rolled_back, sets_aside, waits};
+#[cfg(verus_keep_ghost)]
+pub use keep::holds_listed;
+pub use keep::{heard, leaves, never_named, outrun, rolled_back, sets_aside, waits};
 #[cfg(verus_keep_ghost)]
 pub use log::owed;
 pub use room::may_ask;
@@ -119,6 +121,7 @@ pub use grants::lend;
 use grants::{adopted, counted, drained, give_back, granted, recall, refused, renewed, roomed};
 #[cfg(verus_keep_ghost)]
 pub use grants::{lends_under, lent_now, lent_one, may_lend};
+pub use life::{Woken, word_stands};
 use life::{cleared, guest_restarted, rejoined, woke, worker_restarted};
 use locks::{crossed, ran, unanswered};
 use log::synced;

@@ -13,6 +13,7 @@ use crate::{
     pool::{End, Lane},
     sync::lock,
 };
+use glidenfs_kernels::ownership::holder::Woken;
 use rustix::{
     io::Errno,
     mm::{MapFlags, ProtFlags, mmap, munmap},
@@ -213,6 +214,8 @@ const DONE: usize = 8;
 const OK: usize = 12;
 /// How long a sleep may take, in milliseconds.
 const PATIENCE: usize = 16;
+/// The counter's value as it was said, in two halves.
+const AT: usize = 20;
 
 const SLEEP: u32 = 1;
 const WOKE_SAME: u32 = 2;
@@ -226,7 +229,7 @@ const SLACK: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Word {
     Sleep(Duration),
-    Woke { copy: bool },
+    Woke(Woken),
 }
 
 /// The platform's word to a mount, said by the process that holds it. A worker
@@ -236,6 +239,8 @@ pub(crate) enum Word {
 pub struct Platform {
     page: Arc<Map>,
     one: Arc<Mutex<()>>,
+    /// Read at each thing said, by the one who says.
+    counter: Arc<Counter>,
 }
 
 fn sleep_on(word: &AtomicU32, seen: u32, most: Option<Duration>) {
@@ -254,12 +259,14 @@ fn wake(word: &AtomicU32) {
 }
 
 impl Platform {
-    /// The page at `at` of the memory file.
-    pub(crate) fn open(memory: &File, at: u64) -> io::Result<Self> {
+    /// The page at `at` of the memory file, for a machine whose restores
+    /// `counter` counts.
+    pub(crate) fn open(memory: &File, at: u64, counter: Counter) -> io::Result<Self> {
         let page = Map::new(memory, at, PAGE, ProtFlags::READ | ProtFlags::WRITE)?;
         Ok(Self {
             page: Arc::new(page),
             one: Arc::default(),
+            counter: Arc::new(counter),
         })
     }
 
@@ -272,8 +279,9 @@ impl Platform {
 
     /// The machine resumed: this is the one that slept, or a copy of it.
     /// Not a copy only if the original never ran again after the snapshot and no
-    /// other machine starts from it: said of any other, changes reported safe can
-    /// be lost (DEPLOYMENT.md, "Snapshot or fork a client machine").
+    /// other machine starts from it (DEPLOYMENT.md, "Snapshot or fork a client
+    /// machine"). The mount takes itself for a copy all the same if the server
+    /// shows another has used its id since.
     pub fn woke(&self, copy: bool) -> io::Result<()> {
         let word = if copy { WOKE_COPY } else { WOKE_SAME };
         let taken = self.say(word, Duration::ZERO, SLACK)?;
@@ -288,6 +296,11 @@ impl Platform {
         let patience = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX);
         page.word(PATIENCE).store(patience, Ordering::Release);
         page.word(WORD).store(word, Ordering::Release);
+        let at = self.counter.generation();
+        for (half, value) in [at & u64::from(u32::MAX), at >> 32].into_iter().enumerate() {
+            let value = u32::try_from(value).unwrap_or_default();
+            page.word(AT + 4 * half).store(value, Ordering::Release);
+        }
         let said = page
             .word(SAID)
             .fetch_add(1, Ordering::AcqRel)
@@ -340,9 +353,13 @@ fn answer(page: &Map, said: u32, act: &dyn Fn(Word) -> bool) {
             let patience = page.word(PATIENCE).load(Ordering::Acquire);
             Word::Sleep(Duration::from_millis(patience.into()))
         }
-        word => Word::Woke {
-            copy: word != WOKE_SAME,
-        },
+        WOKE_SAME => {
+            let half = |at: usize| u64::from(page.word(at).load(Ordering::Acquire));
+            Word::Woke(Woken::Same {
+                at: half(AT) | half(AT + 4) << 32,
+            })
+        }
+        _ => Word::Woke(Woken::Copy),
     };
     page.word(OK).store(u32::from(act(word)), Ordering::Release);
     page.word(DONE).store(said, Ordering::Release);

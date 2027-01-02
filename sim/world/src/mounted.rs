@@ -130,6 +130,14 @@ impl Machine {
 /// Where in a VMClock page its generation counter is.
 const GENERATION: usize = 104;
 
+/// Who says the platform's word to the mount of `machine`, whose memory file is `memory`.
+fn platform(machine: usize, memory: std::os::fd::RawFd) -> std::io::Result<glidenfs_client::platform::Platform> {
+    // SAFETY: the mount's memory outlives the story.
+    let memory = unsafe { std::os::fd::BorrowedFd::borrow_raw(memory) };
+    let counter = glidenfs_client::mount::Snapshots::Told(format!("machine-{machine}/vmclock").into());
+    glidenfs_client::mount::platform(memory, &counter)
+}
+
 /// The VMClock page a machine boots with, as far as a mount reads it.
 fn vmclock() -> Vec<u8> {
     let mut page = vec![0; 4096];
@@ -611,9 +619,7 @@ impl World<'_> {
                 history.tell(said);
                 let memory = self.machines[n].memory;
                 self.sleeps.push(std::thread::spawn(move || {
-                    // SAFETY: the mount's memory outlives the story.
-                    let memory = unsafe { std::os::fd::BorrowedFd::borrow_raw(memory) };
-                    let Ok(platform) = glidenfs_client::mount::platform(memory) else { return };
+                    let Ok(platform) = platform(n, memory) else { return };
                     // No client to hear it, or no end to what it gives back: it did not sleep.
                     let slept = matches!(platform.prepare_sleep(Duration::from_secs(20)), Ok(true));
                     if slept {
@@ -636,9 +642,7 @@ impl World<'_> {
                 history.tell(said);
                 let memory = self.machines[n].memory;
                 self.sleeps.push(std::thread::spawn(move || {
-                    // SAFETY: the mount's memory outlives the story.
-                    let memory = unsafe { std::os::fd::BorrowedFd::borrow_raw(memory) };
-                    let Ok(platform) = glidenfs_client::mount::platform(memory) else { return };
+                    let Ok(platform) = platform(n, memory) else { return };
                     history.tell(Event::Copied { machine: n as u8, slept: false, at_us: history.now() });
                     copy(n);
                     if told {

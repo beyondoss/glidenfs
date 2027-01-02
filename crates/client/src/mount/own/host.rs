@@ -239,10 +239,13 @@ impl Side {
         let Some((_, _, ring)) = self.platform() else {
             return Ok(());
         };
-        let name = ring::new_client_name(ring)?;
+        let name = ring::new_client_name()?;
+        // The original's session is left whether or not the disk takes the
+        // name.
         self.client()
             .copied([b"glidenfs-", name.as_slice()].concat())
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        ring::keep_client_name(ring, &name)
     }
 
     /// Look for the file of the change at `at`, and where the server no
@@ -523,8 +526,8 @@ impl Mount {
                 let Some(link) = link else { return false };
                 match word {
                     Word::Sleep(patience) => link.prepare_sleep(patience),
-                    Word::Woke { copy } => link
-                        .woke(copy)
+                    Word::Woke(word) => link
+                        .woke(word)
                         .inspect_err(|e| log(format_args!("the platform's word: {e}")))
                         .is_ok(),
                 }

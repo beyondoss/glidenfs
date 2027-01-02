@@ -46,11 +46,6 @@ fn worker(name: &str) -> io::Result<()> {
         .parse()
         .map_err(io::Error::other)?;
     fs::write(format!("/tmp/pid-{name}"), std::process::id().to_string())?;
-    let page = if name == "none" {
-        "/dev/no-vmclock"
-    } else {
-        mount::VMCLOCK
-    };
     let mounts = mounts::Mounts::new(Store::from_env())?;
     mounts.adopt()?;
     mounts.add(mounts::Spec {
@@ -65,10 +60,20 @@ fn worker(name: &str) -> io::Result<()> {
             ring: PathBuf::from(format!("/var/tmp/ring-{name}")),
             patience: Duration::from_secs(600),
             boot_id: mount::BOOT_ID.into(),
-            snapshots: mount::Snapshots::Told(page.into()),
+            snapshots: snapshots(name),
         },
     })?;
     mounts.wait(false)
+}
+
+/// Where the mount `name` reads the generation: `none` has no page to read.
+fn snapshots(name: &str) -> mount::Snapshots {
+    let page = if name == "none" {
+        "/dev/no-vmclock"
+    } else {
+        mount::VMCLOCK
+    };
+    mount::Snapshots::Told(page.into())
 }
 
 /// Mount at `/tmp/<name>` and keep a worker of it running.
@@ -85,7 +90,7 @@ fn mounted(name: &'static str) -> io::Result<mount::Platform> {
                 let memory = kept.iter().find(|(n, _)| n.ends_with("-memory"));
                 if let (Some((_, memory)), Some(to)) = (memory, heard.as_ref()) {
                     // Nobody listens once it has its page.
-                    let _ = to.send(mount::platform(memory.as_fd()));
+                    let _ = to.send(mount::platform(memory.as_fd(), &snapshots(name)));
                     heard = None;
                 }
             },

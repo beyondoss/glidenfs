@@ -20,8 +20,12 @@ use rustix::{
     net::{SocketAddrUnix, SocketFlags, sockopt},
 };
 use std::{
+    ffi::OsStr,
     io,
-    os::fd::{AsFd, OwnedFd},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     thread,
@@ -54,7 +58,17 @@ mod word {
     pub(super) const UNMOUNT: u32 = 10;
     /// With a memory file, which the text is written to.
     pub(super) const METRICS: u32 = 11;
+    /// The platform's word to every mount: its milliseconds.
+    pub(super) const SLEEP: u32 = 12;
+    /// The same: whether this is a copy.
+    pub(super) const WOKE: u32 = 13;
+    /// The targets of the mounts that did not say yes, each ended by a NUL.
+    pub(super) const NOT_ALL: u32 = 14;
 }
+
+/// How much longer than its mounts may take, the process is waited for when it
+/// is told of a sleep or a wake.
+const LATE: Duration = Duration::from_secs(30);
 
 fn message(of: u32, body: &[u8]) -> Vec<u8> {
     let mut bytes = of.to_le_bytes().to_vec();
@@ -89,6 +103,17 @@ pub enum Command {
     /// Unmount every mount of the process and answer at once, for a shutdown:
     /// what each holds is sent as it ends.
     Unmount,
+    /// [`Platform::prepare_sleep`] of every mount, each within this long.
+    ///
+    /// [`Platform::prepare_sleep`]: crate::platform::Platform::prepare_sleep
+    Sleep(Duration),
+    /// [`Platform::woke`] of every mount.
+    ///
+    /// [`Platform::woke`]: crate::platform::Platform::woke
+    Woke {
+        /// This machine is a copy, not the one that slept.
+        copy: bool,
+    },
 }
 
 impl Command {
@@ -109,6 +134,11 @@ impl Command {
                 Ok(message(word::REMOVE, target.as_os_str().as_encoded_bytes()))
             }
             Self::Unmount => Ok(message(word::UNMOUNT, &[])),
+            Self::Sleep(patience) => {
+                let millis = u64::try_from(patience.as_millis()).unwrap_or(u64::MAX);
+                Ok(message(word::SLEEP, &millis.to_le_bytes()))
+            }
+            Self::Woke { copy } => Ok(message(word::WOKE, &[u8::from(*copy)])),
         }
     }
 }
@@ -144,6 +174,44 @@ pub fn metrics(socket: &Path) -> io::Result<String> {
         }
         (_, why, _) => Err(io::Error::other(String::from_utf8_lossy(&why).into_owned())),
     }
+}
+
+/// Say `command`, a sleep or a wake, to the client serving at `socket`: the
+/// targets of the mounts that did not say yes, none when all did. An error says
+/// nothing of any mount, and comes no later than [`LATE`] after the time the
+/// mounts were given.
+pub fn tell(socket: &Path, command: &Command) -> io::Result<Vec<PathBuf>> {
+    let patience = match command {
+        Command::Sleep(patience) => *patience,
+        Command::Woke { .. } => Duration::ZERO,
+        _ => return Err(io::Error::other("neither a sleep nor a wake")),
+    };
+    let line = connect(socket)?;
+    let limit = patience.saturating_add(LATE);
+    sockopt::set_socket_timeout(&line, sockopt::Timeout::Recv, Some(limit))?;
+    unix::send(&line, &command.encode()?, &[])?;
+    match read(&line)? {
+        (word::DONE, ..) => Ok(Vec::new()),
+        (word::NOT_ALL, targets, _) => Ok(targets
+            .split(|byte| *byte == 0)
+            .filter(|target| !target.is_empty())
+            .map(|target| PathBuf::from(OsStr::from_bytes(target)))
+            .collect()),
+        (_, why, _) => Err(io::Error::other(String::from_utf8_lossy(&why).into_owned())),
+    }
+}
+
+/// The answer to a sleep or a wake.
+fn told(line: &OwnedFd, refused: &[PathBuf]) -> io::Result<()> {
+    if refused.is_empty() {
+        return say(line, word::DONE, &[]);
+    }
+    let mut targets = Vec::new();
+    for target in refused {
+        targets.extend_from_slice(target.as_os_str().as_bytes());
+        targets.push(0);
+    }
+    say(line, word::NOT_ALL, &targets)
 }
 
 /// Take every mount from the client serving at `socket`, which ends.
@@ -256,6 +324,23 @@ fn serve_one(mounts: &Mounts, gate: &RwLock<()>, line: &OwnedFd) -> io::Result<(
                 return Err(io::Error::other("METRICS takes one file"));
             };
             unix::put(page, mounts.metrics().as_str())?;
+        }
+        word::SLEEP => {
+            let _changing = changing();
+            let millis = body
+                .try_into()
+                .map_err(|_| io::Error::other("no time given"))?;
+            let patience = Duration::from_millis(u64::from_le_bytes(millis));
+            return told(line, &mounts.prepare_sleep(patience)?);
+        }
+        word::WOKE => {
+            let _changing = changing();
+            let copy = match body.as_slice() {
+                [0] => false,
+                [1] => true,
+                _ => return Err(io::Error::other("neither the same nor a copy")),
+            };
+            return told(line, &mounts.woke(copy)?);
         }
         word::TAKE_OVER => {
             let _alone = gate

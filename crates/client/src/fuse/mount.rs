@@ -133,8 +133,7 @@ pub fn attach(target: &Path, config: Config) -> io::Result<Device> {
             io::ErrorKind::Unsupported,
             format!(
                 "Linux {release} ends a sync of a FUSE mount with its writes still out, so a lock \
-                 would be let go before them: use a kernel outside 6.18.8 to 6.18.20 and 6.19.0 \
-                 to 6.19.10"
+                 would be let go before them: use 6.18.20, 6.19.10 or an earlier kernel"
             ),
         ));
     }
@@ -183,17 +182,19 @@ pub fn attach(target: &Path, config: Config) -> io::Result<Device> {
 
 /// Whether `release` is a kernel where no wait for one mount's writes exists:
 /// it counts none in `/proc/meminfo` (6.16 and later) and its `syncfs` skips
-/// FUSE ([`syncer`](crate::syncer)). Upstream's stable releases with that
-/// change and not yet its removal.
+/// FUSE ([`syncer`](crate::syncer)), which upstream marks with
+/// `SB_I_NO_DATA_INTEGRITY` from 6.18.21, 6.19.11 and 7.0. The releases just
+/// before those skip only a mount with the writeback cache, which ours is not.
 fn syncs_past_writes(release: &str) -> bool {
     let mut parts = release
         .split(|c: char| !c.is_ascii_digit())
         .map(|part| part.parse::<u32>().unwrap_or(0));
-    let version = (parts.next(), parts.next(), parts.next().unwrap_or(0));
-    matches!(
-        version,
-        (Some(6), Some(18), 8..=20) | (Some(6), Some(19), 0..=10)
-    )
+    let mut next = || parts.next().unwrap_or(0);
+    match (next(), next(), next()) {
+        (6, 18, patch) => patch >= 21,
+        (6, 19, patch) => patch >= 11,
+        (major, ..) => major >= 7,
+    }
 }
 
 /// Unmount what [`attach`] mounted, at once.

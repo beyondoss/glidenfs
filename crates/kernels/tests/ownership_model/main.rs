@@ -318,6 +318,13 @@ impl Owned {
             }
             out.push(Action::Pause(h));
         }
+        if w.left.restores > 0 && h == 0 && !side.dead && side.paused == Paused::No {
+            out.push(if w.snapshot.is_none() {
+                Action::Snapshot
+            } else {
+                Action::Restore
+            });
+        }
         if side.announced && side.paused == Paused::No {
             let none = !w.owns(w.owner(h));
             if none && side.h.grants.is_empty() {
@@ -706,7 +713,10 @@ fn saved_and_ordered(_: &Owned, w: &World) -> bool {
     (0..w.holders.len()).all(|h| {
         let side = &w.holders[h];
         let by = h as u64;
-        let mine = |c: &&Change| c.by == by && c.epoch == side.epoch;
+        // What an original did past the snapshot is not its successor's.
+        let mine = |c: &&Change| {
+            c.by == by && c.epoch == side.epoch && (h != 0 || !w.ran_past.contains(&c.id))
+        };
         let there: Vec<_> = w.disk.iter().filter(mine).collect();
         let made: Vec<_> = side.history.iter().filter(mine).collect();
         let ordered = made.starts_with(&there);
@@ -1201,6 +1211,16 @@ impl Model for Owned {
                         .any(|g| World::holder_of(id_of(g.owner)) == 1)
             }),
             Property::sometimes(CUT, |_, w: &World| !w.cut.is_empty()),
+            Property::sometimes(OUTRAN, |_, w: &World| w.outran),
+            Property::sometimes(SLEPT_ON, |m: &Owned, w: &World| {
+                let side = &w.holders[0];
+                w.left.restores < m.0.restores
+                    && w.ran_past.is_empty()
+                    && side.epoch == 0
+                    && side.h.base.0 > 0
+                    && !side.h.lost
+                    && side.generation == side.h.generation
+            }),
             Property::sometimes(LOST, |_, w: &World| w.holders.iter().any(|s| s.h.lost)),
             Property::sometimes(REVOKED, |_, w: &World| w.holders[0].no_session),
             Property::sometimes(ALONE, |_, w: &World| !w.holders[0].h.locks.is_empty()),
@@ -1479,6 +1499,8 @@ const LENT_AGAIN: &str = "a folder given up for its owner's own call is lent to 
 const LOCAL: &str = "a change is answered alone";
 const BACK: &str = "a write back is logged under a grant going back";
 const DURABLE: &str = "a change becomes durable";
+const OUTRAN: &str = "a restore finds the server ahead of it";
+const SLEPT_ON: &str = "a restore nothing ran past keeps its id";
 const STREAMED: &str = "two changes are on the wire at once";
 const RETURNED: &str = "a grant is given back with its changes";
 const SERVED: &str = "the plain client is served";

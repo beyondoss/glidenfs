@@ -1,0 +1,13 @@
+The platform's word is taken at whatever the counter says: a copy inherits "the one that slept".
+client: link::tests::a_word_said_about_an_earlier_restore_is_not_taken
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -415,7 +415,7 @@
+         // The holder takes the word at this reading of the clock: a restore
+         // after it is one nobody has spoken of.
+         let clock = host.clock();
+-        if !word_stands(word, clock.generation) {
++        if !word_stands(Woken::Copy, clock.generation) {
+             return Err(io::Error::other(
+                 "the platform's word was said about an earlier restore",
+             ));

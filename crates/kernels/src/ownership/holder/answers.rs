@@ -10,7 +10,9 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::Held;
-use super::{Event, Holder, call, rolled_back};
+use super::{Event, Holder, call, outrun, rolled_back};
+#[cfg(verus_keep_ghost)]
+use super::{end, holds_listed};
 use crate::ownership::{GrantId, Millis, Position, room::Disk};
 use crate::status::{BADSESSION, DEADSESSION, STALE_CLIENTID};
 
@@ -136,7 +138,7 @@ proof fn push_keeps<T>(s: Seq<T>, x: T)
     assert(s.push(x)[s.len() as int] == x);
 }
 
-fn among(numbers: &Vec<GrantId>, number: GrantId) -> (result: bool)
+pub(super) fn among(numbers: &Vec<GrantId>, number: GrantId) -> (result: bool)
     ensures
         result == numbers@.contains(number),
 {
@@ -158,13 +160,17 @@ fn among(numbers: &Vec<GrantId>, number: GrantId) -> (result: bool)
 
 /// What the holder is told of the answer to its HELLO, in this order. `listed`
 /// is every grant the server has of this owner and `upto` what it has applied.
-/// A server short of what it had made durable has lost it. Otherwise the
+/// A server short of what it had made durable has lost it. One past the log's
+/// end makes this a copy ([`outrun`]), and nothing else is said. Otherwise the
 /// position comes first; then each grant the holder does not have, whose reply
 /// was lost, is recalled; then each the server does not have is gone.
 pub fn welcome(h: &Holder, listed: &Vec<GrantId>, upto: Position) -> (result: Vec<Event>)
     ensures
         upto.0 < h.base.0 ==> result@ == seq![Event::Failed],
-        upto.0 >= h.base.0 ==> {
+        upto.0 >= h.base.0 && !h.rejoining && upto.0 > end(*h) && holds_listed(*h, listed@)
+            ==> result@ == seq![Event::Woke { copy: true }],
+        upto.0 >= h.base.0 && !(!h.rejoining && upto.0 > end(*h) && holds_listed(*h, listed@))
+            ==> {
             &&& result@.len() >= 1
             &&& result@[0] == if h.rejoining {
                 Event::Greeted { boot: h.boot, upto }
@@ -192,6 +198,11 @@ pub fn welcome(h: &Holder, listed: &Vec<GrantId>, upto: Position) -> (result: Ve
     if rolled_back(upto, h.base) {
         out.push(Event::Failed);
         assert(out@ =~= seq![Event::Failed]);
+        return out;
+    }
+    if outrun(h, listed, upto) {
+        out.push(Event::Woke { copy: true });
+        assert(out@ =~= seq![Event::Woke { copy: true }]);
         return out;
     }
     if h.rejoining {

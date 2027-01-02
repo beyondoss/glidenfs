@@ -267,6 +267,28 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
     (h, Tell::NewOwner)
 }
 
+/// The platform's word after a resume. "The one that slept" is said about one
+/// restore, by the counter's value `at` which the sayer read, and cannot be said
+/// without it.
+#[derive(Clone, Copy, Debug)]
+pub enum Woken {
+    Same { at: u64 },
+    Copy,
+}
+
+/// Whether the word counts at the generation `now`. Of any restore but its own
+/// "the one that slept" says nothing: a machine copied before it took the word
+/// inherits it. "A copy" claims nothing and always counts.
+pub fn word_stands(word: Woken, now: u64) -> (result: bool)
+    ensures
+        result <==> (word matches Woken::Same { at } ==> at == now),
+{
+    match word {
+        Woken::Same { at } => at == now,
+        Woken::Copy => true,
+    }
+}
+
 /// Start again after a loss, once no program can be using what was lost.
 pub(super) fn cleared(h: Holder) -> (result: (Holder, Tell))
     requires

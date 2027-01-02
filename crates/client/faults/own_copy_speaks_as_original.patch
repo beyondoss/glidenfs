@@ -1,0 +1,13 @@
+A copy marks nothing: restarted, it speaks as the original.
+client: link::tests::a_restarted_copy_gives_back_nothing_of_the_originals link::tests::a_copy_restarted_while_lost_says_nothing_as_the_original
+--- a/crates/client/src/ring/mod.rs
++++ b/crates/client/src/ring/mod.rs
+@@ -515,8 +515,6 @@
+ 
+     /// This machine is a copy: no id it has now is said again.
+     pub fn disown(&mut self) -> io::Result<()> {
+-        disk::disown(&self.folder, self.owner)?;
+-        self.disowned = true;
+         Ok(())
+     }
+ 

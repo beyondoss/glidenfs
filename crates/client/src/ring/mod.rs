@@ -18,7 +18,7 @@ mod disk;
 mod files;
 mod format;
 
-pub use disk::{Booted, client_name, folder, identity, new_client_name, no_room};
+pub use disk::{Booted, client_name, folder, identity, keep_client_name, new_client_name, no_room};
 pub use files::Plan;
 
 use glidenfs_kernels::ownership::{
@@ -175,6 +175,8 @@ pub struct Ring {
     boot: Option<Booted>,
     /// The owner and the boot are on disk.
     named: bool,
+    /// The ids kept here are another machine's ([`Ring::disown`]).
+    disowned: bool,
 }
 
 fn name(folder: &Path, first: u64) -> PathBuf {
@@ -218,6 +220,7 @@ impl Ring {
             scratch: Vec::new(),
             boot: None,
             named: false,
+            disowned: disk::disowned(folder)?,
         };
         let mut over = false;
         for first in found(folder)? {
@@ -501,12 +504,25 @@ impl Ring {
         self.released += 1;
         self.end = PAGE;
         self.owner = disk::new_identity(&self.folder, Some(self.owner))?;
+        self.disowned = false;
         Ok(self.owner)
     }
 
     /// The owner id set aside whose grants the server has not all got back.
     pub fn spent(&self) -> io::Result<Option<OwnerId>> {
         disk::spent(&self.folder)
+    }
+
+    /// This machine is a copy: no id it has now is said again.
+    pub fn disown(&mut self) -> io::Result<()> {
+        disk::disown(&self.folder, self.owner)?;
+        self.disowned = true;
+        Ok(())
+    }
+
+    /// Whether the ids kept here are another machine's.
+    pub fn disowned(&self) -> bool {
+        self.disowned
     }
 
     /// The server has back every grant it gave `owner`.
@@ -526,6 +542,7 @@ impl Ring {
         self.released += 1;
         self.end = PAGE;
         self.owner = disk::new_identity(&self.folder, None)?;
+        self.disowned = false;
         Ok(self.owner)
     }
 

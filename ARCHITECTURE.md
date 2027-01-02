@@ -2743,13 +2743,51 @@ before its address is changed, so a changed counter stops every local answer
 and every send until the platform says which this is. The one that slept keeps
 what it has and renews before it answers alone; a copy takes a new id.
 
+The word is not taken over what the server shows. A HELLO answered with more
+applied than the log holds, while it still lists a grant the holder has, means
+another machine has used the id since: the original ran on past the snapshot.
+The link does then what `woke(true)` does
+([`outrun`](crates/kernels/src/ownership/holder/keep.rs), Verus). Nothing is
+logged between the word and that answer, for nothing is answered alone until a
+renewal. Taken for the one that slept it would number its changes over the
+original's, which the server answers as already run, and fsync would say yes. A
+holder that rebooted holds no grant, and one whose grants are all gone hears
+that and takes up the server's position with its next grant: neither is asked.
+
+Two machines that run at once never reach the server from one address, and a
+copy has its own before it is told what it is. The server knows an id by the
+address it is used from, and nothing else keeps two of one id apart: two told
+they are the one that slept, at one address, close each other's connection and
+number over each other. The host or platform that gives out addresses owes
+this, as it owes that they are not spoofed.
+
+What a copy has under the original's id it never says again. Before the word
+reaches the holder, the identity record of the log's folder
+([`disown`](crates/client/src/ring/disk.rs)) names the id as given up for
+itself, dropping one given up earlier: no HELLO is said with either, and no new
+id notes them as owed their grants. A client restarted before the copy has an id
+of its own reads the mark and takes itself for a copy again before it dials.
+Otherwise it would give the original's folders back, closing the original's
+connection as it did. A copy that replaces a dead original does not return the
+dead one's grants early; they end with its lease.
+
 The counter is loaded again inside the holder's lock before each local answer,
 and compared before each record is written to the server. The platform speaks
 through [`Platform`](crates/client/src/platform.rs), which the process holding
 the mount takes before it supervises: `prepare_sleep(patience)` and
 `woke(copy)` write a word into a page of the memory file, on which a thread
 sleeps (a futex), one for up to 127 mounts. A word a dead process had not finished is its
-successor's, and a sleep stands, in every process and link, until `woke`. A
+successor's, and a sleep stands, in every process and link, until `woke`.
+"The one that slept" is said about one restore. A machine copied before it took
+the word finds it still in the page, so `woke` writes the counter's value beside
+the word, and `woke(false)` of any other value is no word: it returns an error,
+and the rules above apply, the 5 seconds with them
+([`word_stands`](crates/kernels/src/ownership/holder/life.rs), Verus). "A copy"
+counts whenever it is read. The process holding the mount and its workers share
+the page across an upgrade. A worker older than the value does not look at it. A
+holder older than it writes none, which the worker can tell from an earlier
+one's, and the worker takes that word as it did before: until both are new, a
+copy can still inherit it. A
 mount says it may sleep only when the server counts nothing as lent to it and no
 GRANT of its own is out: one answered beside the SLEEP is given back first. The
 server lends a sleeper nothing until WOKE, or a HELLO from a later boot number
@@ -2866,6 +2904,9 @@ what its logs hold.
 on a thread of its own, so one that waits for its server holds up no other.
 `metrics` is answered the same way and waits for none of them
 ([Metrics](#metrics)).
+`prepare-sleep` and `woke` say the platform's word to every mount at once, one
+word at a time for the process, and answer with the mounts that did not say
+yes. Exit codes: DEPLOYMENT.md, "Snapshot or fork a client machine".
 
 **Upgrade.** Under systemd a restart of the service is the upgrade: the new
 binary starts with what is stored. With no store,
@@ -3077,8 +3118,8 @@ To get out of a wait held by a dead mount, abort it
 | Linux | What is waited for |
 |---|---|
 | before 6.16 | `WritebackTmp`: exact, but every mount's |
-| 6.16 and later | `syncfs` itself, this mount's: a page is under writeback until answered, and `WritebackTmp` is always 0 |
-| 6.18.8 to 6.18.20, 6.19.0 to 6.19.10 | nothing: `syncfs` skips FUSE. No volume is mounted (`fuse/mount.rs`) |
+| 6.16 to 6.18.20, 6.19.0 to 6.19.10 | `syncfs` itself, this mount's: a page is under writeback until answered, and `WritebackTmp` is always 0 |
+| 6.18.21, 6.19.11, 7.0 and later | nothing: `syncfs` skips FUSE. No volume is mounted (`fuse/mount.rs`) |
 
 The
 `syncfs` is made on the folder kept since the mount was made: it asks nothing

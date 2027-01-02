@@ -1,9 +1,14 @@
 //! What may leave the log. An entry is what a successor answers its request
 //! from, so it stays until the request has its answer, however durable the
 //! change is: without it the request runs again.
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
+use super::answers::among;
+#[cfg(verus_keep_ghost)]
+use super::end;
 use super::{Holder, Position};
+use crate::ownership::GrantId;
 
 verus! {
 
@@ -74,6 +79,50 @@ pub fn rolled_back(said: Position, known: Position) -> (result: bool)
         result <==> said.0 < known.0,
 {
     said.0 < known.0
+}
+
+/// Some grant the holder has is one the server lists (`listed`).
+pub open spec fn holds_listed(h: Holder, listed: Seq<GrantId>) -> bool {
+    exists|i: int| 0 <= i < h.grants@.len() && listed.contains((#[trigger] h.grants@[i]).number)
+}
+
+/// Whether the server has applied more (`said`, its answer to HELLO) than the
+/// log holds, while it still lists a grant the holder has (`listed`) and the
+/// guest has not booted again. Another machine has used the id since: this is
+/// a copy of it, told so or not.
+///
+/// A grant still listed was the holder's all along, so the server's log of this
+/// id is the one it has known since. The content of a position is fixed once
+/// logged and logged before it is sent, so a server no further than the log's
+/// end has run only this holder's own past. With no grant of its own listed
+/// the holder is not asked: what it had is gone, which it hears as that, and
+/// the server's log may be a new one that starts further on.
+///
+/// Asked before anything more is logged: what this one would log at those
+/// positions the server would take for run already.
+pub fn outrun(h: &Holder, listed: &Vec<GrantId>, said: Position) -> (result: bool)
+    ensures
+        result <==> !h.rejoining && said.0 > end(*h) && holds_listed(*h, listed@),
+{
+    if h.rejoining || said.0 <= h.base.0 || said.0 - h.base.0 <= h.entries.len() as u64 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < h.grants.len()
+        invariant
+            i <= h.grants.len(),
+            !h.rejoining,
+            said.0 > end(*h),
+            forall|k: int| 0 <= k < i ==> !listed@.contains((#[trigger] h.grants@[k]).number),
+        decreases h.grants.len() - i,
+    {
+        if among(listed, h.grants[i].number) {
+            assert(listed@.contains(h.grants@[i as int].number));
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Whether a lost log may be set aside, which takes every entry with it:
