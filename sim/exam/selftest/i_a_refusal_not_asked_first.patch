@@ -1,0 +1,15 @@
+diff --git a/crates/client/src/mount/own/change.rs b/crates/client/src/mount/own/change.rs
+index d2b17e20..3aaafa0f 100644
+--- a/crates/client/src/mount/own/change.rs
++++ b/crates/client/src/mount/own/change.rs
+@@ -80,9 +80,7 @@ impl Mount {
+         // What the server would refuse is refused here, to this call: a change
+         // answered and then refused would end the log. Every change a holder
+         // answers is logged through here.
+-        if let Some(status) = change.refused(state.owned.holder().ids) {
+-            return Err(Step::fail(errno(status)));
+-        }
++        let _ = errno;
+         let bytes = change.logged_bytes();
+         let linked = named.links > 1;
+         let call = Call {

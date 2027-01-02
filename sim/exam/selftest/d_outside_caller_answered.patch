@@ -1,0 +1,15 @@
+diff --git a/crates/client/src/mount/own/mod.rs b/crates/client/src/mount/own/mod.rs
+index f0c423f5..52353982 100644
+--- a/crates/client/src/mount/own/mod.rs
++++ b/crates/client/src/mount/own/mod.rs
+@@ -82,9 +82,7 @@ impl Mount {
+         // A caller the volume has no id for is not answered here: the server
+         // refuses it, as it does on plain NFS.
+         let ids = self.owner.state().owned.holder().ids;
+-        if asked.caller.uid() >= ids || asked.caller.gid() >= ids {
+-            return self.elsewhere(asked, about);
+-        }
++        let _ = ids;
+         match *call {
+             Call::Lookup { name } => self.own_lookup(asked, name),
+             Call::Getattr { .. } => self.own_getattr(asked),

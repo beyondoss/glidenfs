@@ -1,0 +1,13 @@
+diff --git a/crates/client/src/mount/waits.rs b/crates/client/src/mount/waits.rs
+index db71177a..8f2c85bc 100644
+--- a/crates/client/src/mount/waits.rs
++++ b/crates/client/src/mount/waits.rs
+@@ -30,7 +30,7 @@ pub(super) fn in_the_way(
+         let mut joined: Vec<Range> = Vec::new();
+         for range in ranges {
+             match joined.last_mut() {
+-                Some(last) if range.lo <= last.hi.saturating_add(1) => {
++                Some(last) if range.lo <= last.hi => {
+                     last.hi = last.hi.max(range.hi);
+                 }
+                 _ => joined.push(range),
