@@ -533,10 +533,11 @@ fn mounted_saying(
         }
     });
     let began = Instant::now();
+    // A mount that went without a goodbye is waited out: its lease.
     while !dir.join(format!("pid-{name}")).exists() {
         check(
             || "no worker".into(),
-            began.elapsed() < PATIENCE && !serving.is_finished(),
+            began.elapsed() < LENDS && !serving.is_finished(),
         )?;
         thread::sleep(Duration::from_millis(20));
     }
