@@ -1,16 +1,15 @@
 verus: refused
 tests: scenarios::sharing
+diff --git a/crates/kernels/src/ownership/server/access.rs b/crates/kernels/src/ownership/server/access.rs
+index 681db449..df5af91b 100644
 --- a/crates/kernels/src/ownership/server/access.rs
 +++ b/crates/kernels/src/ownership/server/access.rs
-@@ -60,10 +60,7 @@
-                     0 <= u < t ==> !in_the_way(*grant, who, (#[trigger] touched@[u])@, moves),
+@@ -99,7 +99,7 @@ fn blocker(grants: &Vec<Grant>, who: OwnerId, touched: &Vec<Node>, moves: bool,
+                     0 <= u < t ==> !in_the_way(*grant, who, (#[trigger] touched@[u])@, moves, arrives),
              decreases touched.len() - t,
          {
--            if (grant.owner.0 != who.0 && (touched[t].len() == 0 || is_covered(
--                &grant.node,
--                &touched[t],
--            ))) || (moves && is_covered(&touched[t], &grant.node)) {
-+            if (moves && is_covered(&touched[t], &grant.node)) {
-                 return Some(i);
-             }
-             t += 1;
+-            if ((grant.owner.0 != who.0 || arrives) && (touched[t].len() == 0 || is_covered(
++            if (arrives && (touched[t].len() == 0 || is_covered(
+                 &grant.node,
+                 &touched[t],
+             ))) || (moves && is_covered(&touched[t], &grant.node)) {

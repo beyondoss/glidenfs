@@ -367,8 +367,17 @@ for name in $names; do
     if want binary && [ -z "$check" ]; then
         read -r target tests <<<"$said"
         mkdir -p "$CARGO_TARGET_DIR/tmp"
-        bounded 1500 bash -c 'umask 077; exec "$@"' binary cargo test --locked -p glidenfs --features fixture \
-            --test "$target" --no-fail-fast
+        package=(-p glidenfs --features fixture)
+        only=()
+        # The models are test binaries of the kernels. Only the named scenarios
+        # run: under a fault another one may explore without end.
+        if [ -e "crates/kernels/tests/$target.rs" ] || [ -d "crates/kernels/tests/$target" ]; then
+            package=(-p glidenfs-kernels)
+            # shellcheck disable=SC2206 # the tests are words
+            only=(-- --exact $tests)
+        fi
+        bounded 1500 bash -c 'umask 077; exec "$@"' binary cargo test --locked "${package[@]}" \
+            --test "$target" --no-fail-fast "${only[@]}"
         ran && for test in $tests; do
             grep -qE "test $test \.\.\. .*FAILED|^    $test$" <<<"$out" || why+=" $test did not fail;"
         done

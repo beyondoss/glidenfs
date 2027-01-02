@@ -3,14 +3,20 @@ verus: refused
 binary: ownership_model scenarios::a_restart_that_lends_no_more
 red: nothing forbidden happened
 diff --git a/crates/kernels/src/ownership/server.rs b/crates/kernels/src/ownership/server.rs
-index ced62299..d95a590e 100644
+index fb2db6eb..b23577a5 100644
 --- a/crates/kernels/src/ownership/server.rs
 +++ b/crates/kernels/src/ownership/server.rs
-@@ -699,7 +699,7 @@ pub fn reload(s: Server, lends: bool) -> (result: Server)
+@@ -711,13 +711,7 @@ pub fn reload(s: Server, lends: bool) -> (result: Server)
      }
      // A request of no owner's, of a file that may be anywhere.
      let touched: Vec<Node> = vec![Vec::new()];
--    let everything = Event::Access { who: OwnerId(0), touched, moves: false, stale: false };
+-    let everything = Event::Access {
+-        who: OwnerId(0),
+-        touched,
+-        moves: false,
+-        arrives: false,
+-        stale: false,
+-    };
 +    let everything = Event::OwnerEnded { owner: s.grants[0].owner };
      let (s, _) = step(s, everything, Millis(0));
      s

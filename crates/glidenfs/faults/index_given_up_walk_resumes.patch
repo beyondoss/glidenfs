@@ -1,8 +1,10 @@
 A walk ending after its index was given up takes it up again.
 server: nfs::tests::owners::indexed::a_folder_moved_under_the_walk_gives_the_index_up
+diff --git a/crates/glidenfs/src/owner/index.rs b/crates/glidenfs/src/owner/index.rs
+index f8c239d7..5ab3e092 100644
 --- a/crates/glidenfs/src/owner/index.rs
 +++ b/crates/glidenfs/src/owner/index.rs
-@@ -356,9 +356,6 @@ impl Ownership {
+@@ -397,9 +397,6 @@ impl Ownership {
              return Ok(());
          };
          // Given up meanwhile: what was read is nothing.
@@ -12,12 +14,12 @@ server: nfs::tests::owners::indexed::a_folder_moved_under_the_walk_gives_the_ind
          let (todo, found) = match walked {
              Ok(Some(walked)) => walked,
              Ok(None) => {
-@@ -379,7 +376,7 @@ impl Ownership {
+@@ -420,7 +417,7 @@ impl Ownership {
          } else {
              Walked::Left
          };
 -        index.hear_during(what, changing);
 +        index.state = walk(Walk::Reading, what, changing);
-         index.todo = todo;
-         table.indexes.add(number, &found);
-         Ok(())
+         if !todo.is_empty() {
+             crate::watch::tell(&crate::watch::Fact::Walking);
+         }

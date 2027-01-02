@@ -83,17 +83,21 @@ fn mapped_writes() {
     check(scenario, &[BACK, SERVED]);
 }
 
-/// A rename across the grant's edge behind unsent changes.
+/// A rename across the grant's edge behind unsent changes, into a folder
+/// outside it: the grant stays while the request is at the server, so only the
+/// holder keeps a local change off what moves. A rename into a folder under the
+/// grant takes it back first. The file held open outside keeps the server from
+/// lending the root, which would put the other folder under the grant.
 #[test]
 fn borders() {
     let scenario = Scenario {
         asks: [&[At::D], &[]],
         files: [&[At::F], &[]],
-        plain: &[Use::Read(At::F)],
+        plain: &[Use::Read(At::F), Use::Hold(At::Link)],
         asked: 1,
         writes: 3,
         borders: true,
-        into: [Some(At::E), None],
+        into: [Some(At::X), None],
         eager: true,
         ..NOTHING
     };

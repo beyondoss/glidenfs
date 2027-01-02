@@ -1,9 +1,10 @@
 A grant given back for our own call is asked for again at once.
 lent: churn
 diff --git a/crates/kernels/src/ownership/asks.rs b/crates/kernels/src/ownership/asks.rs
+index 27071482..6f3e7331 100644
 --- a/crates/kernels/src/ownership/asks.rs
 +++ b/crates/kernels/src/ownership/asks.rs
-@@ -38,7 +38,7 @@
+@@ -38,7 +38,7 @@ impl<T: Copy + Sub<Output = Duration>> Asks<T> {
          if own != self.own.0 {
              self.own = (own, Some(now));
          }
@@ -11,4 +12,4 @@ diff --git a/crates/kernels/src/ownership/asks.rs b/crates/kernels/src/ownership
 +        false
      }
  
-     /// Whether `folder` is to be asked for now, `given` grants having been
+     /// Whether `folder` was last asked for less than `within` ago.

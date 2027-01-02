@@ -1,11 +1,12 @@
 The kernel's FORGET drops a lost change nobody has heard of.
 client: tree::tests::a_loss_nobody_heard_outlives_the_kernels_forget
 diff --git a/crates/client/src/tree/mod.rs b/crates/client/src/tree/mod.rs
+index 5319142e..08c83dd7 100644
 --- a/crates/client/src/tree/mod.rs
 +++ b/crates/client/src/tree/mod.rs
-@@ -779,7 +779,6 @@
+@@ -964,7 +964,6 @@ impl Tree {
          node != ROOT
-             && known.record.lookups == 0
+             && known.lookups == 0
              && known.opens.is_empty()
 -            && known.record.loss != Loss::Unseen
              && known.record.handle.is_some()

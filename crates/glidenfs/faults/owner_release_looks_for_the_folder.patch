@@ -1,14 +1,14 @@
 A RELEASE of a grant whose folder is no longer where it was lent is answered STALE and the grant stays.
 server: nfs::tests::owners::gone::a_grant_whose_folder_is_gone_is_given_back
+diff --git a/crates/glidenfs/src/owner/calls.rs b/crates/glidenfs/src/owner/calls.rs
+index 76aaf4a7..dd5347ea 100644
 --- a/crates/glidenfs/src/owner/calls.rs
 +++ b/crates/glidenfs/src/owner/calls.rs
-@@ -420,19 +420,11 @@ impl Ownership {
+@@ -486,17 +486,11 @@ impl Ownership {
          // answers with nothing.
          let mut changed = Vec::new();
          if let Ok(node) = self.lent(caller.owner, number) {
--            // What is said of the folder never keeps the grant here: the
--            // holder takes a STALE answer to RELEASE for a grant already gone,
--            // and would not give it back again.
+-            // What is said of the folder never keeps the grant here.
 -            match export.volume.folder_at(&export.core, &node) {
 -                Ok(folder) => changed.push(wire::Changed {
 -                    fileid: node.last().ok_or(SERVERFAULT)?.0,
