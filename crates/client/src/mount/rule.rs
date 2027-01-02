@@ -162,10 +162,15 @@ impl Mount {
                 go_after(state.owned.saved(upto), seen)?;
                 Ok(Ruling::Server)
             }
-            Answer::Wait => Err(Step::Park {
-                seen,
-                on: On::LentFolder,
-            }),
+            Answer::Wait => {
+                let holder = state.owned.holder();
+                let on = if holder.base < holder.carried {
+                    On::LogUnsent
+                } else {
+                    On::LentFolder
+                };
+                Err(Step::Park { seen, on })
+            }
             Answer::Local => Ok(Ruling::Owned),
         }
     }

@@ -52,6 +52,7 @@ fn extend(h: Holder, sent: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         result.losses == h.losses,
         inv(result),
         result == (Holder { until: result.until, ..h }),
@@ -90,6 +91,7 @@ pub(super) fn counted(h: Holder, number: GrantId, upto: Position, keeps: u64) ->
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         inv(result),
         result == (Holder { keeps: result.keeps, ..h }),
         result.keeps == h.keeps || (h.base.0 <= upto.0 && result.keeps as int == less_kept(
@@ -122,6 +124,7 @@ pub(super) fn roomed(h: Holder, number: GrantId, upto: Position, left: Disk) -> 
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         inv(result),
         result == (Holder { grants: result.grants, ..h }),
         super::same_held(result.grants@, h.grants@),
@@ -182,6 +185,7 @@ pub(super) fn granted(
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
@@ -231,6 +235,7 @@ pub(super) fn renewed(h: Holder, sent: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
@@ -250,6 +255,7 @@ pub(super) fn refused(h: Holder) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         result.keeps == h.keeps,
         inv(result),
         result.base == h.base,
@@ -286,6 +292,7 @@ pub(super) fn recall(h: Holder, number: GrantId, cause: Cause, now: Millis) -> (
     ensures
         result.0.keeps == h.keeps,
         result.0.losses == h.losses,
+        result.0.carried == h.carried,
         inv(result.0),
         result.0.base == h.base,
         result.0.entries == h.entries,
@@ -326,6 +333,7 @@ pub(super) fn drained(h: Holder, number: GrantId) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
@@ -357,6 +365,7 @@ pub(super) fn adopted(h: Holder, number: GrantId) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
@@ -397,6 +406,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
     requires
         inv(h),
     ensures
+        result.0.carried == h.carried,
         result.0.keeps == h.keeps,
         result.0.losses == h.losses,
         inv(result.0),

@@ -2187,6 +2187,14 @@ the records of requests the FUSE memory no longer holds and keeps the others
 (`Event::Unanswered`); a new guest boot drops them all. One still waiting for
 changes the server does not hold when they are lost never goes: EIO.
 
+**A new boot's programs wait for the last boot's log.** No call about a name or
+node is answered, here or by the server, until the server holds durably all that
+the disk kept: a file made before the boot would be missing and then appear. The
+holder keeps where that log ends (`Holder::carried`) and `holder::call` says
+wait (Verus), as for a server not yet heard from; the wait asks for the sync. It
+is over by the server's word, a signal or a loss. The link sends from the log and
+asks no program's call, so it does not wait on itself.
+
 **The holder's record is made whole.** A new mount takes up the ring before it
 keeps the record, which is one write: a death before it leaves no record, and the
 next worker takes the ring up again.

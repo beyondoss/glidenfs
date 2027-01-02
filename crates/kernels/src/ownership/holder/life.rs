@@ -24,6 +24,7 @@ pub(super) fn worker_restarted(h: Holder, now: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
@@ -101,6 +102,7 @@ pub(super) fn guest_restarted(h: Holder, kept: Position, boot: Boot, generation:
         result.crossings@.len() == 0,
         result.entries@.len() <= h.entries@.len(),
         result.entries@ == h.entries@.subrange(0, result.entries@.len() as int),
+        result.carried.0 == end(result),
 {
     let have = h.entries.len() as u64;
     let past = kept.0.saturating_sub(h.base.0);
@@ -118,6 +120,7 @@ pub(super) fn guest_restarted(h: Holder, kept: Position, boot: Boot, generation:
     h.synced_at = Millis(0);
     h.applied = h.base;
     h.written = Position(h.base.0 + h.entries.len() as u64);
+    h.carried = h.written;
     h.rejoining = true;
     h
 }
@@ -128,6 +131,7 @@ pub(super) fn rejoined(h: Holder, boot: Boot, upto: Position, now: Millis) -> (r
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
@@ -176,6 +180,7 @@ fn fresh(h: Holder) -> (result: Holder)
             u64::MAX,
         ),
         result.lost == h.lost,
+        result.carried.0 == 0,
 {
     let mut h = h;
     let covered = if h.base.0 < u64::MAX { h.base.0 } else { u64::MAX - 1 };
@@ -186,6 +191,7 @@ fn fresh(h: Holder) -> (result: Holder)
     h.applied = Position(0);
     h.written = Position(0);
     h.wanted = Position(0);
+    h.carried = Position(0);
     h.rejoining = false;
     assert(log::total(h.entries@) == 0);
     h
@@ -197,6 +203,7 @@ pub(super) fn unknown(h: Holder) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
+        result.0.carried == h.carried || result.0.carried.0 == 0,
         result.0.keeps <= h.keeps,
         !h.lost && result.0.lost ==> moved(h.crossings@, result.0.crossings@, h.base.0, None, u64::MAX),
         !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
@@ -230,6 +237,7 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
     requires
         inv(h),
     ensures
+        result.0.carried == h.carried || result.0.carried.0 == 0,
         result.0.keeps <= h.keeps,
         !h.lost && result.0.lost ==> moved(h.crossings@, result.0.crossings@, h.base.0, None, u64::MAX),
         !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
@@ -264,6 +272,7 @@ pub(super) fn cleared(h: Holder) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
+        result.0.carried == h.carried || result.0.carried.0 == 0,
         result.0.keeps <= h.keeps,
         result.0.losses == h.losses,
         inv(result.0),

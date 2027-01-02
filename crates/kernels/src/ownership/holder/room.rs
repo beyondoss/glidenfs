@@ -38,6 +38,7 @@ pub(super) fn closed(h: Holder, number: GrantId) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         inv(result),
         result == (Holder { grants: result.grants, ..h }),
         super::same_held(result.grants@, h.grants@),
@@ -92,6 +93,7 @@ pub(super) fn recounted(h: Holder, open: Vec<GrantId>) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.carried == h.carried,
         inv(result),
         result == (Holder { grants: result.grants, ..h }),
         super::same_held(result.grants@, h.grants@),

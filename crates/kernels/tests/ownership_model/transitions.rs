@@ -792,6 +792,7 @@ impl World {
         self.cut.extend(unkept.map(|c| c.id));
         let side = &mut self.holders[h];
         side.kept = Some(kept);
+        side.carried = kept;
         (side.replay, side.read) = (Replay::Over, 0);
         // The new mount never said SLEEP and hears no WOKE for it.
         side.slept_over |= side.announced;

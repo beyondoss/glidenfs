@@ -309,6 +309,10 @@ pub struct Holder {
     pub synced_at: Millis,
     /// The guest booted again and the server has not yet said so.
     pub rejoining: bool,
+    /// Where the log ended at the guest's last boot, 0 with none to settle. No
+    /// call is answered until `base` is there: a program is told nothing the
+    /// server says before the server has what this disk kept.
+    pub carried: Position,
     /// Writers wait at this many entries.
     pub cap_entries: u64,
     /// And at this many bytes.
@@ -606,6 +610,7 @@ impl Holder {
             wanted: Position(0),
             synced_at: Millis(0),
             rejoining: false,
+            carried: Position(0),
             cap_entries,
             cap_bytes,
             given: Given { opens_room: 0, other_room: 0, own_call: 0, server: 0 },
@@ -683,6 +688,7 @@ pub(super) fn lose(h: Holder) -> (result: Holder)
         inv(h),
         h.grants@.len() == 0,
     ensures
+        result.carried == h.carried,
         inv(result),
         result == (Holder {
             lost: true,
@@ -738,6 +744,10 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             _ => false,
         },
         h.lost && !(event is Cleared || event is GuestRestarted) ==> result.0.lost,
+        // A new boot has all its log to settle, and only it makes work of
+        // that kind.
+        event is GuestRestarted ==> result.0.carried.0 == end(result.0),
+        result.0.carried != h.carried ==> event is GuestRestarted || result.0.carried.0 == 0,
         // A file that was gone stays gone, and every new loss takes the files
         // open at it.
         result.0.losses >= h.losses,

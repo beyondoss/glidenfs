@@ -66,6 +66,7 @@ pub(super) fn unlocked(h: Holder, id: LockId, keeps: bool, going_back: bool) -> 
     requires
         super::inv(h),
     ensures
+        result.0.carried == h.carried,
         result.0.keeps == h.keeps,
         result.0.losses == h.losses,
         super::inv(result.0),
@@ -99,6 +100,7 @@ pub(super) fn crossed(h: Holder, id: CrossId) -> (result: Holder)
     requires
         super::inv(h),
     ensures
+        result.carried == h.carried,
         super::inv(result),
         result == (Holder { crossings: result.crossings, ..h }),
         !has_crossing(result.crossings@, id),
@@ -137,6 +139,7 @@ pub(super) fn ran(h: Holder, id: CrossId) -> (result: Holder)
     requires
         super::inv(h),
     ensures
+        result.carried == h.carried,
         super::inv(result),
         result == (Holder { crossings: result.crossings, ..h }),
         super::ran_one(h.crossings@, result.crossings@, id),
@@ -198,6 +201,7 @@ pub(super) fn unanswered(h: Holder, held: Vec<CrossId>) -> (result: Holder)
     requires
         super::inv(h),
     ensures
+        result.carried == h.carried,
         super::inv(result),
         result == (Holder { crossings: result.crossings, ..h }),
         forall|i: int|
