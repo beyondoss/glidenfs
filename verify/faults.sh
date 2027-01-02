@@ -353,7 +353,11 @@ for name in $names; do
     if want binary && [ -z "$check" ]; then
         read -r target tests <<<"$said"
         mkdir -p "$CARGO_TARGET_DIR/tmp"
-        bounded 1500 bash -c 'umask 077; exec "$@"' binary cargo test --locked -p glidenfs --features fixture \
+        package=(-p glidenfs --features fixture)
+        # The models are test binaries of the kernels.
+        [ ! -e "crates/kernels/tests/$target.rs" ] && [ ! -d "crates/kernels/tests/$target" ] ||
+            package=(-p glidenfs-kernels)
+        bounded 1500 bash -c 'umask 077; exec "$@"' binary cargo test --locked "${package[@]}" \
             --test "$target" --no-fail-fast
         ran && for test in $tests; do
             grep -qE "test $test \.\.\. .*FAILED|^    $test$" <<<"$out" || why+=" $test did not fail;"
