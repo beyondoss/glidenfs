@@ -45,6 +45,8 @@ struct Call {
     /// Its program was sent a signal while it was out.
     signalled: bool,
     around: Around,
+    /// A lock out over a snapshot its machine went on from as a copy.
+    over_copy: bool,
 }
 
 const EIO: i32 = 5;
@@ -73,11 +75,23 @@ impl Call {
             unsure,
             signalled,
             around,
+            over_copy: false,
         }
     }
 
     /// The orders of this call that explain its answer: the disk after each.
     fn after(&self, disk: &Disk) -> Vec<Disk> {
+        let mut after = self.explained(disk);
+        // The copy's session may have been asked before the client lost what it held, or after: a lock granted before is lost with the rest.
+        if self.over_copy && self.outcome == Some(Outcome::Ok) {
+            let lost = Call::lost_locks(self.program, self.machine, self.asked);
+            let gone: Vec<Disk> = after.iter().flat_map(|disk| lost.explained(disk)).collect();
+            after.extend(gone);
+        }
+        after
+    }
+
+    fn explained(&self, disk: &Disk) -> Vec<Disk> {
         let with = |done: &dyn Fn(&mut Disk) -> bool| {
             let mut after = disk.clone();
             done(&mut after).then_some(after)
@@ -209,6 +223,7 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                     signalled: signalled[usize::from(program)],
                     // Its own machine's, or the machine of whoever took the lock: a program of either.
                     around: Around { waiting: Vec::new(), restarted: !client_kills.is_empty() },
+                    over_copy,
                 });
                 // A change the server was asked for, answered: the client has a session of the server that is there.
                 if by == By::Server && outcome != Outcome::Errno(EIO) && asked > ended {
@@ -254,6 +269,7 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                             unsure: 0,
                             signalled: false,
                             around: Around::default(),
+                            over_copy: false,
                         });
                     }
                 }
