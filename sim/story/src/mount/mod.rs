@@ -25,6 +25,16 @@ pub const NAMES: u8 = 3;
 pub const FDS: u8 = 2;
 /// Eight-byte blocks written by number; appends go past them.
 pub const BLOCKS: u8 = 3;
+/// The volume's user and group ids are `0..IDS`.
+pub const IDS: u32 = 1000;
+/// A block 1 MiB into a file, where a write leaves a hole behind.
+pub const FAR: u32 = 1 << 17;
+/// The blocks of a write of three pages.
+pub const LONG: u32 = 1536;
+/// The files one burst makes, writes and removes: 300 changes, past the window of 256.
+pub const BURST: u32 = 100;
+/// The modes a `chmod` sets.
+pub const MODES: [u32; 4] = [0o600, 0o640, 0o755, 0o444];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum What {
@@ -154,6 +164,11 @@ pub enum Wake {
     CopyUntold,
 }
 
+/// The machine whose programs may wait for a record lock while they hold one, so that every circle of waits is of one mount.
+pub fn circle_machine(seed: u64) -> u8 {
+    u8::from(seed / 4 % 2 == 1)
+}
+
 /// What a program does. `name` is `folder * NAMES + name in it`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Act {
@@ -165,8 +180,31 @@ pub enum Act {
     Size { fd: u8 },
     Resize { fd: u8, blocks: u8 },
     /// A record lock of the blocks `from..to`; `to` past [`BLOCKS`] is to the end of any file.
-    Lock { fd: u8, from: u8, to: u8, exclusive: bool, wait: bool },
-    Unlock { fd: u8, from: u8, to: u8 },
+    Lock { fd: u8, from: u8, to: u8, exclusive: bool, wait: bool, #[serde(default)] by: LockBy },
+    Unlock { fd: u8, from: u8, to: u8, #[serde(default)] by: LockBy },
+    /// Ask who holds a lock in the way of this one (`F_GETLK`).
+    TestLock { fd: u8, from: u8, to: u8, exclusive: bool },
+    /// A signal that ends no program, to the next program of this machine.
+    Signal,
+    FsyncFolder { folder: u8 },
+    /// `chown`, `chmod`, `utimes`.
+    Set { name: u8, set: Set },
+    /// Make a name the volume cannot hold: one of the server's own, or one too long.
+    Refused { name: u8, way: Way, long: bool },
+    Symlink { name: u8 },
+    Readlink { name: u8 },
+    Mknod { name: u8, node: Special },
+    Statfs,
+    /// A write far past the end.
+    WriteFar { fd: u8 },
+    /// A write of several pages.
+    WriteLong { fd: u8, block: u8 },
+    /// Look up and list as a user the volume has no id for.
+    Outsider { name: u8 },
+    /// Open by handle the file that was last opened at `fd`, before or after a reboot.
+    ByHandle { fd: u8 },
+    /// Many small changes of names no other program has.
+    Burst { folder: u8 },
     Stat { name: u8 },
     Unlink { name: u8 },
     Rename { name: u8, to: u8 },
@@ -175,6 +213,65 @@ pub enum Act {
     /// The next thing done to a folder inside `folder`: it is made with a file
     /// in it, moved, and removed.
     Fold { folder: u8 },
+}
+
+/// Whose a lock is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum LockBy {
+    /// A record lock of the program (POSIX).
+    #[default]
+    Program,
+    /// A record lock of the open file description (`F_OFD_SETLK`).
+    Open,
+    /// `flock`: of the whole file, and of the open file description.
+    Flock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Id {
+    Root,
+    /// The last id of the volume.
+    Last,
+    /// The first one it lacks.
+    Outside,
+}
+
+impl Id {
+    pub fn number(self) -> u32 {
+        match self {
+            Self::Root => 0,
+            Self::Last => IDS - 1,
+            Self::Outside => IDS,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Set {
+    Owner(Id),
+    Group(Id),
+    /// One of [`MODES`].
+    Mode(u8),
+    /// The time of the last change, set to this many seconds past a fixed one. Nothing shows it.
+    Times(u8),
+}
+
+/// How a name is made.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Way {
+    Create,
+    Mkdir,
+    Symlink,
+    Mknod,
+    Rename,
+    Link,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Special {
+    Fifo,
+    Socket,
+    Device,
 }
 
 /// One request of a guest kernel. `node` is what a LOOKUP on that machine named a file; `open` is the id of the open.
@@ -187,14 +284,30 @@ pub enum Op {
     Close { open: u64 },
     /// The end of the program's locks on that file, as each `close` is.
     Flush { open: u64 },
-    Write { open: u64, block: u8, tag: u64 },
-    Read { open: u64, block: u8 },
+    Write { open: u64, block: u32, blocks: u32, tag: u64 },
+    Read { open: u64, block: u32 },
     Fsync { open: u64 },
     /// By the open, or by the name's node.
     Size { open: Option<u64>, node: u64 },
     Resize { open: u64, blocks: u8 },
-    Lock { open: u64, from: u8, to: u8, exclusive: bool, wait: bool },
-    Unlock { open: u64, from: u8, to: u8 },
+    Lock { open: u64, from: u8, to: u8, exclusive: bool, wait: bool, by: LockBy },
+    Unlock { open: u64, from: u8, to: u8, by: LockBy },
+    TestLock { open: u64, from: u8, to: u8, exclusive: bool },
+    FsyncFolder { folder: u8 },
+    SetAttr { node: u64, set: Set },
+    /// A name the volume cannot hold, looked up (`way` none) or made. `name` is what a rename or link would give it to.
+    Refused { name: u8, way: Option<Way>, long: bool },
+    /// Its target names the call.
+    Symlink { name: u8 },
+    Readlink { node: u64 },
+    Mknod { name: u8, node: Special },
+    Statfs,
+    /// A LOOKUP, and a listing, by a user the volume has no id for.
+    Outsider { name: u8 },
+    OutsiderList { folder: u8 },
+    /// A LOOKUP of `.` by the node that the call `got` opened. `stale`: the mount was made again since, and one that lends may have forgotten.
+    ByHandle { node: u64, got: u64, stale: bool },
+    Burst { folder: u8 },
     Unlink { name: u8 },
     Rename { name: u8, to: u8 },
     Link { node: u64, name: u8 },
@@ -218,7 +331,8 @@ impl Op {
             | Self::Fsync { open }
             | Self::Resize { open, .. }
             | Self::Lock { open, .. }
-            | Self::Unlock { open, .. } => Some(open),
+            | Self::Unlock { open, .. }
+            | Self::TestLock { open, .. } => Some(open),
             Self::Size { open, .. } => open,
             _ => None,
         }
@@ -232,8 +346,11 @@ pub enum Outcome {
     Value(u64),
     /// The read began at or past the end.
     End,
-    /// The length in blocks, and how many names the file has.
-    Size { blocks: u64, links: u32 },
+    /// `stat`: the length in blocks of eight bytes, the names, the whole mode, the owner and the sectors it takes. Not its times: the
+    /// simulation tells one constant for every time.
+    Attr { blocks: u64, links: u32, mode: u32, uid: u32, gid: u32, sectors: u64 },
+    /// A lock is in the way: its blocks `from..to` as [`Act::Lock`] has them, and the process named.
+    Held { from: u8, to: u8, exclusive: bool, pid: u32 },
     /// Bit `n`: the folder's name `n`.
     Names(u8),
     Errno(i32),
@@ -245,6 +362,10 @@ pub enum Event {
     Answered { program: u8, id: u64, at_us: u64, outcome: Outcome, by: By },
     Unanswered { program: u8, id: u64, at_us: u64 },
     Skipped { program: u8, act: String },
+    /// The program was sent a signal.
+    Signalled { program: u8, at_us: u64 },
+    /// What the server's volume holds at the end, read from its disk.
+    OnDisk { entries: Vec<Entry> },
     /// `waiting`: how many requests of that machine the client had not answered.
     ClientKilled { machine: u8, waiting: u32, at_us: u64 },
     ClientStarted { machine: u8, at_us: u64 },
@@ -268,6 +389,22 @@ pub enum Event {
     /// The acts are over: what follows looks at everything, from each machine.
     Looking { at_us: u64 },
     Over { at_us: u64 },
+}
+
+/// A name in a folder of the server's volume.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub folder: u8,
+    pub name: String,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub links: u32,
+    /// A file's length in blocks, and its runs of blocks that are not zero.
+    pub blocks: u32,
+    pub runs: Vec<(u32, u32, u64)>,
+    /// A symlink's.
+    pub target: String,
 }
 
 pub struct Mount;
@@ -306,6 +443,9 @@ impl Story for Mount {
             What::Act { act, .. } => Some(format!("{act:?}")),
             _ => None,
         }
+    }
+    fn lends(seed: u64) -> bool {
+        !seed.is_multiple_of(4)
     }
     fn skipped(event: &Event) -> Option<&str> {
         match event {

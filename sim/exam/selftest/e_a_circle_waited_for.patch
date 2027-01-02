@@ -1,0 +1,13 @@
+diff --git a/crates/client/src/mount/waits.rs b/crates/client/src/mount/waits.rs
+index db71177a..75becc6b 100644
+--- a/crates/client/src/mount/waits.rs
++++ b/crates/client/src/mount/waits.rs
+@@ -102,7 +102,7 @@ impl Programs {
+         let mut seen = HashSet::new();
+         while let Some(holder) = next.pop() {
+             if holder == want.owner {
+-                return false;
++                return true;
+             }
+             if seen.insert(holder) {
+                 let theirs = self.waits.values().filter(|w| w.owner == holder);

@@ -1,9 +1,10 @@
 //! * `answered`: every call is answered.
 //! * `disk`: the calls can be put in an order, each somewhere between its question and its answer, in which one local disk gives every one of
 //!   the answers but those a server or client that dies excuses, below (linearizability, Herlihy and Wing 1990; the search is Wing and Gong's, remembering where it has been as Lowe's does).
+//! * `server-disk`: in such an order, the disk at the end holds what the server's volume holds.
 
-use super::disk::{Disk, libc_errno::ESTALE};
-use super::{By, Event, MACHINES, NAMES, Op, Outcome, PROGRAMS};
+use super::disk::{Around, Disk, Wait, libc_errno::EDEADLK, libc_errno::EINTR, libc_errno::ESTALE};
+use super::{By, Entry, Event, MACHINES, NAMES, Op, Outcome, PROGRAMS};
 use crate::check::{Violation, broke};
 use std::collections::HashSet;
 
@@ -41,6 +42,9 @@ struct Call {
     /// The names a call out at the same time may make or remove: whether a listing has them is not said (POSIX, `readdir`), and one of a
     /// rename may have both, on a local disk too.
     unsure: u8,
+    /// Its program was sent a signal while it was out.
+    signalled: bool,
+    around: Around,
 }
 
 const EIO: i32 = 5;
@@ -51,8 +55,25 @@ impl Call {
         let (outcome, op) = (Some(Outcome::Ok), Op::Copied);
         let quiet = (false, false, false, false, false, false, 0);
         let (after_kill, in_kill, in_copy, in_client_kill, untold, given_up, unsure) = quiet;
-        let answered = usize::MAX;
-        Self { program, id: 0, op, outcome, machine, asked: at, answered, after_kill, in_kill, in_copy, in_client_kill, untold, given_up, unsure }
+        let (signalled, around) = (false, Around::default());
+        Self {
+            program,
+            id: 0,
+            op,
+            outcome,
+            machine,
+            asked: at,
+            answered: usize::MAX,
+            after_kill,
+            in_kill,
+            in_copy,
+            in_client_kill,
+            untold,
+            given_up,
+            unsure,
+            signalled,
+            around,
+        }
     }
 
     /// The orders of this call that explain its answer: the disk after each.
@@ -63,13 +84,32 @@ impl Call {
         };
         let either = || [with(&|_| true), with(&|d| d.done(self.machine, self.program, self.id, self.op))].into_iter().flatten().collect();
         let Some(outcome) = self.outcome else { return either() };
+        // A signal ends a call that did nothing.
+        if self.signalled && outcome == Outcome::Errno(EINTR) {
+            return vec![disk.clone()];
+        }
         let failed = outcome == Outcome::Errno(EIO);
         // What may not be done twice, and was out as who had it died, may have been done or not. ARCHITECTURE.md, "Client NFS": "A call that
         // changes something and must not run twice, out when the server died or sent before the client could know that it had, may answer EIO
         // and have been done or not." A server stopped as planned has ended too, and keeps no session to answer the call again from. What it
         // saved is held to all the rest: `after_kill` is not set by it, so an open outlives it whether or not its file has a name.
-        let repeats =
-            matches!(self.op, Op::Lookup { .. } | Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } | Op::Size { .. } | Op::List { .. });
+        let repeats = matches!(
+            self.op,
+            Op::Lookup { .. }
+                | Op::Read { .. }
+                | Op::Write { .. }
+                | Op::Fsync { .. }
+                | Op::Size { .. }
+                | Op::List { .. }
+                | Op::TestLock { .. }
+                | Op::FsyncFolder { .. }
+                | Op::Readlink { .. }
+                | Op::Statfs
+                | Op::Refused { way: None, .. }
+                | Op::Outsider { .. }
+                | Op::OutsiderList { .. }
+                | Op::ByHandle { .. }
+        );
         let append = matches!(self.op, Op::Write { open, .. } if disk.appends(open));
         // A copy's calls out over the snapshot, likewise. ARCHITECTURE.md: "A call out when the snapshot was taken is never sent on the
         // original's session again [...]: one that may be made twice is made anew on the copy's session, and any other fails to its caller".
@@ -102,7 +142,7 @@ impl Call {
         if let (Op::List { folder }, Outcome::Names(seen)) = (self.op, outcome) {
             return with(&|d| (d.list(folder) ^ seen) & !self.unsure == 0).into_iter().collect();
         }
-        with(&|d| d.answers(self.machine, self.program, self.id, self.op, outcome)).into_iter().collect()
+        with(&|d| d.answers(self.machine, self.program, self.id, self.op, outcome, &self.around)).into_iter().collect()
     }
 }
 
@@ -118,7 +158,9 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
     let mut copies = Vec::new();
     // A program with a call out when its machine was copied loses its locks once that call is over.
     let mut copied = [false; CALLERS];
-    let mut client_kills = Vec::new();
+    let mut client_kills: Vec<(u8, usize)> = Vec::new();
+    let mut signalled = [false; CALLERS];
+    let mut volume: Option<&[Entry]> = None;
     let mut boots = [0_u8; MACHINES as usize];
     // Calls that end when their machine, up again, has first been answered: the server then has nothing left of what it was before.
     let mut ending: [Vec<(u8, usize)>; MACHINES as usize] = Default::default();
@@ -131,13 +173,23 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
         match *event {
             Event::Asked { program, id, op, at_us } => {
                 waiting[usize::from(program)] = Some((id, op, at, at_us < gone, untold[usize::from(program % MACHINES)]));
+                signalled[usize::from(program)] = false;
             }
+            Event::Signalled { program, .. } => signalled[usize::from(program)] = true,
+            Event::OnDisk { ref entries } => volume = Some(entries),
             Event::Answered { program, id, outcome, by, .. } => {
                 let Some((asked_id, op, asked, down, unheard)) = waiting[usize::from(program)].take() else { continue };
                 assert_eq!(asked_id, id, "a program has one call out");
                 let deaths = client_kills.iter().filter(|(machine, k)| *machine == program % MACHINES && *k > asked).count();
                 for (program, n) in ending[usize::from(program % MACHINES)].drain(..) {
                     calls[usize::from(program)][n].answered = at;
+                }
+                // A lock out over the snapshot is made anew on the copy's session (ARCHITECTURE.md: "one that may be made twice is made anew"): it is
+                // the copy's, and the ones lost are those held before it.
+                let over_copy = copied[usize::from(program)] && matches!(op, Op::Lock { .. });
+                if over_copy && std::mem::take(&mut copied[usize::from(program)]) {
+                    let machine = program % MACHINES + MACHINES * boots[usize::from(program % MACHINES)];
+                    calls[usize::from(program)].push(Call::lost_locks(program, machine, asked));
                 }
                 calls[usize::from(program)].push(Call {
                     program,
@@ -154,6 +206,9 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                     in_client_kill: deaths > 0,
                     untold: unheard,
                     given_up: deaths >= GIVEN_UP,
+                    signalled: signalled[usize::from(program)],
+                    // Its own machine's, or the machine of whoever took the lock: a program of either.
+                    around: Around { waiting: Vec::new(), restarted: !client_kills.is_empty() },
                 });
                 // A change the server was asked for, answered: the client has a session of the server that is there.
                 if by == By::Server && outcome != Outcome::Errno(EIO) && asked > ended {
@@ -197,6 +252,8 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
                             untold: false,
                             given_up: false,
                             unsure: 0,
+                            signalled: false,
+                            around: Around::default(),
                         });
                     }
                 }
@@ -231,12 +288,33 @@ pub fn judge(history: &[Event]) -> Result<(), Violation> {
         return Err(broke("answered", "cut-short", "the story did not run to its end".into()));
     }
     unsure(&mut calls);
-    order(&calls)
+    waits(&mut calls);
+    order(&calls, volume)
+}
+
+/// Each call refused for a circle of waits gets the waits that were out meanwhile.
+fn waits(calls: &mut [Vec<Call>; CALLERS]) {
+    let out: Vec<_> = calls
+        .iter()
+        .flatten()
+        .filter_map(|c| match c.op {
+            Op::Lock { open, from, to, exclusive, wait: true, by } => {
+                Some((c.asked, c.answered, Wait { program: c.program, open, from, to, exclusive, by }))
+            }
+            _ => None,
+        })
+        .collect();
+    for call in calls.iter_mut().flatten().filter(|c| c.outcome == Some(Outcome::Errno(EDEADLK))) {
+        call.around.waiting =
+            out.iter().filter(|(asked, answered, w)| w.program != call.program && *asked < call.answered && *answered > call.asked).map(|w| w.2).collect();
+    }
 }
 
 fn unsure(calls: &mut [Vec<Call>; CALLERS]) {
     let names = |op| match op {
-        Op::Create { name, .. } | Op::Unlink { name } | Op::Link { name, .. } => [Some(name), None],
+        Op::Create { name, .. } | Op::Unlink { name } | Op::Link { name, .. } | Op::Symlink { name } | Op::Mknod { name, .. } => {
+            [Some(name), None]
+        }
         Op::Rename { name, to } => [Some(name), Some(to)],
         _ => [None; 2],
     };
@@ -252,19 +330,24 @@ fn unsure(calls: &mut [Vec<Call>; CALLERS]) {
 }
 
 /// Search for the order, depth first.
-fn order(calls: &[Vec<Call>; CALLERS]) -> Result<(), Violation> {
+fn order(calls: &[Vec<Call>; CALLERS], volume: Option<&[Entry]>) -> Result<(), Violation> {
     type Place = [u16; CALLERS];
     let all: usize = calls.iter().map(Vec::len).sum();
     let mut been: HashSet<(Place, Disk)> = HashSet::new();
     let mut stack = vec![([0; CALLERS], Disk::default(), 0_usize)];
     // The furthest any order got, and what each program would do next there.
-    let mut best = (0, [0; CALLERS]);
+    let mut best = (0, [0; CALLERS], Disk::default());
+    // How the disk of an order that explains every answer differs from the server's.
+    let mut differs = None;
     while let Some((place, disk, done)) = stack.pop() {
         if done == all {
-            return Ok(());
+            match volume.and_then(|volume| disk.differs(volume)) {
+                None => return Ok(()),
+                Some(how) => differs = differs.or(Some(how)),
+            }
         }
         if done > best.0 {
-            best = (done, place);
+            best = (done, place, disk.clone());
         }
         let next = |p: usize| calls[p].get(usize::from(place[p]));
         // A call may go next only if no other was answered before it was asked.
@@ -283,6 +366,9 @@ fn order(calls: &[Vec<Call>; CALLERS]) -> Result<(), Violation> {
             return Err(broke("checker", "too-many-orders", format!("gave up after {} of {all} calls", best.0)));
         }
     }
+    if let Some(how) = differs {
+        return Err(broke("server-disk", "volume", how));
+    }
     // The call answered first of those that fit nowhere is the one to look at.
     let stuck = (0..CALLERS).filter_map(|p| calls[p].get(usize::from(best.1[p]))).min_by_key(|c| c.answered);
     let stuck = stuck.expect("not all are done");
@@ -294,8 +380,13 @@ fn order(calls: &[Vec<Call>; CALLERS]) -> Result<(), Violation> {
         "disk",
         &how,
         format!(
-            "no local disk answers so: program {}'s call {} {:?} = {:?}, after {} of {all} calls",
-            stuck.program, stuck.id, stuck.op, stuck.outcome, best.0
+            "no local disk answers so: program {}'s call {} {:?} = {:?}, after {} of {all} calls{}",
+            stuck.program,
+            stuck.id,
+            stuck.op,
+            stuck.outcome,
+            best.0,
+            best.2.knows(stuck.machine, stuck.op)
         ),
     ))
 }

@@ -49,12 +49,17 @@ pub fn observed(history: &[Event]) -> String {
                     | Op::Resize { open, .. }
                     | Op::Lock { open, .. }
                     | Op::Unlock { open, .. }
+                    | Op::TestLock { open, .. }
                     | Op::Write { open, .. } => Some(std::mem::take(open)),
+                    Op::ByHandle { node, got, .. } => {
+                        *node = of.node(*node);
+                        Some(std::mem::take(got))
+                    }
                     Op::Size { open, node } => {
                         *node = of.node(*node);
                         open.take()
                     }
-                    Op::Open { node, .. } | Op::Link { node, .. } => {
+                    Op::Open { node, .. } | Op::Link { node, .. } | Op::SetAttr { node, .. } | Op::Readlink { node } => {
                         *node = of.node(*node);
                         None
                     }
@@ -75,6 +80,8 @@ pub fn observed(history: &[Event]) -> String {
                 let told = match *outcome {
                     Outcome::Node(n) => format!("node {}", of.node(n)),
                     Outcome::Value(tag) => format!("wrote by {:?}", name(&calls, tag)),
+                    // The sectors a file takes are not one answer in two plays.
+                    Outcome::Attr { blocks, links, mode, uid, gid, .. } => format!("{blocks} blocks, {links} names, {mode:o} {uid}:{gid}"),
                     other => format!("{other:?}"),
                 };
                 of.said += &format!("{:?}: {told}\n", name(&calls, *id));
@@ -84,6 +91,7 @@ pub fn observed(history: &[Event]) -> String {
                 programs.entry(*program).or_default().said +=
                     &format!("{call:?}: never answered\n");
             }
+            Event::Signalled { program, .. } => programs.entry(*program).or_default().said += "signalled\n",
             Event::Skipped { program, act } => {
                 programs.entry(*program).or_default().said += &format!("skipped {act}\n")
             }

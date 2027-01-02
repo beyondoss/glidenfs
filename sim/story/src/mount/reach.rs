@@ -1,6 +1,6 @@
 //! The situations a sweep should reach. One it never reaches is a hole in the stories, and a sweep of 200 or more fails on it.
 
-use super::{Event, MACHINES, Op, Outcome, Stage, State, Trouble};
+use super::{LockBy, Event, MACHINES, Op, Outcome, Set, Stage, State, Trouble};
 use crate::plan::LinkState;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +25,28 @@ macro_rules! known {
 }
 
 known! {
+    AskedHolder => "who holds a lock was asked",
+    NamedLock => "a lock in the way was named",
+    Flocked => "a flock",
+    OpenLocked => "a lock of an open file description",
+    HeldAndWaited => "a program that holds a lock waited for another",
+    CircleRefused => "a circle of waits refused",
+    FolderSynced => "a folder synced",
+    OwnerSet => "an owner or group set",
+    ModeSet => "a mode or a time set",
+    OutsiderRefused => "a caller with no id in the volume refused",
+    NameRefused => "a name no folder holds refused",
+    SymlinkMade => "a symlink made",
+    SymlinkRead => "a symlink read",
+    SpecialMade => "a special file made",
+    DeviceRefused => "a device refused",
+    AskedStatfs => "statfs asked",
+    ByHandle => "opened by handle",
+    HandleAfterMount => "a handle asked of a mount made again",
+    WroteFar => "a write far past the end",
+    WroteLong => "a write of several pages",
+    Burst => "a burst of changes",
+    Signalled => "a signal to a program with a call out",
     KilledWriting => "client killed with a write unanswered",
     KilledCreating => "client killed with a create unanswered",
     KilledRenaming => "client killed with a rename or link or unlink unanswered",
@@ -150,6 +172,34 @@ pub fn heard(line: &str) -> Option<Situation> {
     }
 }
 
+/// The act of programs that a call answered so shows.
+fn acted(op: Op, outcome: Outcome) -> Option<Known> {
+    let ok = outcome == Outcome::Ok;
+    let refused = matches!(outcome, Outcome::Errno(_));
+    Some(match op {
+        Op::TestLock { .. } if matches!(outcome, Outcome::Held { .. }) => Known::NamedLock,
+        Op::TestLock { .. } if ok => Known::AskedHolder,
+        Op::Lock { by: LockBy::Flock, .. } if ok => Known::Flocked,
+        Op::Lock { by: LockBy::Open, .. } if ok => Known::OpenLocked,
+        Op::Lock { .. } if outcome == Outcome::Errno(super::disk::libc_errno::EDEADLK) => Known::CircleRefused,
+        Op::FsyncFolder { .. } if ok => Known::FolderSynced,
+        Op::SetAttr { set: Set::Owner(_) | Set::Group(_), .. } if ok => Known::OwnerSet,
+        Op::SetAttr { set: Set::Mode(_) | Set::Times(_), .. } if ok => Known::ModeSet,
+        Op::Outsider { .. } if refused => Known::OutsiderRefused,
+        Op::Refused { .. } if refused => Known::NameRefused,
+        Op::Symlink { .. } if ok => Known::SymlinkMade,
+        Op::Readlink { .. } if !refused => Known::SymlinkRead,
+        Op::Mknod { .. } if ok => Known::SpecialMade,
+        Op::Mknod { .. } if outcome == Outcome::Errno(super::disk::libc_errno::EPERM) => Known::DeviceRefused,
+        Op::Statfs if ok => Known::AskedStatfs,
+        Op::ByHandle { .. } if ok => Known::ByHandle,
+        Op::Write { block, .. } if ok && block >= super::FAR => Known::WroteFar,
+        Op::Write { blocks, .. } if ok && blocks > 1 => Known::WroteLong,
+        Op::Burst { .. } if ok => Known::Burst,
+        _ => return None,
+    })
+}
+
 pub fn reach(history: &[Event]) -> BTreeSet<Situation> {
     let mut found = BTreeSet::new();
     let mut aimed = BTreeSet::new();
@@ -160,10 +210,18 @@ pub fn reach(history: &[Event]) -> BTreeSet<Situation> {
     let mut wrote: BTreeMap<u64, u8> = BTreeMap::new();
     let mut unnamed = false;
     let mut broken = [false; MACHINES as usize];
+    let mut holders: BTreeSet<u8> = BTreeSet::new();
+    let mut booted: BTreeSet<u8> = BTreeSet::new();
     let append = |appends: &BTreeSet<u64>, op: &Op| matches!(op, Op::Write { open, .. } if appends.contains(open));
     for event in history {
         match event {
             Event::Looking { .. } => break,
+            Event::Booted { machine, .. } => {
+                booted.insert(*machine);
+            }
+            Event::Signalled { program, .. } if out.contains_key(program) => {
+                found.insert(Known::Signalled);
+            }
             Event::Fault { machine, fault, state, facts, .. } => {
                 let of = facts[usize::from(*machine)];
                 if let Some(state) = *state {
@@ -214,6 +272,9 @@ pub fn reach(history: &[Event]) -> BTreeSet<Situation> {
                         _ => {}
                     }
                 }
+                if matches!(op, Op::Lock { wait: true, .. }) && holders.contains(program) {
+                    found.insert(Known::HeldAndWaited);
+                }
                 match op {
                     Op::Open { append: true, .. } | Op::Create { append: true, .. } => drop(appends.insert(*id)),
                     Op::Write { tag, .. } => drop(wrote.insert(*tag, program % MACHINES)),
@@ -223,6 +284,15 @@ pub fn reach(history: &[Event]) -> BTreeSet<Situation> {
             }
             Event::Answered { program, id, outcome, .. } => {
                 let Some((op, _)) = out.remove(program) else { continue };
+                if let Some(acted) = acted(op, *outcome) {
+                    found.insert(acted);
+                }
+                if matches!(op, Op::ByHandle { .. }) && booted.contains(&(program % MACHINES)) {
+                    found.insert(Known::HandleAfterMount);
+                }
+                if matches!((op, outcome), (Op::Lock { .. }, Outcome::Ok)) {
+                    holders.insert(*program);
+                }
                 match (op, outcome) {
                     (Op::Open { .. }, Outcome::Ok) | (Op::Create { .. }, Outcome::Node(_)) => drop(opens.insert(*id, *program)),
                     (Op::Create { exclusive: true, .. }, Outcome::Errno(_)) => {
@@ -237,7 +307,7 @@ pub fn reach(history: &[Event]) -> BTreeSet<Situation> {
                     (Op::Read { .. }, Outcome::Value(tag)) if wrote.get(tag).is_some_and(|m| *m != program % MACHINES) => {
                         found.insert(Known::ReadAcross);
                     }
-                    (Op::Size { open, .. }, Outcome::Size { links, .. }) => {
+                    (Op::Size { open, .. }, Outcome::Attr { links, .. }) => {
                         if *links == 0 && open.is_some() {
                             unnamed = true;
                         }

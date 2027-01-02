@@ -1562,9 +1562,9 @@ locks coordinate clients of this server. External writers bypass them.
 An export never crosses a mount point. LOOKUP, REMOVE and OPEN of a name that
 is a mount point return ACCESS (XDEV is not in their RFC 8881 §15.2 lists),
 and READDIR reports such an entry in `rdattr_error` when the client asked for
-it and fails otherwise. LINK of a symlink returns NOTSUPP: `linkat` through the
-pinned descriptor would follow the link and `AT_EMPTY_PATH` needs a capability
-the server does not hold. A directory's wire filehandle is re-proved to lie under the export root each
+it and fails otherwise. LINK of a symlink gives the link itself another name:
+following the `/proc` link of the pinned descriptor stops at the object it
+holds. A directory's wire filehandle is re-proved to lie under the export root each
 time PUTFH resolves it (two procfs readlinks, about 2 µs); one the host has
 moved out of the export is STALE. The kernel prints no path past `PATH_MAX`: a
 deeper directory is instead climbed `..` by `..` to the export root (one

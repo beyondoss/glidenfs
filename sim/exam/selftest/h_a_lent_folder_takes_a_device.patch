@@ -1,0 +1,13 @@
+diff --git a/crates/client/src/mount/own/names.rs b/crates/client/src/mount/own/names.rs
+index 9bbf4ba5..f753c34d 100644
+--- a/crates/client/src/mount/own/names.rs
++++ b/crates/client/src/mount/own/names.rs
+@@ -270,7 +270,7 @@ impl Mount {
+             0o140_000 => New::Socket {},
+             0 | 0o100_000 => New::File {},
+             // Refused here, so that a lent folder is not given back for it.
+-            0o060_000 | 0o020_000 => return fail(Errno::PERM),
++            0o060_000 | 0o020_000 => New::File {},
+             _ => return fail(Errno::INVAL),
+         };
+         self.make_owned(asked, name, new, mode & 0o7777)

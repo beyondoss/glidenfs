@@ -30,14 +30,21 @@ It needs Linux and root, and makes its volumes on the machine's own disk.
   A step the model cannot take breaks the story (`lending/...`); a sweep counts what it judged and what it could not map.
 * Three mount stories in four lend folders. That takes a server with `--owners` and clients under the identity they claim
   (`GLIDENFS_FIXTURE_AS_CLAIMED`), and the server's lease is the holder's own, 90 seconds: a shorter one loses what no real mount would.
+* Mount programs do what real programs do: data, names, links, locks of all three kinds and who holds them, signals, ids, modes and times, a
+  caller the volume has no id for, names no folder holds, symlinks, special files, `statfs`, open by handle, writes far past the end, and bursts.
+  The errors expected come from POSIX and ARCHITECTURE.md, never from what the client answers, and hold lent and not lent. At the end, after
+  each machine's `fsync`, the files on the server's volume must be those of the model disk (`server-disk`).
+* Two answers are not judged: a `chown` to an id the volume lacks, which the fixture server takes on plain NFS, and file times, which simos
+  reports as one constant.
 * `ONLY=regex sim/exam/client.sh 0 1` plays only the planted bugs whose names match.
 * The client exam says of each bug one of: **never-ran** (no story reached the lines the patch changes), **same** (they ran; what programs
   asked and were answered, and the files on disk at the end, are as without the bug), **changed** (that differs and no check complained),
   **found**, **does-not-build**. It first plays the clean client in a build that counts the lines that run (`llvm-tools`), then twice more: a
   story that differs from itself is left out. `sim/exam/out/<bug>/` keeps a studied bug's sweep, class and the trace of one story beside the
   same story without it. Of the held out half it tells totals only: run it in slices of many bugs, or a total names one.
-  `STUDY=1` or `HELD=1` picks a half, `FAULTS=sim/exam/selftest` patches whose classes are known (found, never-ran, same, and one that only a fault aimed
-  at a change on its way finds).
+  `STUDY=1` or `HELD=1` picks a half, `FAULTS=sim/exam/selftest` patches whose classes are known: `a` found, `b` never-ran,
+  `c` same, and from `d` on found, each a put-back bug: `d` to `i` for one kind of answer the mount checks judge, and `j` one that only a
+  fault aimed at a change on its way finds.
 * What those classes do not say: lines, not expressions, are counted, so a changed closure or guard's body may not have run where its line
   did. **changed** includes other legal answers from another schedule: a bug that only makes calls slow or adds one shows there.
 * `stories/`: stories of bugs that were fixed, each written from its fix. Those of mounts are in `stories/mount/` (`sim/go.sh mount script FILE...`).

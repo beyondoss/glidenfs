@@ -1,0 +1,13 @@
+diff --git a/crates/client/src/tree/effect.rs b/crates/client/src/tree/effect.rs
+index dfca32be..ca68cacb 100644
+--- a/crates/client/src/tree/effect.rs
++++ b/crates/client/src/tree/effect.rs
+@@ -117,7 +117,7 @@ fn wrote(attr: &mut Attr, offset: u64, end: u64, time: Time) {
+     let first = offset / BLOCK * BLOCK;
+     let last = end.next_multiple_of(BLOCK);
+     let old = attr.size.next_multiple_of(BLOCK);
+-    let beyond = last.saturating_sub(first.max(old));
++    let beyond = last.saturating_sub(old);
+     let within = last.min(old).saturating_sub(first);
+     let holes = old.saturating_sub(attr.used);
+     attr.used = attr.used.saturating_add(beyond + within.min(holes));
