@@ -6,6 +6,8 @@
 #   verus: refused     the prover reports errors
 #   tests: a b         these kernel tests fail
 #   client: a b        these client library tests fail
+#   sim: a b           one of these written mount stories breaks under one of 200 schedules (sim/go.sh; runs as
+#                      root, needs GNFS_THROWAWAY=1)
 #   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
 #   lent: phase        this phase of the lent mount test fails (crates/glidenfs/tests/lent.rs)
 #   server: a b        these server tests fail
@@ -252,11 +254,11 @@ lacks() {
         echo "VERUS: cargo verus is not installed"
         return
     fi
-    if kinds 'sweep|gate|powercut|ownercut' && [ "${GNFS_THROWAWAY:-}" != 1 ]; then
+    if kinds 'sim|sweep|gate|powercut|ownercut' && [ "${GNFS_THROWAWAY:-}" != 1 ]; then
         echo "THROWAWAY: needs root on a machine that is thrown away (GNFS_THROWAWAY=1)"
         return
     fi
-    if kinds 'surface|server|binary|lent|sweep|gate|powercut|ownercut' && ! sudo -n true 2>/dev/null; then
+    if kinds 'sim|surface|server|binary|lent|sweep|gate|powercut|ownercut' && ! sudo -n true 2>/dev/null; then
         echo "SUDO: sudo -n does not work here"
         return
     fi
@@ -324,6 +326,18 @@ for name in $names; do
         bounded 1500 cargo test --locked -p glidenfs-client --lib --no-fail-fast -- $said
         failed "$said"
     fi
+    if want sim && [ -z "$check" ]; then
+        stories=()
+        for story in $said; do stories+=("$PWD/$story"); done
+        bounded 1800 sim/go.sh mount seeds 200 "${stories[@]}"
+        if ! grep -q '^  BREAKS ' <<<"$out"; then
+            if grep -q '^STORY .*: 200 schedules' <<<"$out"; then
+                why+=" no story broke;"
+            else
+                norun+=" no story was played (exit $status): $(tail -3 <<<"$out" | tr '\n' ' ');"
+            fi
+        fi
+    fi
     if want surface && [ -z "$check" ]; then
         bounded 1500 cargo test --locked -p glidenfs --test surface --no-fail-fast
         failed "$said"
@@ -353,8 +367,17 @@ for name in $names; do
     if want binary && [ -z "$check" ]; then
         read -r target tests <<<"$said"
         mkdir -p "$CARGO_TARGET_DIR/tmp"
-        bounded 1500 bash -c 'umask 077; exec "$@"' binary cargo test --locked -p glidenfs --features fixture \
-            --test "$target" --no-fail-fast
+        package=(-p glidenfs --features fixture)
+        only=()
+        # The models are test binaries of the kernels. Only the named scenarios
+        # run: under a fault another one may explore without end.
+        if [ -e "crates/kernels/tests/$target.rs" ] || [ -d "crates/kernels/tests/$target" ]; then
+            package=(-p glidenfs-kernels)
+            # shellcheck disable=SC2206 # the tests are words
+            only=(-- --exact $tests)
+        fi
+        bounded 1500 bash -c 'umask 077; exec "$@"' binary cargo test --locked "${package[@]}" \
+            --test "$target" --no-fail-fast "${only[@]}"
         ran && for test in $tests; do
             grep -qE "test $test \.\.\. .*FAILED|^    $test$" <<<"$out" || why+=" $test did not fail;"
         done

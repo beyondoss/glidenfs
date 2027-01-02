@@ -267,6 +267,10 @@ impl Mount {
     /// Whether this request is the one told that a change of its file was
     /// lost. A call that fails for a loss asks too: the error is seen then.
     pub(super) fn told(&self, asked: &Asked<'_, '_>) -> Result<bool, Step> {
+        // A program that is killed hears nothing: the loss stays to be told.
+        if asked.request.answered() {
+            return Ok(false);
+        }
         let again = asked.request.recovered();
         let mut state = self.owner.state();
         Ok(state.tree.told(asked.node, asked.unique, again)?)

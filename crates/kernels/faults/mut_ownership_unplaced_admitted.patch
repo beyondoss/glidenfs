@@ -1,14 +1,16 @@
 A read of a file whose folder is not known runs beside another owner's grant.
 verus: refused
 tests: a_file_of_unknown_folder_meets_every_other_grant scenarios::unplaced
+diff --git a/crates/kernels/src/ownership/server/access.rs b/crates/kernels/src/ownership/server/access.rs
+index 681db449..049bb8ac 100644
 --- a/crates/kernels/src/ownership/server/access.rs
 +++ b/crates/kernels/src/ownership/server/access.rs
-@@ -60,7 +60,7 @@
-                     0 <= u < t ==> !in_the_way(*grant, who, (#[trigger] touched@[u])@, moves),
+@@ -99,7 +99,7 @@ fn blocker(grants: &Vec<Grant>, who: OwnerId, touched: &Vec<Node>, moves: bool,
+                     0 <= u < t ==> !in_the_way(*grant, who, (#[trigger] touched@[u])@, moves, arrives),
              decreases touched.len() - t,
          {
--            if (grant.owner.0 != who.0 && (touched[t].len() == 0 || is_covered(
-+            if (grant.owner.0 != who.0 && (is_covered(
+-            if ((grant.owner.0 != who.0 || arrives) && (touched[t].len() == 0 || is_covered(
++            if ((grant.owner.0 != who.0 || arrives) && (is_covered(
                  &grant.node,
                  &touched[t],
              ))) || (moves && is_covered(&touched[t], &grant.node)) {

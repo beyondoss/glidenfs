@@ -39,6 +39,7 @@ pub mod service;
 mod sync;
 mod syncer;
 pub mod tree;
+mod wait;
 
 /// The first 8 bytes of the hash of `bytes`.
 pub(crate) fn hash64(bytes: &[u8]) -> u64 {

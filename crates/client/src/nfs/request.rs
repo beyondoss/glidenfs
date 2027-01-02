@@ -18,7 +18,7 @@ use super::{
     open::{close_ops, given},
     session::{Backoff, Finished, Patience, Pending, Ran, Unrun},
 };
-use crate::{log, sync::lock};
+use crate::{fuse::On, log, sync::lock, wait};
 use glidenfs_kernels::opcode::OpCode;
 use std::{collections::HashSet, time::Instant};
 
@@ -96,7 +96,7 @@ impl<'a> Request<'a> {
                 Some(resumed) => resumed,
                 None => {
                     let session = client.session()?;
-                    let slot = client.slots.wait();
+                    let slot = client.slots.wait(On::Slot);
                     let keep = Some(self.unique);
                     client.start(slot, session, ops, cred, Class::Once, keep)?
                 }
@@ -133,7 +133,7 @@ impl<'a> Request<'a> {
                     // Did not run, after a call that did: waited for here,
                     // holding no lent folder.
                     (self.let_go)();
-                    backoff.put_off();
+                    backoff.put_off(&mut wait::on(On::ServerLater));
                     // An answer to ask again is an answer: the time for none
                     // starts anew.
                     patience.renew();

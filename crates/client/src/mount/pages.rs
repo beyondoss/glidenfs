@@ -149,6 +149,30 @@ impl Pages {
         Ok(())
     }
 
+    /// The kernel forgets what it has of each node and name of `changed`,
+    /// which it was never told had changed. On a thread of its own: it may
+    /// wait for other calls on them.
+    pub(super) fn changed(&self, changed: Vec<(NodeId, Option<Vec<u8>>)>) {
+        let notifier = Arc::clone(&self.notifier);
+        let told = move || {
+            for (node, name) in changed {
+                let told = name
+                    .map_or(Ok(()), |name| notifier.entry(node.0, &name))
+                    .and_then(|()| notifier.inode(node.0));
+                if let Err(e) = told {
+                    log(format_args!(
+                        "the kernel kept what it had of {}: {e}",
+                        node.0
+                    ));
+                }
+            }
+        };
+        match pool::pool() {
+            Ok(pool) => pool.run(told),
+            Err(e) => log(format_args!("the kernel is not told of a change: {e}")),
+        }
+    }
+
     pub(super) fn forget(&self, forget: Forget) {
         let (device, notifier) = (Arc::clone(&self.device), Arc::clone(&self.notifier));
         let (later, unsynced) = (self.later.clone(), Arc::clone(&self.unsynced));

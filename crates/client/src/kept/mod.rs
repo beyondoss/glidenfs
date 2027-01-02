@@ -39,7 +39,7 @@ use std::{
 };
 
 /// The layout's version. A successor that speaks another refuses the file.
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const MAGIC: [u8; 8] = *b"GNFSKEPT";
 /// Magic, version and the four capacities.
 const PREFIX: usize = 28;

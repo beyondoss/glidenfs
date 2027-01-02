@@ -1,9 +1,10 @@
 A request the server still runs is let go, and its slot given back, as if it had not run.
 binary: stuck a_stuck_write_holds_up_no_other_call
 diff --git a/crates/client/src/nfs/session.rs b/crates/client/src/nfs/session.rs
+index a7442a38..bf7ea3bb 100644
 --- a/crates/client/src/nfs/session.rs
 +++ b/crates/client/src/nfs/session.rs
-@@ -606,12 +606,7 @@ impl Client {
+@@ -624,13 +624,7 @@ impl Client {
                  }
                  Next::Again => return Ok(Finished::Again(Unrun(()))),
                  // Still running, or too busy to take it: which, is not said.
@@ -11,7 +12,8 @@ diff --git a/crates/client/src/nfs/session.rs b/crates/client/src/nfs/session.rs
 -                    // An answer to ask again is an answer: the time for none
 -                    // starts anew.
 -                    backoff.patience.renew();
--                    still_running.wait(self, sent);
+-                    let waits = waiting(&mut waits, On::ServerStillRunning);
+-                    still_running.wait(self, sent, waits);
 -                }
 +                Next::ResendLater => return Ok(Finished::Later(Unrun(()))),
                  Next::AgainLater => return Ok(Finished::Later(Unrun(()))),

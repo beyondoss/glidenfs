@@ -1,0 +1,19 @@
+The holder's record is kept before it has taken up the ring, and rewritten after.
+sim: sim/stories/mount/reboot-kill-unsent.json
+--- a/crates/client/src/holder/mod.rs
++++ b/crates/client/src/holder/mod.rs
+@@ -161,10 +161,12 @@
+                 (slot, holder, true)
+             }
+             None => {
+-                let record = Held(after_guest(&ring, fresh, clock)?);
++                let bare = Held(fresh);
+                 let slot = records
+-                    .insert(&record)?
++                    .insert(&bare)?
+                     .ok_or_else(|| io::Error::other("no record for the holder"))?;
++                let record = Held(after_guest(&ring, bare.0, clock)?);
++                records.rewrite(slot, &record, &mut Vec::new(), &mut Vec::new())?;
+                 (slot, record.0, false)
+             }
+         };

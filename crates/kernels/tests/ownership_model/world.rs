@@ -633,6 +633,8 @@ pub struct Side {
     /// What its disk kept of the log at the last guest crash, until the
     /// server has said where it got to.
     pub kept: Option<u64>,
+    /// Where the log its disk kept ended when it was last mounted anew.
+    pub carried: u64,
     /// A rename or link not yet made: sent beside the log, or, with no
     /// crossing, to be asked again.
     pub blocked: Option<(At, Option<Cross>)>,
@@ -730,6 +732,7 @@ impl Side {
         self.skipped = 0;
         self.want = 0;
         self.kept = None;
+        self.carried = 0;
         self.blocked = None;
         self.flight = Flight::Unsent;
         self.put_off = false;
@@ -1142,6 +1145,7 @@ impl World {
             history: Vec::new(),
             epoch: 0,
             kept: None,
+            carried: 0,
             blocked: None,
             flight: Flight::Unsent,
             put_off: false,
@@ -1434,6 +1438,30 @@ impl World {
             kind,
         };
         self.asked_of(h, call)
+    }
+
+    /// Whether a program that reads a file nothing is held over is answered
+    /// while the volume still lacks a change the disk of `h` kept when it was
+    /// mounted anew. One cut off for good is not waited for.
+    pub fn told_too_early(&self, h: usize) -> bool {
+        let side = &self.holders[h];
+        let kept = side.carried.saturating_sub(side.skipped);
+        let mut kept = side
+            .history
+            .iter()
+            .take(usize::try_from(kept).unwrap_or(usize::MAX));
+        if side.h.lost || kept.all(|c| self.disk.contains(c) || self.cut.contains(&c.id)) {
+            return false;
+        }
+        let call = Call {
+            id: OTHER,
+            names: vec![vec![NodeId(u64::MAX)]],
+            links: 1,
+            opened: None,
+            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
+            kind: Kind::Read,
+        };
+        matches!(self.asked_of(h, call).1, Answer::Local | Answer::Server)
     }
 
     /// The holder's answer to `call`.

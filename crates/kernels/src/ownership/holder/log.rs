@@ -266,6 +266,7 @@ pub(super) fn synced(h: Holder, upto: Position, now: Millis) -> (result: Holder)
     requires
         super::inv(h),
     ensures
+        result.carried == h.carried,
         result.keeps == h.keeps,
         super::inv(result),
         result.lost == h.lost,

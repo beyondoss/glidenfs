@@ -70,6 +70,12 @@ pub trait Filesystem: Send + Sync + 'static {
     /// will not see: whatever was kept for its answer may go.
     fn refused(&self, _header: Header) {}
 
+    /// `_header` was answered EIO without being handed over: it was in flight
+    /// at too many deaths, and nobody knows whether it ran.
+    fn gave_up(&self, header: Header) {
+        self.refused(header);
+    }
+
     /// Told once, before any request: how the calls in flight are counted.
     fn serving(&self, _calls: Calls) {}
 }
