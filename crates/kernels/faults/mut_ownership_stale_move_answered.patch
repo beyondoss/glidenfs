@@ -3,9 +3,11 @@ verus: refused
 tests: a_move_read_before_a_name_was_taken_is_read_again
 binary: ownership_model scenarios::a_folder_carried_under_a_lent_one scenarios::a_name_that_changes_under_a_move
 red: nothing forbidden happened
+diff --git a/crates/kernels/src/ownership/server/access.rs b/crates/kernels/src/ownership/server/access.rs
+index 681db449..ae2bd126 100644
 --- a/crates/kernels/src/ownership/server/access.rs
 +++ b/crates/kernels/src/ownership/server/access.rs
-@@ -438,7 +438,7 @@
+@@ -475,7 +475,7 @@ pub(super) fn access(
              0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started.0
                  > s.logs@[k].applied.0;
      }
@@ -13,4 +15,4 @@ red: nothing forbidden happened
 +    if stale && !moves && moves {
          return (s, Out { reply: Reply::Again, proceed });
      }
-     if !moves && clear(&s.grants, &s.waiters, who, &touched) {
+     if !moves && !arrives && clear(&s.grants, &s.waiters, who, &touched) {
