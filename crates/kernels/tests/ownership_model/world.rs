@@ -1440,17 +1440,17 @@ impl World {
         self.asked_of(h, call)
     }
 
-    /// Whether the server does not yet hold all that the disk of `h` kept
-    /// when it was mounted anew, and a program that reads a file nothing is
-    /// held over is answered all the same.
+    /// Whether a program that reads a file nothing is held over is answered
+    /// while the volume still lacks a change the disk of `h` kept when it was
+    /// mounted anew. One cut off for good is not waited for.
     pub fn told_too_early(&self, h: usize) -> bool {
         let side = &self.holders[h];
-        let log = self
-            .server
-            .logs
+        let kept = side.carried.saturating_sub(side.skipped);
+        let mut kept = side
+            .history
             .iter()
-            .find(|l| l.owner == oid(self.owner(h)));
-        if side.h.lost || log.map_or(0, |l| l.durable.0) >= side.carried {
+            .take(usize::try_from(kept).unwrap_or(usize::MAX));
+        if side.h.lost || kept.all(|c| self.disk.contains(c) || self.cut.contains(&c.id)) {
             return false;
         }
         let call = Call {
