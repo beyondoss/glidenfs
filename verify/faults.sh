@@ -6,7 +6,8 @@
 #   verus: refused     the prover reports errors
 #   tests: a b         these kernel tests fail
 #   client: a b        these client library tests fail
-#   sim: a b           one of these written mount stories breaks (sim/go.sh; runs as root, needs GNFS_THROWAWAY=1)
+#   sim: a b           one of these written mount stories breaks under one of 200 schedules (sim/go.sh; runs as
+#                      root, needs GNFS_THROWAWAY=1)
 #   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
 #   lent: phase        this phase of the lent mount test fails (crates/glidenfs/tests/lent.rs)
 #   server: a b        these server tests fail
@@ -328,9 +329,9 @@ for name in $names; do
     if want sim && [ -z "$check" ]; then
         stories=()
         for story in $said; do stories+=("$PWD/$story"); done
-        bounded 1800 sim/go.sh mount script "${stories[@]}"
-        if ! grep -q '^STORY .*: BREAKS ' <<<"$out"; then
-            if grep -q '^STORY .*: keeps every promise' <<<"$out"; then
+        bounded 1800 sim/go.sh mount seeds 200 "${stories[@]}"
+        if ! grep -q '^  BREAKS ' <<<"$out"; then
+            if grep -q '^STORY .*: 200 schedules' <<<"$out"; then
                 why+=" no story broke;"
             else
                 norun+=" no story was played (exit $status): $(tail -3 <<<"$out" | tr '\n' ' ');"
